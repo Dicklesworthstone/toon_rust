@@ -150,6 +150,35 @@ impl EventValidator {
     }
 }
 
+/// Incremental materialization for both synchronous iterators and async streams.
+pub(crate) struct NodeBuilder {
+    state: BuildState,
+    validator: EventValidator,
+}
+
+impl NodeBuilder {
+    pub(crate) fn new(strict: bool) -> Self {
+        Self {
+            state: BuildState {
+                stack: Vec::new(),
+                root: None,
+                strict,
+            },
+            validator: EventValidator::default(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, event: JsonStreamEvent) -> Result<()> {
+        self.validator.accept(&event)?;
+        apply_event(&mut self.state, event)
+    }
+
+    pub(crate) fn finish(self) -> Result<NodeValue> {
+        self.validator.finish()?;
+        finalize_state(self.state)
+    }
+}
+
 /// Build a decoded node tree from a stream of events.
 ///
 /// Sibling keys are unique in the result: a repeated key is resolved by the deep-merge rule of
@@ -175,21 +204,11 @@ pub fn build_node_from_fallible_events(
     events: impl IntoIterator<Item = Result<JsonStreamEvent>>,
     strict: bool,
 ) -> Result<NodeValue> {
-    let mut state = BuildState {
-        stack: Vec::new(),
-        root: None,
-        strict,
-    };
-    let mut validator = EventValidator::default();
-
+    let mut builder = NodeBuilder::new(strict);
     for event in events {
-        let event = event?;
-        validator.accept(&event)?;
-        apply_event(&mut state, event)?;
+        builder.push(event?)?;
     }
-
-    validator.finish()?;
-    finalize_state(state)
+    builder.finish()
 }
 
 pub fn node_to_json(value: NodeValue) -> JsonValue {

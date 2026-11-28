@@ -13,6 +13,14 @@ fn toon() -> Command {
     Command::new(env!("CARGO_BIN_EXE_toon"))
 }
 
+fn toon_with_stats(stats: bool) -> Command {
+    let mut command = toon();
+    if stats {
+        command.arg("--stats");
+    }
+    command
+}
+
 // ============================================================================
 // Encode Tests (JSON -> TOON)
 // ============================================================================
@@ -457,6 +465,42 @@ fn roundtrip_with_array() {
     assert_eq!(original, result);
 }
 
+#[test]
+fn same_path_encode_decode_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("document.data");
+    let original = r#"{"name":"Alice","nested":{"x":1},"rows":[{"id":1},{"id":2}]}"#;
+    for stats in [false, true] {
+        fs::write(&path, original).unwrap();
+        toon_with_stats(stats)
+            .arg("--encode")
+            .arg(&path)
+            .arg("-o")
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(predicate::str::contains("Encoded"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "name: Alice\nnested:\n  x: 1\nrows[2]{id}:\n  1\n  2\n"
+        );
+
+        toon_with_stats(stats)
+            .arg("--decode")
+            .arg(&path)
+            .arg("-o")
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(predicate::str::contains("Decoded"));
+        let decoded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(original).unwrap();
+        assert_json_values_equal(&decoded, &expected);
+    }
+}
+
 // ============================================================================
 // Error Handling Tests
 // ============================================================================
@@ -491,6 +535,91 @@ fn error_on_invalid_indent() {
         .write_stdin("{}")
         .assert()
         .failure();
+}
+
+#[test]
+fn invalid_input_preserves_existing_output_file() {
+    let tmp = TempDir::new().unwrap();
+    let input_path = tmp.path().join("input.data");
+    let output_path = tmp.path().join("existing.data");
+    let sentinel = b"Existing output must survive unchanged.\0\n";
+    for stats in [false, true] {
+        for (mode, input) in [
+            ("--encode", "{\"first\": 1, \"broken\": }"),
+            ("--decode", "first: 1\nitems[2]:\n  - 1\n"),
+            ("--decode", "same: 1\nsame: 2\n"),
+        ] {
+            fs::write(&input_path, input).unwrap();
+            fs::write(&output_path, sentinel).unwrap();
+            toon_with_stats(stats)
+                .arg(mode)
+                .arg(&input_path)
+                .arg("-o")
+                .arg(&output_path)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Encoded").not())
+                .stderr(predicate::str::contains("Decoded").not())
+                .stderr(predicate::str::contains("Token estimates").not());
+            assert_eq!(fs::read(&output_path).unwrap(), sentinel);
+        }
+    }
+}
+
+#[test]
+fn invalid_same_path_conversion_preserves_input() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("document.data");
+    for stats in [false, true] {
+        for (mode, input) in [
+            ("--encode", "{\"first\": 1, \"broken\": }"),
+            ("--decode", "first: 1\nitems[2]:\n  - 1\n"),
+        ] {
+            fs::write(&path, input).unwrap();
+            toon_with_stats(stats)
+                .arg(mode)
+                .arg(&path)
+                .arg("-o")
+                .arg(&path)
+                .assert()
+                .failure()
+                .stdout("");
+            assert_eq!(fs::read(&path).unwrap(), input.as_bytes());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_output_device_reports_flush_failure_without_success() {
+    use std::os::unix::fs::FileTypeExt;
+
+    assert!(
+        fs::metadata("/dev/full")
+            .unwrap()
+            .file_type()
+            .is_char_device()
+    );
+    for stats in [false, true] {
+        for (mode, input) in [("--encode", "{\"a\": 1}"), ("--decode", "a: 1")] {
+            // This document fits in BufWriter's buffer, so detecting the full
+            // device requires checking the final flush rather than just writes.
+            toon_with_stats(stats)
+                .arg(mode)
+                .arg("-o")
+                .arg("/dev/full")
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Failed to write to file"))
+                .stderr(predicate::str::contains("/dev/full"))
+                .stderr(predicate::str::contains("Encoded").not())
+                .stderr(predicate::str::contains("Decoded").not())
+                .stderr(predicate::str::contains("Token estimates").not());
+        }
+    }
 }
 
 // ============================================================================
@@ -573,6 +702,67 @@ fn stdin_dash_argument() {
         .assert()
         .success()
         .stdout(predicate::str::contains("stdin: dash"));
+}
+
+#[test]
+fn bom_crlf_and_duplicate_merges_match_with_and_without_stats() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("input.toon");
+    let input = "\u{feff}root:\r\n  a: 1\r\nroot:\r\n  b: 2\r\nrows[2]{id,name}:\r\n  1,Alice\r\n  2,Bob\r\n";
+    fs::write(&path, input).unwrap();
+    let mut expected_output = None;
+    for from_file in [false, true] {
+        for stats in [false, true] {
+            let mut command = toon_with_stats(stats);
+            command.arg("--decode");
+            if from_file {
+                command.arg(&path);
+            } else {
+                command.write_stdin(input);
+            }
+            let output = command.assert().success().get_output().stdout.clone();
+            if let Some(expected) = &expected_output {
+                assert_eq!(&output, expected);
+            } else {
+                expected_output = Some(output.clone());
+            }
+            let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_json_values_equal(
+                &value,
+                &serde_json::json!({
+                    "root": {"a": 1, "b": 2},
+                    "rows": [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
+                }),
+            );
+        }
+    }
+}
+
+#[test]
+fn double_cr_list_item_is_rejected_with_and_without_stats() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("input.toon");
+    let input = "[1]:\n  -\r\r\n";
+    fs::write(&path, input).unwrap();
+    for from_file in [false, true] {
+        for stats in [false, true] {
+            let mut command = toon_with_stats(stats);
+            command.arg("--decode");
+            if from_file {
+                command.arg(&path);
+            } else {
+                command.write_stdin(input);
+            }
+            command
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(
+                    "Expected 1 list array items, but got 0",
+                ))
+                .stderr(predicate::str::contains("Token estimates").not());
+        }
+    }
 }
 
 // ============================================================================

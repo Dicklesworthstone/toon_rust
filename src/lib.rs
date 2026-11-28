@@ -12,10 +12,11 @@ pub mod shared;
 pub mod wasm;
 
 pub use decode::{
-    decode, decode_from_lines, decode_stream, decode_stream_sync, try_decode,
-    try_decode_from_lines, try_decode_stream, try_decode_stream_sync,
+    DecodeStream, decode, decode_from_lines, decode_stream, decode_stream_from_lines,
+    decode_stream_iter, decode_stream_sync, try_decode, try_decode_from_lines, try_decode_stream,
+    try_decode_stream_sync,
 };
-pub use encode::{encode, encode_lines, encode_stream_events};
+pub use encode::{EncodeLines, encode, encode_lines, encode_lines_iter, encode_stream_events};
 pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,
     ResolvedEncodeOptions,

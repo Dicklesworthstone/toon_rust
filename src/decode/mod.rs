@@ -9,11 +9,13 @@ pub mod validation;
 mod async_decode;
 
 use crate::decode::decoders as decoder_impl;
-use crate::decode::event_builder::{build_node_from_events, node_to_json};
+use crate::decode::event_builder::{build_node_from_fallible_events, node_to_json};
 use crate::decode::expand::expand_paths_safe;
 use crate::error::Result;
 use crate::options::{DecodeOptions, DecodeStreamOptions, ExpandPathsMode, resolve_decode_options};
 use crate::{JsonStreamEvent, JsonValue};
+
+pub use decoders::{DecodeStream, decode_stream_from_lines, decode_stream_iter};
 
 #[cfg(feature = "async-stream")]
 pub use async_decode::{
@@ -29,10 +31,7 @@ pub use async_decode::{
 ///
 /// Returns an error if decoding fails due to malformed input or strict-mode validation errors.
 pub fn try_decode(input: &str, options: Option<DecodeOptions>) -> Result<JsonValue> {
-    let lines = input
-        .split('\n')
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>();
+    let lines = input.split('\n').map(std::string::ToString::to_string);
     try_decode_from_lines(lines, options)
 }
 
@@ -60,15 +59,15 @@ pub fn try_decode_from_lines(
     options: Option<DecodeOptions>,
 ) -> Result<JsonValue> {
     let resolved = resolve_decode_options(options);
-    let events = decoder_impl::decode_stream_sync(
+    let events = decode_stream_iter(
         lines,
         Some(DecodeStreamOptions {
             indent: Some(resolved.indent),
             strict: Some(resolved.strict),
         }),
-    )?;
+    );
 
-    let mut node = build_node_from_events(events, resolved.strict)?;
+    let mut node = build_node_from_fallible_events(events, resolved.strict)?;
 
     if resolved.expand_paths == ExpandPathsMode::Safe {
         node = expand_paths_safe(node, resolved.strict)?;
@@ -125,9 +124,8 @@ pub fn decode_stream_sync(
 /// This is the fallible version of [`decode_stream`]. Use this when you want to handle
 /// decoding errors gracefully instead of panicking.
 ///
-/// When the `async-stream` feature is enabled, this uses the asupersync runtime for
-/// true async streaming with cancellation support. Otherwise, it falls back to
-/// synchronous decoding wrapped in an async function.
+/// When the `async-stream` feature is enabled, this drives the incremental decoder with
+/// cooperative scheduling. Otherwise it collects the synchronous decoding iterator.
 ///
 /// # Errors
 ///
@@ -142,8 +140,8 @@ pub async fn try_decode_stream(
 
 /// Try to decode TOON lines into a stream of events asynchronously, returning a Result.
 ///
-/// This version uses the asupersync runtime for true async streaming with
-/// cancellation support and yield points between line processing.
+/// This version uses the asupersync stream interface with bounded cooperative yield points
+/// between line and event processing. Dropping the future stops input consumption.
 ///
 /// # Errors
 ///

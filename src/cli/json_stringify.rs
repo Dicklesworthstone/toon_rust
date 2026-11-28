@@ -1,4 +1,6 @@
 use crate::JsonValue;
+use std::convert::Infallible;
+use std::io::{self, Write};
 
 /// Stream JSON stringification chunks for a `JsonValue`.
 /// Returns a Vec with a single string (optimized to avoid many small allocations).
@@ -7,8 +9,49 @@ pub fn json_stringify_lines(value: &JsonValue, indent: usize) -> Vec<String> {
     // Estimate size: rough guess based on value complexity
     let estimated_size = estimate_json_size(value, indent);
     let mut buf = String::with_capacity(estimated_size);
-    stringify_value_to_buf(value, 0, indent, &mut buf);
+    stringify_value_to_buf(value, 0, indent, &mut buf).unwrap_or_else(|never| match never {});
     vec![buf]
+}
+
+/// Write JSON directly to an output without allocating the complete serialized document.
+///
+/// Formatting is identical to [`json_stringify_lines`]. The caller owns flushing and any
+/// final newline. Buffer file writers when serializing many small values.
+///
+/// # Errors
+///
+/// Returns the original write error as soon as the output stops accepting data.
+pub fn write_json(
+    value: &JsonValue,
+    indent: usize,
+    writer: &mut (impl Write + ?Sized),
+) -> io::Result<()> {
+    stringify_value_to_buf(value, 0, indent, &mut IoOutput(writer))
+}
+
+/// The same formatter writes to an infallible String or a fallible I/O destination.
+trait JsonOutput {
+    type Error;
+    fn text(&mut self, text: &str) -> std::result::Result<(), Self::Error>;
+}
+
+impl JsonOutput for String {
+    type Error = Infallible;
+
+    fn text(&mut self, text: &str) -> std::result::Result<(), Infallible> {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
+struct IoOutput<'a, W: Write + ?Sized>(&'a mut W);
+
+impl<W: Write + ?Sized> JsonOutput for IoOutput<'_, W> {
+    type Error = io::Error;
+
+    fn text(&mut self, text: &str) -> io::Result<()> {
+        self.0.write_all(text.as_bytes())
+    }
 }
 
 /// Estimate the JSON output size for pre-allocation
@@ -37,106 +80,102 @@ fn estimate_json_size(value: &JsonValue, indent: usize) -> usize {
     }
 }
 
-fn stringify_value_to_buf(value: &JsonValue, depth: usize, indent: usize, buf: &mut String) {
+fn stringify_value_to_buf<O: JsonOutput>(
+    value: &JsonValue,
+    depth: usize,
+    indent: usize,
+    buf: &mut O,
+) -> std::result::Result<(), O::Error> {
     match value {
-        JsonValue::Primitive(primitive) => {
-            stringify_primitive_to_buf(primitive, buf);
-        }
+        JsonValue::Primitive(primitive) => stringify_primitive_to_buf(primitive, buf),
         JsonValue::Array(values) => stringify_array_to_buf(values, depth, indent, buf),
         JsonValue::Object(entries) => stringify_object_to_buf(entries, depth, indent, buf),
     }
 }
 
-fn stringify_array_to_buf(values: &[JsonValue], depth: usize, indent: usize, buf: &mut String) {
+fn stringify_array_to_buf<O: JsonOutput>(
+    values: &[JsonValue],
+    depth: usize,
+    indent: usize,
+    buf: &mut O,
+) -> std::result::Result<(), O::Error> {
     if values.is_empty() {
-        buf.push_str("[]");
-        return;
+        return buf.text("[]");
     }
 
-    buf.push('[');
-
+    buf.text("[")?;
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            buf.text(",")?;
+        }
+        if indent > 0 {
+            buf.text("\n")?;
+            push_indent(buf, (depth + 1) * indent)?;
+        }
+        stringify_value_to_buf(value, depth + 1, indent, buf)?;
+    }
     if indent > 0 {
-        for (idx, value) in values.iter().enumerate() {
-            buf.push('\n');
-            push_indent(buf, (depth + 1) * indent);
-            stringify_value_to_buf(value, depth + 1, indent, buf);
-            if idx + 1 < values.len() {
-                buf.push(',');
-            }
-        }
-        buf.push('\n');
-        push_indent(buf, depth * indent);
-    } else {
-        for (idx, value) in values.iter().enumerate() {
-            stringify_value_to_buf(value, depth + 1, indent, buf);
-            if idx + 1 < values.len() {
-                buf.push(',');
-            }
-        }
+        buf.text("\n")?;
+        push_indent(buf, depth * indent)?;
     }
-    buf.push(']');
+    buf.text("]")
 }
 
-fn stringify_object_to_buf(
+fn stringify_object_to_buf<O: JsonOutput>(
     entries: &[(String, JsonValue)],
     depth: usize,
     indent: usize,
-    buf: &mut String,
-) {
+    buf: &mut O,
+) -> std::result::Result<(), O::Error> {
     if entries.is_empty() {
-        buf.push_str("{}");
-        return;
+        return buf.text("{}");
     }
 
-    buf.push('{');
-
+    buf.text("{")?;
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        if idx > 0 {
+            buf.text(",")?;
+        }
+        if indent > 0 {
+            buf.text("\n")?;
+            push_indent(buf, (depth + 1) * indent)?;
+        }
+        push_json_string(buf, key)?;
+        buf.text(if indent > 0 { ": " } else { ":" })?;
+        stringify_value_to_buf(value, depth + 1, indent, buf)?;
+    }
     if indent > 0 {
-        for (idx, (key, value)) in entries.iter().enumerate() {
-            buf.push('\n');
-            push_indent(buf, (depth + 1) * indent);
-            // Escape key inline
-            push_json_string(buf, key);
-            buf.push_str(": ");
-            stringify_value_to_buf(value, depth + 1, indent, buf);
-            if idx + 1 < entries.len() {
-                buf.push(',');
-            }
-        }
-        buf.push('\n');
-        push_indent(buf, depth * indent);
-    } else {
-        for (idx, (key, value)) in entries.iter().enumerate() {
-            push_json_string(buf, key);
-            buf.push(':');
-            stringify_value_to_buf(value, depth + 1, indent, buf);
-            if idx + 1 < entries.len() {
-                buf.push(',');
-            }
-        }
+        buf.text("\n")?;
+        push_indent(buf, depth * indent)?;
     }
-    buf.push('}');
+    buf.text("}")
 }
 
-fn stringify_primitive_to_buf(value: &crate::JsonPrimitive, buf: &mut String) {
+fn stringify_primitive_to_buf<O: JsonOutput>(
+    value: &crate::JsonPrimitive,
+    buf: &mut O,
+) -> std::result::Result<(), O::Error> {
     match value {
-        crate::StringOrNumberOrBoolOrNull::Null => buf.push_str("null"),
-        crate::StringOrNumberOrBoolOrNull::Bool(true) => buf.push_str("true"),
-        crate::StringOrNumberOrBoolOrNull::Bool(false) => buf.push_str("false"),
+        crate::StringOrNumberOrBoolOrNull::Null => buf.text("null"),
+        crate::StringOrNumberOrBoolOrNull::Bool(true) => buf.text("true"),
+        crate::StringOrNumberOrBoolOrNull::Bool(false) => buf.text("false"),
         crate::StringOrNumberOrBoolOrNull::Number(n) => {
-            buf.push_str(&crate::encode::primitives::format_json_number(*n));
+            buf.text(&crate::encode::primitives::format_json_number(*n))
         }
-        crate::StringOrNumberOrBoolOrNull::String(s) => {
-            push_json_string(buf, s);
-        }
+        crate::StringOrNumberOrBoolOrNull::String(s) => push_json_string(buf, s),
     }
 }
 
 /// Push spaces for indentation
 #[inline]
-fn push_indent(buf: &mut String, count: usize) {
-    for _ in 0..count {
-        buf.push(' ');
+fn push_indent<O: JsonOutput>(buf: &mut O, mut count: usize) -> std::result::Result<(), O::Error> {
+    const SPACES: &str = "                                                                ";
+    while count > 0 {
+        let chunk = count.min(SPACES.len());
+        buf.text(&SPACES[..chunk])?;
+        count -= chunk;
     }
+    Ok(())
 }
 
 /// Push a JSON-escaped string (with quotes) directly to buffer.
@@ -144,10 +183,10 @@ fn push_indent(buf: &mut String, count: usize) {
 /// The escaping is `serde_json`'s, the same as the streaming writer's (and JavaScript's
 /// `JSON.stringify`): `\b \f \n \r \t \" \\`, `\u00XX` for the other C0 controls, everything
 /// else as is. `--expand-paths safe` used to spell the same string differently.
-fn push_json_string(buf: &mut String, s: &str) {
+fn push_json_string<O: JsonOutput>(buf: &mut O, s: &str) -> std::result::Result<(), O::Error> {
     match serde_json::to_string(s) {
-        Ok(text) => buf.push_str(&text),
-        Err(_) => buf.push_str("\"\""),
+        Ok(text) => buf.text(&text),
+        Err(_) => buf.text("\"\""),
     }
 }
 
@@ -176,6 +215,89 @@ mod tests {
 
     fn null() -> JsonValue {
         JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null)
+    }
+
+    #[test]
+    fn direct_writer_matches_buffered_format_for_nested_values() {
+        let value = JsonValue::Object(vec![
+            ("quoted\"\nkey".to_string(), s("\0\u{8}\u{c}\t\r\n\\\" 😀")),
+            (
+                "values".to_string(),
+                JsonValue::Array(vec![
+                    n(1e21),
+                    n(-0.0),
+                    n(f64::NAN),
+                    n(5e-324),
+                    b(true),
+                    null(),
+                    JsonValue::Object(vec![]),
+                    JsonValue::Array(vec![]),
+                ]),
+            ),
+        ]);
+        for indent in [0, 1, 2, 16] {
+            let mut bytes = Vec::new();
+            write_json(&value, indent, &mut bytes).unwrap();
+            assert_eq!(String::from_utf8(bytes).unwrap(), stringify(&value, indent));
+        }
+    }
+
+    #[test]
+    fn direct_writer_propagates_partial_write_failure_immediately() {
+        struct FailingWriter {
+            remaining: usize,
+            failed: bool,
+        }
+        impl Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(!self.failed, "writer was called after failure");
+                if self.remaining == 0 {
+                    self.failed = true;
+                    return Err(io::Error::new(io::ErrorKind::StorageFull, "output full"));
+                }
+                let count = bytes.len().min(self.remaining);
+                self.remaining -= count;
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("the caller owns flushing");
+            }
+        }
+        let mut writer = FailingWriter {
+            remaining: 5,
+            failed: false,
+        };
+        let value = JsonValue::Array(vec![s("long string"), n(2.0)]);
+        let err = write_json(&value, 2, &mut writer).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(err.to_string(), "output full");
+        assert!(writer.failed);
+    }
+
+    #[test]
+    fn direct_writer_does_not_buffer_a_whole_array() {
+        struct CountingWriter {
+            bytes: usize,
+            largest_write: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes += bytes.len();
+                self.largest_write = self.largest_write.max(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let value = JsonValue::Array(vec![n(1.0); 10_000]);
+        let mut writer = CountingWriter {
+            bytes: 0,
+            largest_write: 0,
+        };
+        write_json(&value, 0, &mut writer).unwrap();
+        assert_eq!(writer.bytes, 20_001);
+        assert!(writer.largest_write < 64);
     }
 
     #[test]

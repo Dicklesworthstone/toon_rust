@@ -8,7 +8,7 @@ use crate::options::{DecodeOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMo
 use args::{Args, ExpandPathsArg, KeyFoldingArg, Mode};
 use clap::Parser;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 /// Runs the CLI entrypoint.
@@ -59,12 +59,21 @@ fn run_encode(args: &Args) -> Result<()> {
         replacer: None,
     };
 
-    // Encode
-    let toon_output = conversion::encode_to_toon_lines(&input, Some(options))?.join("\n");
-    write_output(args, &toon_output)?;
-
+    let lines = conversion::encode_to_toon_iter(&input, Some(options))?;
     if args.stats {
+        let toon_output = lines.collect::<Vec<_>>().join("\n");
+        write_output(args, &toon_output)?;
         report_stats(&input, &toon_output);
+    } else {
+        write_output_with(args, |writer| {
+            for (index, line) in lines.enumerate() {
+                if index > 0 {
+                    writer.write_all(b"\n")?;
+                }
+                writer.write_all(line.as_bytes())?;
+            }
+            Ok(())
+        })?;
     }
 
     // Success message to stderr if writing to file
@@ -80,9 +89,6 @@ fn run_encode(args: &Args) -> Result<()> {
 }
 
 fn run_decode(args: &Args) -> Result<()> {
-    // Read input (TOON)
-    let input = read_input(args)?;
-
     // Build decode options
     let options = DecodeOptions {
         indent: Some(usize::from(args.indent)),
@@ -93,14 +99,18 @@ fn run_decode(args: &Args) -> Result<()> {
         }),
     };
 
-    // Decode to JSON text
-    let json_output = conversion::decode_to_json_chunks(&input, Some(options))
-        .map_err(|err| ToonError::message(format!("Failed to decode TOON: {err}")))?
-        .concat();
-    write_output(args, &json_output)?;
-
     if args.stats {
+        let input = read_input(args)?;
+        let json_output = conversion::decode_to_json_chunks(&input, Some(options))
+            .map_err(decode_error)?
+            .concat();
+        write_output(args, &json_output)?;
         report_stats(&json_output, &input);
+    } else {
+        let value = read_decoded_input(args, options).map_err(decode_error)?;
+        write_output_with(args, |writer| {
+            json_stringify::write_json(&value, usize::from(args.indent), writer)
+        })?;
     }
 
     // Success message to stderr if writing to file
@@ -113,6 +123,46 @@ fn run_decode(args: &Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn decode_error(err: ToonError) -> ToonError {
+    match err {
+        ToonError::Io { .. } => err,
+        _ => ToonError::message(format!("Failed to decode TOON: {err}")),
+    }
+}
+
+fn read_decoded_input(args: &Args, options: DecodeOptions) -> Result<crate::JsonValue> {
+    if args.is_stdin() {
+        decode_reader(io::stdin().lock(), options, ToonError::stdin_read)
+    } else {
+        let path = args
+            .input
+            .as_ref()
+            .ok_or_else(|| ToonError::message("No input file specified"))?;
+        let file = File::open(path).map_err(|err| ToonError::file_read(path.clone(), err))?;
+        decode_reader(BufReader::new(file), options, |err| {
+            ToonError::file_read(path.clone(), err)
+        })
+    }
+}
+
+fn decode_reader(
+    reader: impl BufRead,
+    options: DecodeOptions,
+    read_error: impl Fn(io::Error) -> ToonError,
+) -> Result<crate::JsonValue> {
+    // Preserve the CR for the scanner to normalize exactly once. BufRead::lines would strip
+    // another CR and make malformed "-\r\r\n" list items valid only on this input path.
+    let lines = reader.split(b'\n').enumerate().map(|(index, line)| {
+        line.and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+        .map(|text| if index == 0 { strip_bom(text) } else { text })
+        .map_err(&read_error)
+    });
+    conversion::decode_toon_lines(lines, Some(options))
 }
 
 fn read_input(args: &Args) -> Result<String> {
@@ -154,17 +204,23 @@ fn read_file(path: &Path) -> Result<String> {
 /// Write the document and its final newline, then flush, so that every write error (a full
 /// device, a closed pipe) is reported instead of being lost when a buffer is dropped.
 fn write_output(args: &Args, data: &str) -> Result<()> {
+    write_output_with(args, |writer| writer.write_all(data.as_bytes()))
+}
+
+fn write_output_with(
+    args: &Args,
+    write_document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
     if let Some(path) = args.output_file() {
-        let mut file =
-            File::create(path).map_err(|e| ToonError::file_create(path.to_path_buf(), e))?;
-        file.write_all(data.as_bytes())
+        let file = File::create(path).map_err(|e| ToonError::file_create(path.to_path_buf(), e))?;
+        let mut file = BufWriter::new(file);
+        write_document(&mut file)
             .and_then(|()| file.write_all(b"\n"))
             .and_then(|()| file.flush())
             .map_err(|e| ToonError::file_write(path.to_path_buf(), e))?;
     } else {
-        let mut handle = io::stdout().lock();
-        handle
-            .write_all(data.as_bytes())
+        let mut handle = BufWriter::new(io::stdout().lock());
+        write_document(&mut handle)
             .and_then(|()| handle.write_all(b"\n"))
             .and_then(|()| handle.flush())
             .map_err(ToonError::stdout_write)?;
@@ -260,5 +316,70 @@ mod tests {
     fn bom_is_stripped_only_at_the_start() {
         assert_eq!(strip_bom("\u{feff}{}".to_string()), "{}");
         assert_eq!(strip_bom("a\u{feff}".to_string()), "a\u{feff}");
+    }
+
+    #[test]
+    fn line_reader_preserves_bom_crlf_and_duplicate_object_merges() {
+        let input = "\u{feff}root:\r\n  a: 1\r\nroot:\r\n  b: 2\r\n";
+        let value = decode_reader(
+            io::Cursor::new(input),
+            DecodeOptions::default(),
+            ToonError::stdin_read,
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            crate::JsonValue::Object(vec![(
+                "root".to_string(),
+                crate::JsonValue::Object(vec![
+                    ("a".to_string(), crate::JsonValue::from(1.0)),
+                    ("b".to_string(), crate::JsonValue::from(2.0)),
+                ]),
+            )])
+        );
+    }
+
+    #[test]
+    fn line_reader_preserves_input_failures_in_both_modes() {
+        for strict in [true, false] {
+            for input in [b"key: 1\n\xff".as_slice(), b"[0]:\n\xff".as_slice()] {
+                let result = decode_reader(
+                    io::Cursor::new(input),
+                    DecodeOptions {
+                        strict: Some(strict),
+                        ..Default::default()
+                    },
+                    ToonError::stdin_read,
+                );
+                assert!(
+                    matches!(result, Err(ToonError::Io { .. })),
+                    "input failure was lost"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_reader_normalizes_crlf_only_once() {
+        let input = "[1]:\n  -\r\r\n";
+        let reader_error = decode_reader(
+            io::Cursor::new(input),
+            DecodeOptions::default(),
+            ToonError::stdin_read,
+        )
+        .unwrap_err();
+        let text_error = conversion::decode_to_json_chunks(input, None).unwrap_err();
+        assert_eq!(reader_error.to_string(), text_error.to_string());
+
+        let valid = decode_reader(
+            io::Cursor::new("[1]:\r\n  -\r\n"),
+            DecodeOptions::default(),
+            ToonError::stdin_read,
+        )
+        .unwrap();
+        assert_eq!(
+            valid,
+            crate::JsonValue::Array(vec![crate::JsonValue::Object(vec![])])
+        );
     }
 }

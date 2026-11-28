@@ -1,25 +1,505 @@
 use crate::JsonStreamEvent;
 use crate::decode::parser::{
-    FieldName, is_array_header_content, is_key_value_content, map_row_values_to_primitives,
+    is_array_header_content, is_key_value_content, map_row_values_to_primitives,
     parse_array_header_line, parse_delimited_values, parse_key_token, parse_primitive_token,
 };
-use crate::decode::scanner::{
-    Depth, ParsedLine, StreamingLineCursor, create_scan_state, parse_lines_sync,
-};
+use crate::decode::scanner::{Depth, ParsedLine, create_scan_state};
 use crate::decode::validation::{
-    assert_expected_count, is_data_row, validate_no_blank_lines_in_range,
-    validate_no_extra_list_items, validate_no_extra_tabular_rows,
+    assert_expected_count, is_data_row, validate_no_extra_list_items,
+    validate_no_extra_tabular_rows,
 };
 use crate::error::{Result, ToonError};
 use crate::options::DecodeStreamOptions;
 use crate::shared::constants::{DEFAULT_DELIMITER, LIST_ITEM_MARKER, LIST_ITEM_PREFIX};
+use std::collections::VecDeque;
+use std::iter::FusedIterator;
+
+/// A lazy, fallible stream of TOON decoding events.
+///
+/// Only the current line, its events, and the open containers are retained. Input errors and
+/// malformed documents are returned once, after which the iterator is exhausted. Drain the
+/// iterator to validate the complete document, including array counts and trailing input.
+pub struct DecodeStream<I: Iterator<Item = Result<String>>> {
+    lines: I,
+    decoder: IncrementalDecoder,
+    input_finished: bool,
+    failed: bool,
+}
+
+pub(crate) enum DecodeStep {
+    Event(Result<JsonStreamEvent>),
+    Continue,
+    Finished,
+}
+
+pub(crate) type ResultLines<I> = std::iter::Map<I, fn(String) -> Result<String>>;
+
+impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
+    /// Construct a decoder without reading any input.
+    pub fn new(lines: I, options: Option<DecodeStreamOptions>) -> Self {
+        Self {
+            lines,
+            decoder: IncrementalDecoder::new(&options.unwrap_or_default()),
+            input_finished: false,
+            failed: false,
+        }
+    }
+
+    /// Process at most one source line, so async adapters can yield during long blank runs.
+    pub(crate) fn step(&mut self) -> DecodeStep {
+        if self.failed {
+            return DecodeStep::Finished;
+        }
+        if let Some(event) = self.decoder.events.pop_front() {
+            return DecodeStep::Event(Ok(event));
+        }
+        if self.input_finished {
+            return DecodeStep::Finished;
+        }
+        let result = match self.lines.next() {
+            Some(Ok(line)) => self.decoder.push_line(&line),
+            Some(Err(error)) => Err(error),
+            None => {
+                self.input_finished = true;
+                self.decoder.finish()
+            }
+        };
+        if let Err(error) = result {
+            self.failed = true;
+            self.decoder.events.clear();
+            return DecodeStep::Event(Err(error));
+        }
+        self.decoder
+            .events
+            .pop_front()
+            .map_or(DecodeStep::Continue, |event| DecodeStep::Event(Ok(event)))
+    }
+}
+
+impl<I: Iterator<Item = Result<String>>> Iterator for DecodeStream<I> {
+    type Item = Result<JsonStreamEvent>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.step() {
+                DecodeStep::Event(event) => return Some(event),
+                DecodeStep::Continue => {}
+                DecodeStep::Finished => return None,
+            }
+        }
+    }
+}
+
+impl<I: Iterator<Item = Result<String>>> FusedIterator for DecodeStream<I> {}
+
+/// Decode fallible input lines lazily, preserving reader errors.
+pub fn decode_stream_from_lines<I: IntoIterator<Item = Result<String>>>(
+    lines: I,
+    options: Option<DecodeStreamOptions>,
+) -> DecodeStream<I::IntoIter> {
+    DecodeStream::new(lines.into_iter(), options)
+}
+
+/// Decode owned text lines lazily.
+pub fn decode_stream_iter<I: IntoIterator<Item = String>>(
+    lines: I,
+    options: Option<DecodeStreamOptions>,
+) -> DecodeStream<ResultLines<I::IntoIter>> {
+    DecodeStream::new(lines.into_iter().map(Ok), options)
+}
+
+#[derive(Debug)]
+enum RootState {
+    Initial,
+    /// A primitive is a root only if there is no second nonblank line.
+    Primitive(ParsedLine),
+    Active,
+    Complete,
+}
 
 #[derive(Debug, Clone, Copy)]
-pub struct DecoderContext {
-    pub indent: usize,
-    pub strict: bool,
-    /// Number of objects and arrays open around the value being decoded.
-    pub nesting: usize,
+enum ObjectKind {
+    Root,
+    Nested,
+    ListItem,
+}
+
+#[derive(Debug)]
+enum Frame {
+    Object {
+        kind: ObjectKind,
+        min_depth: Depth,
+        fields_depth: Option<Depth>,
+    },
+    Array {
+        header: crate::decode::parser::ArrayHeaderInfo,
+        item_depth: Depth,
+        count: usize,
+        /// A blank is invalid only if another line is consumed inside this array.
+        pending_blank: Option<usize>,
+    },
+}
+
+struct IncrementalDecoder {
+    indent: usize,
+    strict: bool,
+    scan: crate::decode::scanner::StreamingScanState,
+    root: RootState,
+    stack: Vec<Frame>,
+    events: VecDeque<JsonStreamEvent>,
+}
+
+impl IncrementalDecoder {
+    fn new(options: &DecodeStreamOptions) -> Self {
+        Self {
+            indent: options.indent.unwrap_or(2),
+            strict: options.strict.unwrap_or(true),
+            scan: create_scan_state(),
+            root: RootState::Initial,
+            stack: Vec::new(),
+            events: VecDeque::new(),
+        }
+    }
+
+    fn push_line(&mut self, raw: &str) -> Result<()> {
+        let parsed = crate::decode::scanner::parse_line_incremental(
+            raw,
+            &mut self.scan,
+            self.indent,
+            self.strict,
+        )?;
+        let Some(line) = parsed else {
+            if self.strict {
+                for frame in &mut self.stack {
+                    if let Frame::Array {
+                        count,
+                        pending_blank,
+                        ..
+                    } = frame
+                        && *count > 0
+                    {
+                        pending_blank.get_or_insert(self.scan.line_number);
+                    }
+                }
+            }
+            // Retain only the first relevant blank per active array, not every blank line.
+            self.scan.blank_lines.clear();
+            return Ok(());
+        };
+        match std::mem::replace(&mut self.root, RootState::Active) {
+            RootState::Initial => return self.start_root(line),
+            RootState::Primitive(first) => {
+                // Two nonblank lines cannot form a primitive document. The first must parse
+                // as an object field, exactly as in the materialized decoder.
+                self.start_object(ObjectKind::Root, 0, first.line_number)?;
+                self.key_value(&first.content, 0, first.line_number)?;
+            }
+            previous => self.root = previous,
+        }
+        self.process_line(&line)
+    }
+
+    fn start_root(&mut self, line: ParsedLine) -> Result<()> {
+        if is_array_header_content(&line.content)
+            && let Some(header) = parse_array_header_line(&line.content, DEFAULT_DELIMITER)?
+        {
+            self.start_array(header, 0, line.line_number)?;
+        } else if is_key_value_content(&line.content) {
+            self.start_object(ObjectKind::Root, 0, line.line_number)?;
+            self.key_value(&line.content, 0, line.line_number)?;
+        } else {
+            self.root = RootState::Primitive(line);
+        }
+        Ok(())
+    }
+
+    fn check_nesting(&self, line_number: usize) -> Result<()> {
+        if self.stack.len() >= MAX_NESTING_DEPTH {
+            return Err(ToonError::validation(
+                line_number,
+                format!("Nesting depth exceeds {MAX_NESTING_DEPTH} levels"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_object(
+        &mut self,
+        kind: ObjectKind,
+        min_depth: Depth,
+        line_number: usize,
+    ) -> Result<()> {
+        self.check_nesting(line_number)?;
+        self.events.push_back(JsonStreamEvent::StartObject);
+        self.stack.push(Frame::Object {
+            kind,
+            min_depth,
+            fields_depth: match kind {
+                ObjectKind::Root | ObjectKind::ListItem => Some(min_depth),
+                ObjectKind::Nested => None,
+            },
+        });
+        Ok(())
+    }
+}
+
+impl IncrementalDecoder {
+    fn start_array(
+        &mut self,
+        parsed: crate::decode::parser::ArrayHeaderParseResult,
+        base_depth: Depth,
+        line_number: usize,
+    ) -> Result<()> {
+        self.check_nesting(line_number)?;
+        let header = parsed.header;
+        self.events.push_back(JsonStreamEvent::StartArray {
+            length: header.length,
+        });
+        if let Some(values) = parsed.inline_values {
+            let tokens = parse_delimited_values(&values, header.delimiter);
+            let values = map_row_values_to_primitives(&tokens)?;
+            assert_expected_count(
+                values.len(),
+                header.length,
+                "inline array items",
+                self.strict,
+            )?;
+            self.events.extend(
+                values
+                    .into_iter()
+                    .map(|value| JsonStreamEvent::Primitive { value }),
+            );
+            self.events.push_back(JsonStreamEvent::EndArray);
+            if self.stack.is_empty() {
+                self.root = RootState::Complete;
+            }
+        } else {
+            self.stack.push(Frame::Array {
+                header,
+                item_depth: base_depth + 1,
+                count: 0,
+                pending_blank: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn key_value(&mut self, content: &str, base_depth: Depth, line_number: usize) -> Result<()> {
+        if let Some(parsed) = parse_array_header_line(content, DEFAULT_DELIMITER)?
+            && let Some(key) = parsed.header.key.clone()
+        {
+            self.events.push_back(JsonStreamEvent::Key {
+                key,
+                was_quoted: parsed.header.key_was_quoted,
+            });
+            return self.start_array(parsed, base_depth, line_number);
+        }
+        let (key, end, was_quoted) = parse_key_token(content, 0)?;
+        self.events
+            .push_back(JsonStreamEvent::Key { key, was_quoted });
+        let rest = content[end..].trim();
+        if rest.is_empty() {
+            self.start_object(ObjectKind::Nested, base_depth + 1, line_number)?;
+        } else {
+            self.events.push_back(JsonStreamEvent::Primitive {
+                value: parse_primitive_token(rest)?,
+            });
+        }
+        Ok(())
+    }
+
+    /// Close completed containers until the frame that owns this line is on top.
+    fn process_line(&mut self, line: &ParsedLine) -> Result<()> {
+        loop {
+            let Some(frame) = self.stack.last_mut() else {
+                if self.strict {
+                    return Err(ToonError::validation(
+                        line.line_number,
+                        "Unexpected content after the document root",
+                    ));
+                }
+                return Ok(());
+            };
+            match frame {
+                Frame::Object {
+                    kind,
+                    min_depth,
+                    fields_depth,
+                } => {
+                    if !matches!(kind, ObjectKind::Root)
+                        && (line.depth < *min_depth
+                            || (matches!(kind, ObjectKind::ListItem)
+                                && is_list_item(&line.content)))
+                    {
+                        self.close_frame(Some(line))?;
+                        continue;
+                    }
+                    if self.strict {
+                        if fields_depth.is_none() && line.depth > *min_depth {
+                            return Err(depth_jump(line, *min_depth));
+                        }
+                        if let Some(depth) = fields_depth
+                            && line.depth != *depth
+                        {
+                            return Err(over_indented_line(line, *depth));
+                        }
+                    }
+                    fields_depth.get_or_insert(line.depth);
+                    self.consume_line()?;
+                    return self.key_value(&line.content, line.depth, line.line_number);
+                }
+                Frame::Array {
+                    header,
+                    item_depth,
+                    count,
+                    ..
+                } => {
+                    let tabular = header.fields.is_some();
+                    let valid_row = line.depth == *item_depth
+                        && if tabular {
+                            is_data_row(&line.content, header.delimiter)
+                        } else {
+                            is_list_item(&line.content)
+                        };
+                    if !valid_row || (self.strict && *count >= header.length) {
+                        self.close_frame(Some(line))?;
+                        continue;
+                    }
+                    *count += 1;
+                    self.consume_line()?;
+                    return if tabular {
+                        self.tabular_row(line)
+                    } else {
+                        self.list_item(line)
+                    };
+                }
+            }
+        }
+    }
+
+    fn consume_line(&self) -> Result<()> {
+        for frame in self.stack.iter().rev() {
+            if let Frame::Array {
+                header,
+                pending_blank: Some(line_number),
+                ..
+            } = frame
+            {
+                let context = if header.fields.is_some() {
+                    "tabular array"
+                } else {
+                    "list array"
+                };
+                return Err(ToonError::message(format!(
+                    "Line {line_number}: Blank lines inside {context} are not allowed in strict mode"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn tabular_row(&mut self, line: &ParsedLine) -> Result<()> {
+        self.check_nesting(line.line_number)?;
+        let Some(Frame::Array { header, .. }) = self.stack.last() else {
+            return Err(ToonError::event_stream("Tabular row outside of array"));
+        };
+        let fields = header
+            .fields
+            .as_ref()
+            .ok_or_else(|| ToonError::event_stream("Tabular array is missing fields"))?;
+        let tokens = parse_delimited_values(&line.content, header.delimiter);
+        assert_expected_count(
+            tokens.len(),
+            fields.len(),
+            "tabular row values",
+            self.strict,
+        )?;
+        let values = map_row_values_to_primitives(&tokens)?;
+        self.events.push_back(JsonStreamEvent::StartObject);
+        for (index, field) in fields.iter().enumerate() {
+            self.events.push_back(JsonStreamEvent::Key {
+                key: field.name.clone(),
+                was_quoted: field.was_quoted,
+            });
+            self.events.push_back(JsonStreamEvent::Primitive {
+                value: values
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(crate::StringOrNumberOrBoolOrNull::Null),
+            });
+        }
+        self.events.push_back(JsonStreamEvent::EndObject);
+        Ok(())
+    }
+
+    fn list_item(&mut self, line: &ParsedLine) -> Result<()> {
+        let content = line.content.strip_prefix(LIST_ITEM_PREFIX).unwrap_or("");
+        if content.trim().is_empty() {
+            self.check_nesting(line.line_number)?;
+            self.events.push_back(JsonStreamEvent::StartObject);
+            self.events.push_back(JsonStreamEvent::EndObject);
+        } else if is_array_header_content(content)
+            && let Some(parsed) = parse_array_header_line(content, DEFAULT_DELIMITER)?
+        {
+            self.start_array(parsed, line.depth, line.line_number)?;
+        } else if is_key_value_content(content) {
+            self.start_object(ObjectKind::ListItem, line.depth + 1, line.line_number)?;
+            self.key_value(content, line.depth + 1, line.line_number)?;
+        } else {
+            self.events.push_back(JsonStreamEvent::Primitive {
+                value: parse_primitive_token(content)?,
+            });
+        }
+        Ok(())
+    }
+
+    fn close_frame(&mut self, next: Option<&ParsedLine>) -> Result<()> {
+        match self.stack.pop() {
+            Some(Frame::Object { .. }) => self.events.push_back(JsonStreamEvent::EndObject),
+            Some(Frame::Array {
+                header,
+                item_depth,
+                count,
+                ..
+            }) => {
+                if header.fields.is_some() {
+                    assert_expected_count(count, header.length, "tabular rows", self.strict)?;
+                    validate_no_extra_tabular_rows(next, item_depth, &header, self.strict)?;
+                } else {
+                    assert_expected_count(count, header.length, "list array items", self.strict)?;
+                    validate_no_extra_list_items(next, item_depth, header.length, self.strict)?;
+                }
+                self.events.push_back(JsonStreamEvent::EndArray);
+            }
+            None => {}
+        }
+        if self.stack.is_empty() {
+            self.root = RootState::Complete;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        match std::mem::replace(&mut self.root, RootState::Complete) {
+            RootState::Initial => {
+                self.events.push_back(JsonStreamEvent::StartObject);
+                self.events.push_back(JsonStreamEvent::EndObject);
+            }
+            RootState::Primitive(line) => self.events.push_back(JsonStreamEvent::Primitive {
+                value: parse_primitive_token(line.content.trim())?,
+            }),
+            RootState::Active | RootState::Complete => {
+                while !self.stack.is_empty() {
+                    self.close_frame(None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_list_item(content: &str) -> bool {
+    content.starts_with(LIST_ITEM_PREFIX) || content == LIST_ITEM_MARKER
 }
 
 /// The deepest nesting of objects and arrays a document may have.
@@ -27,25 +507,6 @@ pub struct DecoderContext {
 /// It is the JSON reader's limit (`serde_json` refuses a 128th nested container), so every
 /// decoded value can be read back as JSON. Deeper TOON used to overflow the stack and abort.
 pub const MAX_NESTING_DEPTH: usize = 127;
-
-impl DecoderContext {
-    /// The context inside one more object or array.
-    fn inside_container(self, line_number: usize) -> Result<Self> {
-        let nesting = self.nesting + 1;
-        if nesting > MAX_NESTING_DEPTH {
-            return Err(ToonError::validation(
-                line_number,
-                format!("Nesting depth exceeds {MAX_NESTING_DEPTH} levels"),
-            ));
-        }
-        Ok(Self { nesting, ..self })
-    }
-}
-
-/// The line number of the line the cursor consumed last (the line that opens a container).
-fn current_line_number(cursor: &StreamingLineCursor) -> usize {
-    cursor.current().map_or(0, |line| line.line_number)
-}
 
 /// Decode TOON input into a stream of JSON events.
 ///
@@ -57,71 +518,7 @@ pub fn decode_stream_sync(
     source: impl IntoIterator<Item = String>,
     options: Option<DecodeStreamOptions>,
 ) -> Result<Vec<JsonStreamEvent>> {
-    let options = options.unwrap_or(DecodeStreamOptions {
-        indent: None,
-        strict: None,
-    });
-    let context = DecoderContext {
-        indent: options.indent.unwrap_or(2),
-        strict: options.strict.unwrap_or(true),
-        nesting: 0,
-    };
-
-    let mut scan_state = create_scan_state();
-    let lines = parse_lines_sync(source, context.indent, context.strict, &mut scan_state)?;
-    let mut cursor = StreamingLineCursor::new(lines, scan_state.blank_lines);
-
-    let mut events = Vec::new();
-
-    let first = cursor.peek_sync().cloned();
-    let Some(first) = first else {
-        events.push(JsonStreamEvent::StartObject);
-        events.push(JsonStreamEvent::EndObject);
-        return Ok(events);
-    };
-
-    if is_array_header_content(&first.content)
-        && let Some(header_info) = parse_array_header_line(&first.content, DEFAULT_DELIMITER)?
-    {
-        cursor.advance_sync();
-        decode_array_from_header_sync(&mut events, header_info, &mut cursor, 0, context)?;
-        // The root array is the whole document; a line after it used to be ignored silently.
-        if context.strict
-            && let Some(extra) = cursor.peek_sync()
-        {
-            return Err(ToonError::validation(
-                extra.line_number,
-                "Unexpected content after the document root",
-            ));
-        }
-        return Ok(events);
-    }
-
-    cursor.advance_sync();
-    let has_more = !cursor.at_end_sync();
-    if !has_more && !is_key_value_line_sync(&first) {
-        events.push(JsonStreamEvent::Primitive {
-            value: parse_primitive_token(first.content.trim())?,
-        });
-        return Ok(events);
-    }
-
-    let context = context.inside_container(first.line_number)?;
-    events.push(JsonStreamEvent::StartObject);
-    decode_key_value_sync(&mut events, &first.content, &mut cursor, 0, context)?;
-
-    // Every remaining line belongs to the root object. A deeper line that no nested block
-    // consumed used to end the decode, dropping it and every later line without a word.
-    while let Some(line) = cursor.peek_sync().cloned() {
-        if line.depth != 0 && context.strict {
-            return Err(over_indented_line(&line, 0));
-        }
-        cursor.advance_sync();
-        decode_key_value_sync(&mut events, &line.content, &mut cursor, line.depth, context)?;
-    }
-
-    events.push(JsonStreamEvent::EndObject);
-    Ok(events)
+    decode_stream_iter(source, options).collect()
 }
 
 fn over_indented_line(line: &ParsedLine, expected_depth: Depth) -> ToonError {
@@ -144,429 +541,7 @@ fn depth_jump(line: &ParsedLine, expected_depth: Depth) -> ToonError {
     )
 }
 
-fn decode_key_value_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    content: &str,
-    cursor: &mut StreamingLineCursor,
-    base_depth: Depth,
-    options: DecoderContext,
-) -> Result<()> {
-    if let Some(header_info) = parse_array_header_line(content, DEFAULT_DELIMITER)?
-        && let Some(key) = header_info.header.key.clone()
-    {
-        events.push(JsonStreamEvent::Key {
-            key,
-            was_quoted: header_info.header.key_was_quoted,
-        });
-        decode_array_from_header_sync(events, header_info, cursor, base_depth, options)?;
-        return Ok(());
-    }
-
-    let (key, end, is_quoted) = parse_key_token(content, 0)?;
-    let rest = content[end..].trim();
-
-    events.push(JsonStreamEvent::Key {
-        key,
-        was_quoted: is_quoted,
-    });
-
-    if rest.is_empty() {
-        let inner = options.inside_container(current_line_number(cursor))?;
-        let next_line = cursor.peek_sync();
-        if let Some(next) = next_line
-            && next.depth > base_depth
-        {
-            events.push(JsonStreamEvent::StartObject);
-            decode_object_fields_sync(events, cursor, base_depth + 1, inner)?;
-            events.push(JsonStreamEvent::EndObject);
-            return Ok(());
-        }
-
-        events.push(JsonStreamEvent::StartObject);
-        events.push(JsonStreamEvent::EndObject);
-        return Ok(());
-    }
-
-    events.push(JsonStreamEvent::Primitive {
-        value: parse_primitive_token(rest)?,
-    });
-    Ok(())
-}
-
-fn decode_object_fields_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    cursor: &mut StreamingLineCursor,
-    base_depth: Depth,
-    options: DecoderContext,
-) -> Result<()> {
-    let mut computed_depth: Option<Depth> = None;
-
-    while let Some(line) = cursor.peek_sync().cloned() {
-        if line.depth < base_depth {
-            break;
-        }
-
-        // The first field fixes the depth of its siblings; it may sit one level deeper than its
-        // parent, not two.
-        if computed_depth.is_none() && options.strict && line.depth > base_depth {
-            return Err(depth_jump(&line, base_depth));
-        }
-        let fields_depth = *computed_depth.get_or_insert(line.depth);
-
-        // A line deeper than the fields that the previous field did not consume (it held a
-        // primitive) is malformed. Strict mode reports it; lenient mode keeps it as a field of
-        // this object instead of dropping it and the rest of the document.
-        if line.depth != fields_depth && options.strict {
-            return Err(over_indented_line(&line, fields_depth));
-        }
-
-        cursor.advance_sync();
-        decode_key_value_sync(events, &line.content, cursor, line.depth, options)?;
-    }
-
-    Ok(())
-}
-
-fn decode_array_from_header_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    header_info: crate::decode::parser::ArrayHeaderParseResult,
-    cursor: &mut StreamingLineCursor,
-    base_depth: Depth,
-    options: DecoderContext,
-) -> Result<()> {
-    let header = header_info.header;
-    let inline_values = header_info.inline_values;
-    let options = options.inside_container(current_line_number(cursor))?;
-
-    events.push(JsonStreamEvent::StartArray {
-        length: header.length,
-    });
-
-    if let Some(inline_values) = inline_values {
-        decode_inline_primitive_array_sync(events, &header, &inline_values, options)?;
-        events.push(JsonStreamEvent::EndArray);
-        return Ok(());
-    }
-
-    if header.fields.is_some() {
-        decode_tabular_array_sync(events, &header, cursor, base_depth, options)?;
-        events.push(JsonStreamEvent::EndArray);
-        return Ok(());
-    }
-
-    decode_list_array_sync(events, &header, cursor, base_depth, options)?;
-    events.push(JsonStreamEvent::EndArray);
-    Ok(())
-}
-
-fn decode_inline_primitive_array_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    header: &crate::decode::parser::ArrayHeaderInfo,
-    inline_values: &str,
-    options: DecoderContext,
-) -> Result<()> {
-    if inline_values.trim().is_empty() {
-        assert_expected_count(0, header.length, "inline array items", options.strict)?;
-        return Ok(());
-    }
-
-    let values = parse_delimited_values(inline_values, header.delimiter);
-    let primitives = map_row_values_to_primitives(&values)?;
-
-    assert_expected_count(
-        primitives.len(),
-        header.length,
-        "inline array items",
-        options.strict,
-    )?;
-
-    for primitive in primitives {
-        events.push(JsonStreamEvent::Primitive { value: primitive });
-    }
-
-    Ok(())
-}
-
-fn decode_tabular_array_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    header: &crate::decode::parser::ArrayHeaderInfo,
-    cursor: &mut StreamingLineCursor,
-    base_depth: Depth,
-    options: DecoderContext,
-) -> Result<()> {
-    let row_depth = base_depth + 1;
-    let mut row_count = 0usize;
-    let mut start_line: Option<usize> = None;
-    let mut end_line: Option<usize> = None;
-
-    // Strict mode stops at the declared count and reports a surplus row below. Lenient mode
-    // never lets `[N]` truncate the block (spec §14.1): the surplus rows used to stay
-    // unconsumed and end the whole document.
-    while !options.strict || row_count < header.length {
-        let line = cursor.peek_sync().cloned();
-        let Some(line) = line else {
-            break;
-        };
-        if line.depth < row_depth {
-            break;
-        }
-
-        // Spec §9.3: at row depth, a line whose first unquoted colon precedes the first
-        // unquoted delimiter is a key-value line and ends the rows.
-        if line.depth == row_depth && is_data_row(&line.content, header.delimiter) {
-            // Count the row object only when a row exists. Empty tabular arrays may
-            // reach the array nesting limit without adding an object beneath it.
-            options.inside_container(line.line_number)?;
-            if start_line.is_none() {
-                start_line = Some(line.line_number);
-            }
-            end_line = Some(line.line_number);
-
-            cursor.advance_sync();
-            let values = parse_delimited_values(&line.content, header.delimiter);
-            let fields = header
-                .fields
-                .as_ref()
-                .ok_or_else(|| ToonError::message("Tabular array is missing header fields"))?;
-            assert_expected_count(
-                values.len(),
-                fields.len(),
-                "tabular row values",
-                options.strict,
-            )?;
-
-            let primitives = map_row_values_to_primitives(&values)?;
-            yield_object_from_fields(events, fields, &primitives);
-
-            row_count += 1;
-        } else {
-            break;
-        }
-    }
-
-    assert_expected_count(row_count, header.length, "tabular rows", options.strict)?;
-
-    if options.strict
-        && let (Some(start), Some(end)) = (start_line, end_line)
-    {
-        validate_no_blank_lines_in_range(
-            start,
-            end,
-            cursor.get_blank_lines(),
-            options.strict,
-            "tabular array",
-        )?;
-    }
-
-    validate_no_extra_tabular_rows(cursor.peek_sync(), row_depth, header, options.strict)?;
-    Ok(())
-}
-
-fn decode_list_array_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    header: &crate::decode::parser::ArrayHeaderInfo,
-    cursor: &mut StreamingLineCursor,
-    base_depth: Depth,
-    options: DecoderContext,
-) -> Result<()> {
-    let item_depth = base_depth + 1;
-    let mut item_count = 0usize;
-    let mut start_line: Option<usize> = None;
-    let mut end_line: Option<usize> = None;
-
-    // As for tabular rows: strict mode stops at `[N]`, lenient mode takes every item.
-    while !options.strict || item_count < header.length {
-        let line = cursor.peek_sync().cloned();
-        let Some(line) = line else {
-            break;
-        };
-        if line.depth < item_depth {
-            break;
-        }
-
-        let is_list_item =
-            line.content.starts_with(LIST_ITEM_PREFIX) || line.content == LIST_ITEM_MARKER;
-        if line.depth == item_depth && is_list_item {
-            if start_line.is_none() {
-                start_line = Some(line.line_number);
-            }
-            end_line = Some(line.line_number);
-
-            decode_list_item_sync(events, cursor, item_depth, options)?;
-
-            if let Some(current) = cursor.current() {
-                end_line = Some(current.line_number);
-            }
-
-            item_count += 1;
-        } else {
-            break;
-        }
-    }
-
-    assert_expected_count(
-        item_count,
-        header.length,
-        "list array items",
-        options.strict,
-    )?;
-
-    if options.strict
-        && let (Some(start), Some(end)) = (start_line, end_line)
-    {
-        validate_no_blank_lines_in_range(
-            start,
-            end,
-            cursor.get_blank_lines(),
-            options.strict,
-            "list array",
-        )?;
-    }
-
-    validate_no_extra_list_items(
-        cursor.peek_sync(),
-        item_depth,
-        header.length,
-        options.strict,
-    )?;
-    Ok(())
-}
-
-fn decode_list_item_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    cursor: &mut StreamingLineCursor,
-    base_depth: Depth,
-    options: DecoderContext,
-) -> Result<()> {
-    let line = cursor
-        .next_sync()
-        .ok_or_else(|| ToonError::message("Expected list item"))?;
-    // The context inside an object item; checked only where an item opens an object.
-    let object_item = || options.inside_container(line.line_number);
-
-    if line.content == LIST_ITEM_MARKER {
-        object_item()?;
-        events.push(JsonStreamEvent::StartObject);
-        events.push(JsonStreamEvent::EndObject);
-        return Ok(());
-    }
-
-    let after_hyphen = if line.content.starts_with(LIST_ITEM_PREFIX) {
-        line.content[LIST_ITEM_PREFIX.len()..].to_string()
-    } else {
-        return Err(ToonError::message(format!(
-            "Expected list item to start with \"{LIST_ITEM_PREFIX}\""
-        )));
-    };
-
-    if after_hyphen.trim().is_empty() {
-        object_item()?;
-        events.push(JsonStreamEvent::StartObject);
-        events.push(JsonStreamEvent::EndObject);
-        return Ok(());
-    }
-
-    if is_array_header_content(&after_hyphen)
-        && let Some(header_info) = parse_array_header_line(&after_hyphen, DEFAULT_DELIMITER)?
-    {
-        decode_array_from_header_sync(events, header_info, cursor, base_depth, options)?;
-        return Ok(());
-    }
-
-    if let Some(header_info) = parse_array_header_line(&after_hyphen, DEFAULT_DELIMITER)?
-        && header_info.header.key.is_some()
-        && header_info.header.fields.is_some()
-    {
-        let header = header_info.header;
-        let inner = object_item()?;
-        events.push(JsonStreamEvent::StartObject);
-        events.push(JsonStreamEvent::Key {
-            key: header.key.clone().unwrap_or_default(),
-            was_quoted: header.key_was_quoted,
-        });
-        decode_array_from_header_sync(
-            events,
-            crate::decode::parser::ArrayHeaderParseResult {
-                header,
-                inline_values: header_info.inline_values,
-            },
-            cursor,
-            base_depth + 1,
-            inner,
-        )?;
-
-        decode_list_item_fields_sync(events, cursor, base_depth + 1, inner)?;
-        events.push(JsonStreamEvent::EndObject);
-        return Ok(());
-    }
-
-    if is_key_value_content(&after_hyphen) {
-        let inner = object_item()?;
-        events.push(JsonStreamEvent::StartObject);
-        decode_key_value_sync(events, &after_hyphen, cursor, base_depth + 1, inner)?;
-
-        decode_list_item_fields_sync(events, cursor, base_depth + 1, inner)?;
-        events.push(JsonStreamEvent::EndObject);
-        return Ok(());
-    }
-
-    events.push(JsonStreamEvent::Primitive {
-        value: parse_primitive_token(&after_hyphen)?,
-    });
-    Ok(())
-}
-
-/// The remaining fields of a list-item object, one level below the hyphen line.
-fn decode_list_item_fields_sync(
-    events: &mut Vec<JsonStreamEvent>,
-    cursor: &mut StreamingLineCursor,
-    fields_depth: Depth,
-    options: DecoderContext,
-) -> Result<()> {
-    while let Some(line) = cursor.peek_sync().cloned() {
-        if line.depth < fields_depth
-            || line.content.starts_with(LIST_ITEM_PREFIX)
-            || line.content == LIST_ITEM_MARKER
-        {
-            break;
-        }
-        // As in `decode_object_fields_sync`: a deeper line nobody consumed is an error in
-        // strict mode and a field of this object in lenient mode, never silently dropped.
-        if line.depth > fields_depth && options.strict {
-            return Err(over_indented_line(&line, fields_depth));
-        }
-        cursor.advance_sync();
-        decode_key_value_sync(events, &line.content, cursor, line.depth, options)?;
-    }
-    Ok(())
-}
-
-fn yield_object_from_fields(
-    events: &mut Vec<JsonStreamEvent>,
-    fields: &[FieldName],
-    primitives: &[crate::JsonPrimitive],
-) {
-    events.push(JsonStreamEvent::StartObject);
-    for (idx, field) in fields.iter().enumerate() {
-        events.push(JsonStreamEvent::Key {
-            key: field.name.clone(),
-            was_quoted: field.was_quoted,
-        });
-        if let Some(value) = primitives.get(idx) {
-            events.push(JsonStreamEvent::Primitive {
-                value: value.clone(),
-            });
-        } else {
-            events.push(JsonStreamEvent::Primitive {
-                value: crate::StringOrNumberOrBoolOrNull::Null,
-            });
-        }
-    }
-    events.push(JsonStreamEvent::EndObject);
-}
-
-/// A key-value line has a colon outside quotes, at the root exactly as in a list item (the root
-/// used to count any colon, so `a"b: c` meant an object there and a string in a list).
+#[cfg(test)]
 fn is_key_value_line_sync(line: &ParsedLine) -> bool {
     is_key_value_content(&line.content)
 }
@@ -575,6 +550,7 @@ fn is_key_value_line_sync(line: &ParsedLine) -> bool {
 mod tests {
     use super::*;
     use crate::StringOrNumberOrBoolOrNull;
+    use std::cell::Cell;
 
     fn decode(input: &str) -> Vec<JsonStreamEvent> {
         decode_stream_sync(input.lines().map(String::from), None).unwrap()
@@ -589,6 +565,127 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn lazy_decoder_reads_only_the_requested_tabular_row() {
+        let read = Cell::new(0);
+        let lines = (0..=100_000).map(|index| {
+            read.set(read.get() + 1);
+            if index == 0 {
+                "[100000]{id}:".to_string()
+            } else {
+                format!("  {index}")
+            }
+        });
+        let mut stream = decode_stream_iter(lines, None);
+        assert_eq!(read.get(), 0);
+        assert_eq!(
+            stream.next().unwrap().unwrap(),
+            JsonStreamEvent::StartArray { length: 100_000 }
+        );
+        assert_eq!(read.get(), 1);
+        assert_eq!(
+            stream.next().unwrap().unwrap(),
+            JsonStreamEvent::StartObject
+        );
+        assert_eq!(read.get(), 2);
+        assert!(matches!(
+            stream.next().unwrap().unwrap(),
+            JsonStreamEvent::Key { .. }
+        ));
+        assert!(matches!(
+            stream.next().unwrap().unwrap(),
+            JsonStreamEvent::Primitive { .. }
+        ));
+        assert_eq!(stream.next().unwrap().unwrap(), JsonStreamEvent::EndObject);
+        assert_eq!(
+            read.get(),
+            2,
+            "queued row events must not pull another input line"
+        );
+        drop(stream);
+        assert_eq!(read.get(), 2, "dropping a stream must not consume its tail");
+    }
+
+    #[test]
+    fn lazy_decoder_preserves_reader_error_and_is_fused() {
+        let read = Cell::new(0);
+        let lines = std::iter::from_fn(|| {
+            let index = read.get();
+            read.set(index + 1);
+            Some(match index {
+                0 => Ok("[2]:".to_string()),
+                1 => Ok("  - 1".to_string()),
+                2 => Err(ToonError::stdin_read(std::io::Error::other(
+                    "reader failed",
+                ))),
+                _ => panic!("the decoder read after a source error"),
+            })
+        });
+        let mut stream = decode_stream_from_lines(lines, None);
+        assert!(stream.next().unwrap().is_ok());
+        assert!(stream.next().unwrap().is_ok());
+        assert_eq!(
+            stream.next().unwrap().unwrap_err().to_string(),
+            "Failed to read stdin: reader failed"
+        );
+        assert!(stream.next().is_none());
+        assert!(stream.next().is_none());
+        assert_eq!(read.get(), 3);
+    }
+
+    #[test]
+    fn lazy_decoder_validates_counts_at_eof_and_trailing_content() {
+        for input in [
+            "[2]:\n  - 1",
+            "[1]:\n  - 1\n  - 2",
+            "[1]: 1\nother: 2",
+            "42\nother: 2",
+        ] {
+            let mut stream = decode_stream_iter(input.lines().map(str::to_owned), None);
+            loop {
+                if stream
+                    .next()
+                    .expect("invalid document must return an error")
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            assert!(stream.next().is_none(), "failed streams are fused: {input}");
+        }
+    }
+
+    #[test]
+    fn lazy_decoder_keeps_blank_line_context_through_nested_items() {
+        for input in [
+            "[2]{id}:\n  1\n\n  2",
+            "[2]:\n  - x: 1\n\n  - x: 2",
+            "[1]:\n  - child:\n      a: 1\n\n      b: 2",
+        ] {
+            let error = decode_stream_iter(input.lines().map(str::to_owned), None)
+                .collect::<Result<Vec<_>>>()
+                .unwrap_err();
+            assert!(error.to_string().contains("Blank lines inside"), "{error}");
+            assert!(
+                decode_stream_iter(
+                    input.lines().map(str::to_owned),
+                    Some(DecodeStreamOptions {
+                        indent: None,
+                        strict: Some(false),
+                    })
+                )
+                .collect::<Result<Vec<_>>>()
+                .is_ok()
+            );
+        }
+        assert!(
+            decode_stream_iter("[1]:\n\n  - 1\n\n".split('\n').map(str::to_owned), None)
+                .collect::<Result<Vec<_>>>()
+                .is_ok(),
+            "blanks outside the item range remain valid"
+        );
     }
 
     #[test]

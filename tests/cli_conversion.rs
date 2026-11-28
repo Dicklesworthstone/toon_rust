@@ -1,4 +1,6 @@
-use toon::cli::conversion::{decode_to_json_chunks, encode_to_toon_lines};
+use toon::cli::conversion::{
+    decode_to_json_chunks, decode_toon_lines, encode_to_toon_iter, encode_to_toon_lines,
+};
 use toon::options::{DecodeOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode};
 
 #[test]
@@ -17,6 +19,41 @@ fn encode_to_toon_lines_rejects_invalid_json() {
     let input = r#"{"name": }"#;
     let err = encode_to_toon_lines(input, None).unwrap_err();
     assert!(err.to_string().contains("Failed to parse JSON"));
+}
+
+#[test]
+fn iterator_conversion_preserves_folding_and_delimiters() {
+    let lines = encode_to_toon_iter(
+        r#"{"data":{"items":[{"a":1,"b":"x|y"},{"b":"z","a":2}]}}"#,
+        Some(EncodeOptions {
+            delimiter: Some('|'),
+            key_folding: Some(KeyFoldingMode::Safe),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        lines.collect::<Vec<_>>(),
+        ["data.items[2|]{a|b}:", "  1|\"x|y\"", "  2|z"]
+    );
+}
+
+#[test]
+fn line_conversion_preserves_expansion_and_duplicate_key_rules() {
+    let input = "a.b: 1\na.c: 2\na:\n  d: 3";
+    let value = decode_toon_lines(
+        input.lines().map(|line| Ok(line.to_string())),
+        Some(DecodeOptions {
+            expand_paths: Some(ExpandPathsMode::Safe),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::Value::from(value),
+        serde_json::json!({"a":{"b":1.0,"c":2.0,"d":3.0}})
+    );
+    assert!(decode_toon_lines([Ok("a: 1".to_string()), Ok("a: 2".to_string())], None).is_err());
 }
 
 #[test]
