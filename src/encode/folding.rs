@@ -26,6 +26,26 @@ pub fn try_fold_key_chain(
     path_prefix: Option<&str>,
     flatten_depth: usize,
 ) -> Option<FoldResult> {
+    try_fold_key_chain_with_siblings(
+        key,
+        value,
+        |folded_key| siblings.contains(&folded_key),
+        options,
+        root_literal_keys,
+        path_prefix,
+        flatten_depth,
+    )
+}
+
+pub(crate) fn try_fold_key_chain_with_siblings(
+    key: &str,
+    value: &JsonValue,
+    sibling_contains: impl Fn(&str) -> bool,
+    options: &ResolvedEncodeOptions,
+    root_literal_keys: Option<&HashSet<String>>,
+    path_prefix: Option<&str>,
+    flatten_depth: usize,
+) -> Option<FoldResult> {
     if options.key_folding != KeyFoldingMode::Safe {
         return None;
     }
@@ -58,7 +78,7 @@ pub fn try_fold_key_chain(
         folded_key.push_str(seg);
     }
 
-    if siblings.iter().any(|sibling| *sibling == folded_key) {
+    if sibling_contains(&folded_key) {
         return None;
     }
 
@@ -87,10 +107,10 @@ fn collect_single_key_chain(
     max_depth: usize,
 ) -> (Vec<String>, Option<JsonValue>, JsonValue) {
     let mut segments = vec![start_key.to_string()];
-    let mut current_value = start_value.clone();
+    let mut current_value = start_value;
 
     while segments.len() < max_depth {
-        let JsonValue::Object(ref obj) = current_value else {
+        let JsonValue::Object(obj) = current_value else {
             break;
         };
 
@@ -98,20 +118,20 @@ fn collect_single_key_chain(
             break;
         }
 
-        let (next_key, next_value) = obj[0].clone();
-        segments.push(next_key);
+        let (next_key, next_value) = &obj[0];
+        segments.push(next_key.clone());
         current_value = next_value;
     }
 
     match current_value {
-        JsonValue::Object(entries) if is_empty_object(&entries) => {
-            let obj = JsonValue::Object(entries);
+        JsonValue::Object(entries) if is_empty_object(entries) => {
+            let obj = JsonValue::Object(entries.clone());
             (segments, None, obj)
         }
         JsonValue::Object(entries) => {
-            let remainder = JsonValue::Object(entries);
+            let remainder = JsonValue::Object(entries.clone());
             (segments, Some(remainder.clone()), remainder)
         }
-        other => (segments, None, other),
+        other => (segments, None, other.clone()),
     }
 }

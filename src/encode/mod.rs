@@ -4,6 +4,8 @@ pub mod normalize;
 pub mod primitives;
 pub mod replacer;
 
+pub use encoders::EncodeLines;
+
 #[cfg(feature = "async-stream")]
 pub mod async_encode;
 
@@ -20,11 +22,29 @@ use crate::shared::validation::is_valid_unquoted_key;
 use crate::{JsonStreamEvent, JsonValue};
 
 pub fn encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> String {
-    let lines = encode_lines(input, options);
-    lines.join("\n")
+    let mut output = String::new();
+    for (index, line) in encode_lines_iter(input, options).enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        output.push_str(&line);
+    }
+    output
 }
 
 pub fn encode_lines(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Vec<String> {
+    encode_lines_iter(input, options).collect()
+}
+
+/// Encode a JSON value as an owned iterator of TOON lines, without newlines.
+///
+/// Normalization and an optional replacer run before iteration. Output is then
+/// formatted on demand, retaining the unconsumed input rather than a complete
+/// encoded document. Dropping the iterator stops encoding immediately.
+pub fn encode_lines_iter(
+    input: impl Into<JsonValue>,
+    options: Option<EncodeOptions>,
+) -> EncodeLines {
     let resolved = resolve_encode_options(options);
     let normalized = normalize_json_value(input.into());
     let replaced = if let Some(replacer) = &resolved.replacer {
@@ -32,13 +52,15 @@ pub fn encode_lines(input: impl Into<JsonValue>, options: Option<EncodeOptions>)
     } else {
         normalized
     };
-    encoders::encode_json_value(&replaced, &resolved)
+    EncodeLines::new(replaced, resolved)
 }
 
-/// Encode a JSON value into a stream of events.
+/// Encode the normalized, replaced JSON input into structural events.
 ///
-/// This produces the same event sequence that `decode_stream_sync` would emit
-/// when decoding the TOON representation of this JSON value.
+/// Events preserve the input's nesting and object key order after normalization
+/// and the optional replacer. Key folding and tabular column ordering belong to
+/// the TOON line representation produced by [`encode_lines_iter`]; they do not
+/// transform this event sequence.
 #[must_use]
 pub fn encode_stream_events(
     input: impl Into<JsonValue>,
