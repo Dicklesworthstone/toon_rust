@@ -38,6 +38,118 @@ struct BuildState {
     strict: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EventContext {
+    Object { expects_value: bool },
+    Array,
+}
+
+/// Structural validation shared by the value builder and the JSON event writer.
+///
+/// Array lengths are annotations here: the decoder enforces them in strict mode, while
+/// lenient decoding deliberately permits a different number of items.
+#[derive(Debug, Default)]
+pub(crate) struct EventValidator {
+    stack: Vec<EventContext>,
+    has_root: bool,
+}
+
+impl EventValidator {
+    pub(crate) fn accept(&mut self, event: &JsonStreamEvent) -> Result<()> {
+        match event {
+            JsonStreamEvent::StartObject | JsonStreamEvent::StartArray { .. } => {
+                self.start_value()?;
+                if self.stack.len() >= crate::decode::decoders::MAX_NESTING_DEPTH {
+                    return Err(ToonError::event_stream(format!(
+                        "Nesting depth exceeds {} levels",
+                        crate::decode::decoders::MAX_NESTING_DEPTH
+                    )));
+                }
+                self.stack
+                    .push(if matches!(event, JsonStreamEvent::StartObject) {
+                        EventContext::Object {
+                            expects_value: false,
+                        }
+                    } else {
+                        EventContext::Array
+                    });
+            }
+            JsonStreamEvent::EndObject => {
+                match self.stack.last() {
+                    Some(EventContext::Object {
+                        expects_value: false,
+                    }) => {}
+                    Some(EventContext::Object {
+                        expects_value: true,
+                    }) => {
+                        return Err(ToonError::event_stream(
+                            "Object ended with a key without a value",
+                        ));
+                    }
+                    _ => return Err(ToonError::event_stream("Mismatched endObject event")),
+                }
+                self.stack.pop();
+            }
+            JsonStreamEvent::EndArray => {
+                if !matches!(self.stack.last(), Some(EventContext::Array)) {
+                    return Err(ToonError::event_stream("Mismatched endArray event"));
+                }
+                self.stack.pop();
+            }
+            JsonStreamEvent::Key { .. } => {
+                let Some(EventContext::Object { expects_value }) = self.stack.last_mut() else {
+                    return Err(ToonError::event_stream(
+                        "Key event outside of object context",
+                    ));
+                };
+                if *expects_value {
+                    return Err(ToonError::event_stream(
+                        "Key event before the previous key's value",
+                    ));
+                }
+                *expects_value = true;
+            }
+            JsonStreamEvent::Primitive { .. } => self.start_value()?,
+        }
+        Ok(())
+    }
+
+    fn start_value(&mut self) -> Result<()> {
+        match self.stack.last_mut() {
+            Some(EventContext::Object { expects_value }) => {
+                if !*expects_value {
+                    return Err(ToonError::event_stream(
+                        "Value event in object without preceding key",
+                    ));
+                }
+                *expects_value = false;
+            }
+            Some(EventContext::Array) => {}
+            None => {
+                if self.has_root {
+                    return Err(ToonError::event_stream(
+                        "Multiple root values in event stream",
+                    ));
+                }
+                self.has_root = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) -> Result<()> {
+        if !self.stack.is_empty() {
+            return Err(ToonError::event_stream(
+                "Incomplete event stream: unclosed objects or arrays",
+            ));
+        }
+        if !self.has_root {
+            return Err(ToonError::event_stream("No root value built from events"));
+        }
+        Ok(())
+    }
+}
+
 /// Build a decoded node tree from a stream of events.
 ///
 /// Sibling keys are unique in the result: a repeated key is resolved by the deep-merge rule of
@@ -51,16 +163,32 @@ pub fn build_node_from_events(
     events: impl IntoIterator<Item = JsonStreamEvent>,
     strict: bool,
 ) -> Result<NodeValue> {
+    build_node_from_fallible_events(events.into_iter().map(Ok), strict)
+}
+
+/// Build a value directly from fallible events without buffering the event stream.
+///
+/// # Errors
+///
+/// Propagates input errors and rejects malformed event sequences or strict-mode conflicts.
+pub fn build_node_from_fallible_events(
+    events: impl IntoIterator<Item = Result<JsonStreamEvent>>,
+    strict: bool,
+) -> Result<NodeValue> {
     let mut state = BuildState {
         stack: Vec::new(),
         root: None,
         strict,
     };
+    let mut validator = EventValidator::default();
 
     for event in events {
+        let event = event?;
+        validator.accept(&event)?;
         apply_event(&mut state, event)?;
     }
 
+    validator.finish()?;
     finalize_state(state)
 }
 
@@ -510,6 +638,85 @@ mod tests {
     fn empty_stream_errors() {
         let result = build_node_from_events([]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn malformed_events_never_drop_keys_or_replace_the_root() {
+        let cases = [
+            vec![prim_num(1.0), prim_num(2.0)],
+            vec![
+                prim_num(1.0),
+                JsonStreamEvent::StartObject,
+                JsonStreamEvent::EndObject,
+            ],
+            vec![
+                JsonStreamEvent::StartArray { length: 0 },
+                JsonStreamEvent::EndArray,
+                JsonStreamEvent::StartArray { length: 0 },
+                JsonStreamEvent::EndArray,
+            ],
+            object_with(vec![key("lost"), key("kept"), prim_num(1.0)]),
+            object_with(vec![key("missing")]),
+            object_with(vec![
+                JsonStreamEvent::StartObject,
+                JsonStreamEvent::EndObject,
+            ]),
+            object_with(vec![
+                JsonStreamEvent::StartArray { length: 0 },
+                JsonStreamEvent::EndArray,
+            ]),
+            object_with(vec![
+                key("a"),
+                prim_num(1.0),
+                JsonStreamEvent::StartObject,
+                JsonStreamEvent::EndObject,
+            ]),
+        ];
+        for strict in [true, false] {
+            for events in &cases {
+                assert!(
+                    super::build_node_from_events(events.clone(), strict).is_err(),
+                    "accepted malformed events: {events:?}, strict={strict}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallible_builder_preserves_input_errors_and_stops_reading() {
+        let events = [
+            Ok(JsonStreamEvent::StartObject),
+            Err(ToonError::message("read failed")),
+        ]
+        .into_iter()
+        .chain(std::iter::from_fn(|| panic!("read after input failure")));
+        let err = build_node_from_fallible_events(events, true).unwrap_err();
+        assert_eq!(err.to_string(), "read failed");
+    }
+
+    #[test]
+    fn event_builder_enforces_the_document_nesting_limit() {
+        let limit = crate::decode::decoders::MAX_NESTING_DEPTH;
+        for depth in [limit, limit + 1] {
+            let events = std::iter::repeat_n(JsonStreamEvent::StartArray { length: 1 }, depth)
+                .chain([prim_num(1.0)])
+                .chain(std::iter::repeat_n(JsonStreamEvent::EndArray, depth));
+            assert_eq!(build_node_from_events(events).is_ok(), depth == limit);
+        }
+    }
+
+    #[test]
+    fn event_builder_leaves_declared_lengths_to_decoder_strictness() {
+        let events = [
+            JsonStreamEvent::StartArray { length: 7 },
+            prim_num(1.0),
+            JsonStreamEvent::EndArray,
+        ];
+        let root = build_node_from_events(events).unwrap();
+        assert_eq!(
+            node_to_json(root),
+            JsonValue::Array(vec![JsonValue::from(1.0)])
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::JsonStreamEvent;
+use crate::decode::event_builder::EventValidator;
 use crate::error::{Result, ToonError};
 
 #[derive(Debug, Clone)]
@@ -26,8 +27,10 @@ pub fn json_stream_from_events(
     let mut stack: Vec<JsonContext> = Vec::new();
     let mut depth = 0usize;
     let mut out = Vec::new();
+    let mut validator = EventValidator::default();
 
     for event in events {
+        validator.accept(&event)?;
         let parent = stack.last_mut();
         match event {
             JsonStreamEvent::StartObject => {
@@ -198,11 +201,7 @@ pub fn json_stream_from_events(
         }
     }
 
-    if !stack.is_empty() {
-        return Err(ToonError::message(
-            "Incomplete event stream: unclosed objects or arrays",
-        ));
-    }
+    validator.finish()?;
 
     Ok(out)
 }

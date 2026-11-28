@@ -102,6 +102,56 @@ fn json_stream_from_events_rejects_mismatched_end() {
     assert!(err.to_string().contains("Mismatched endObject"));
 }
 
+#[test]
+fn json_stream_rejects_sequences_that_would_produce_invalid_json() {
+    let key = |name: &str| JsonStreamEvent::Key {
+        key: name.to_string(),
+        was_quoted: false,
+    };
+    let primitive = JsonStreamEvent::Primitive {
+        value: StringOrNumberOrBoolOrNull::Null,
+    };
+    let cases = [
+        vec![],
+        vec![primitive.clone(), primitive],
+        vec![
+            JsonStreamEvent::StartObject,
+            key("lost"),
+            key("kept"),
+            JsonStreamEvent::EndObject,
+        ],
+        vec![
+            JsonStreamEvent::StartObject,
+            key("missing"),
+            JsonStreamEvent::EndObject,
+        ],
+        vec![
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::StartArray { length: 0 },
+            JsonStreamEvent::EndArray,
+            JsonStreamEvent::EndObject,
+        ],
+        vec![
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndObject,
+        ],
+        vec![
+            JsonStreamEvent::StartArray { length: 0 },
+            JsonStreamEvent::EndArray,
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::EndObject,
+        ],
+    ];
+    for events in cases {
+        assert!(
+            json_stream_from_events(events.clone(), 0).is_err(),
+            "accepted {events:?}"
+        );
+    }
+}
+
 fn serde_value(value: &JsonValue) -> serde_json::Value {
     match value {
         JsonValue::Primitive(primitive) => match primitive {
