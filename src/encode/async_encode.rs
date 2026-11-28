@@ -2,7 +2,7 @@
 //!
 //! This module provides true async streaming for TOON encoding with:
 //! - Yield points between event processing for cooperative scheduling
-//! - Cancellation support via asupersync's capability context
+//! - Cancellation by dropping the stream
 //! - Stream-based API for encoding large JSON values
 //!
 //! # Example
@@ -19,27 +19,31 @@
 //! }
 //! ```
 
-use crate::encode::encoders;
 use crate::encode::normalize::normalize_json_value;
 use crate::encode::replacer::apply_replacer;
+use crate::encode::{EncodeLines, encode_lines_iter};
 use crate::error::Result;
-use crate::options::{EncodeOptions, ResolvedEncodeOptions, resolve_encode_options};
+use crate::options::{EncodeOptions, resolve_encode_options};
 use crate::shared::validation::is_valid_unquoted_key;
 use crate::{JsonStreamEvent, JsonValue};
-use asupersync::stream::{Stream, StreamExt, iter};
+use asupersync::stream::{Stream, StreamExt};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+
+const ITEMS_PER_YIELD: usize = 64;
 
 /// Async stream that yields TOON output lines from a JSON value.
 ///
 /// This stream processes JSON input and yields TOON lines as they are
-/// encoded. It supports cancellation and cooperative scheduling through
-/// asupersync's stream primitives.
+/// encoded. Dropping the stream stops further encoding; delivery yields
+/// cooperatively between batches through asupersync's stream interface.
 pub struct AsyncEncodeStream {
-    /// Pre-computed lines to emit
-    lines: Vec<String>,
-    /// Current index into lines
+    /// Unconsumed input and incremental encoder state.
+    lines: EncodeLines,
+    /// Number of lines already emitted.
     index: usize,
+    /// Work performed since the last cooperative yield.
+    since_yield: usize,
 }
 
 impl AsyncEncodeStream {
@@ -61,38 +65,41 @@ impl AsyncEncodeStream {
     ///
     /// Returns an error when the replacer or encoder pipeline surfaces one.
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
-        let resolved = resolve_encode_options(options);
-        let normalized = normalize_json_value(input.into());
-        let replaced = if let Some(replacer) = &resolved.replacer {
-            apply_replacer(&normalized, replacer)
-        } else {
-            normalized
-        };
-        let lines = encoders::encode_json_value(&replaced, &resolved);
-
-        Ok(Self { lines, index: 0 })
+        Ok(Self {
+            lines: encode_lines_iter(input, options),
+            index: 0,
+            since_yield: 0,
+        })
     }
 
-    /// Get the total number of lines.
+    /// Count the total output lines, including lines already emitted.
+    ///
+    /// This explicitly encodes a clone of the unconsumed input. Ordinary
+    /// streaming does not perform this traversal or buffer the output.
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.lines.len()
+    pub fn len(&self) -> usize {
+        self.index + self.lines.clone().count()
     }
 
-    /// Check if the stream is empty.
+    /// Whether the complete encoded document contains no lines.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.index == 0 && self.lines.is_empty()
     }
 }
 
 impl Stream for AsyncEncodeStream {
     type Item = String;
 
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.index < self.lines.len() {
-            let line = self.lines[self.index].clone();
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.since_yield == ITEMS_PER_YIELD && !self.lines.is_empty() {
+            self.since_yield = 0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        if let Some(line) = self.lines.next() {
             self.index += 1;
+            self.since_yield += 1;
             Poll::Ready(Some(line))
         } else {
             Poll::Ready(None)
@@ -102,18 +109,19 @@ impl Stream for AsyncEncodeStream {
 
 /// Async stream that yields `JsonStreamEvent` items from a JSON value.
 ///
-/// This stream traverses the JSON structure and yields events representing
-/// the structure (start/end object, start/end array, keys, primitives).
+/// This stream traverses the normalized input after applying the optional
+/// replacer, preserving its nesting and object key order. Key folding and
+/// tabular column ordering affect the TOON line representation, not these
+/// structural events. Event delivery yields cooperatively between batches.
 pub struct AsyncEncodeEventStream {
     /// Stack of iterators for nested structures
     stack: Vec<EncodeStackFrame>,
-    /// The resolved encoding options
-    #[allow(dead_code)]
-    options: ResolvedEncodeOptions,
     /// Whether we've started
     started: bool,
     /// Root value (only used once at start)
     root: Option<JsonValue>,
+    /// Events delivered since the last cooperative yield.
+    since_yield: usize,
 }
 
 enum EncodeStackFrame {
@@ -156,9 +164,9 @@ impl AsyncEncodeEventStream {
 
         Ok(Self {
             stack: Vec::new(),
-            options: resolved,
             started: false,
             root: Some(replaced),
+            since_yield: 0,
         })
     }
 
@@ -245,8 +253,17 @@ impl AsyncEncodeEventStream {
 impl Stream for AsyncEncodeEventStream {
     type Item = JsonStreamEvent;
 
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.next_event())
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.since_yield == ITEMS_PER_YIELD && (self.root.is_some() || !self.stack.is_empty()) {
+            self.since_yield = 0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let event = self.next_event();
+        if event.is_some() {
+            self.since_yield += 1;
+        }
+        Poll::Ready(event)
     }
 }
 
@@ -277,24 +294,11 @@ pub async fn try_encode_lines_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<Vec<String>> {
-    let input = input.into();
-
-    // Use asupersync's iter() to create a yielding stream from the lines
-    let resolved = resolve_encode_options(options);
-    let normalized = normalize_json_value(input);
-    let replaced = if let Some(replacer) = &resolved.replacer {
-        apply_replacer(&normalized, replacer)
-    } else {
-        normalized
-    };
-    let lines = encoders::encode_json_value(&replaced, &resolved);
-
-    // Wrap lines in an async stream for yield points
-    let line_stream = iter(lines.clone());
-
-    // Count forces iteration with yield points
-    let _count = line_stream.count().await;
-
+    let mut stream = AsyncEncodeStream::try_new(input, options)?;
+    let mut lines = Vec::new();
+    while let Some(line) = stream.next().await {
+        lines.push(line);
+    }
     Ok(lines)
 }
 
@@ -319,13 +323,23 @@ pub async fn try_encode_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<String> {
-    let lines = try_encode_lines_async(input, options).await?;
-    Ok(lines.join("\n"))
+    let mut stream = AsyncEncodeStream::try_new(input, options)?;
+    let mut output = String::new();
+    let mut first_line = true;
+    while let Some(line) = stream.next().await {
+        if !first_line {
+            output.push('\n');
+        }
+        first_line = false;
+        output.push_str(&line);
+    }
+    Ok(output)
 }
 
 /// Encode a JSON value to events asynchronously.
 ///
-/// Returns a vector of `JsonStreamEvent` items representing the structure.
+/// Returns the normalized, replaced input structure in its original key order,
+/// as described by [`AsyncEncodeEventStream`]. Collection yields cooperatively.
 ///
 /// # Panics
 ///
@@ -345,7 +359,6 @@ pub async fn encode_events_async(
 /// # Errors
 ///
 /// Returns an error when the replacer or encoder pipeline surfaces one.
-#[allow(clippy::unused_async)]
 pub async fn try_encode_events_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -353,9 +366,8 @@ pub async fn try_encode_events_async(
     let input = input.into();
     let mut stream = AsyncEncodeEventStream::try_new(input, options)?;
 
-    // Collect all events
     let mut events = Vec::new();
-    while let Some(event) = stream.next_event() {
+    while let Some(event) = stream.next().await {
         events.push(event);
     }
 
@@ -366,6 +378,17 @@ pub async fn try_encode_events_async(
 mod tests {
     use super::*;
     use crate::StringOrNumberOrBoolOrNull;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    struct WakeCounter(AtomicUsize);
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn test_async_encode_stream_creation() {
@@ -427,5 +450,187 @@ mod tests {
         for (sync_ev, async_ev) in sync_events.iter().zip(async_events.iter()) {
             assert_eq!(sync_ev, async_ev);
         }
+    }
+
+    #[test]
+    fn async_lines_match_sync_and_yield_cooperatively() {
+        let value = JsonValue::Object(
+            (0_i64..130)
+                .map(|index| (format!("key_{index}"), JsonValue::from(index)))
+                .collect(),
+        );
+        let expected = crate::encode::encode_lines(value.clone(), None);
+        let mut stream = AsyncEncodeStream::new(value, None);
+        assert_eq!(stream.len(), 130);
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut lines = Vec::new();
+        let mut yields = 0;
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Ready(Some(line)) => lines.push(line),
+                Poll::Ready(None) => break,
+                Poll::Pending => yields += 1,
+            }
+        }
+        assert_eq!(lines, expected);
+        assert_eq!(yields, 2);
+        assert_eq!(counter.0.load(Ordering::Relaxed), yields);
+        assert_eq!(stream.len(), 130);
+        assert!(!stream.is_empty());
+        assert_eq!(
+            Pin::new(&mut stream).poll_next(&mut context),
+            Poll::Ready(None)
+        );
+    }
+
+    #[test]
+    fn async_length_keeps_total_semantics_after_partial_consumption() {
+        let value = JsonValue::Object(vec![
+            ("a".into(), JsonValue::from(1_i64)),
+            ("b".into(), JsonValue::from(2_i64)),
+        ]);
+        let mut stream = AsyncEncodeStream::new(value, None);
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(stream.len(), 2);
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_ready());
+        assert_eq!(stream.len(), 2);
+        assert!(!stream.is_empty());
+        let mut empty = AsyncEncodeStream::new(JsonValue::Object(vec![]), None);
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert_eq!(
+            Pin::new(&mut empty).poll_next(&mut context),
+            Poll::Ready(None)
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn async_stream_does_not_encode_unrequested_tail() {
+        let value = JsonValue::Object(vec![
+            ("first".into(), JsonValue::from(1_i64)),
+            (
+                "nested".into(),
+                JsonValue::Object(vec![("later".into(), JsonValue::from(2_i64))]),
+            ),
+        ]);
+        let mut stream = AsyncEncodeStream::new(
+            value,
+            Some(EncodeOptions {
+                indent: Some(usize::MAX),
+                ..Default::default()
+            }),
+        );
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(
+            Pin::new(&mut stream).poll_next(&mut context),
+            Poll::Ready(Some("first: 1".into()))
+        );
+    }
+
+    #[test]
+    fn async_collector_yields_before_finishing_large_output() {
+        use std::future::Future;
+
+        let value = JsonValue::Object(
+            (0_i64..65)
+                .map(|index| (format!("key_{index}"), JsonValue::from(index)))
+                .collect(),
+        );
+        let expected = crate::encode::encode_lines(value.clone(), None);
+        let mut future = std::pin::pin!(try_encode_lines_async(value, None));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        let Poll::Ready(Ok(lines)) = future.as_mut().poll(&mut context) else {
+            panic!("expected remaining line after cooperative yield");
+        };
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn async_events_yield_cooperatively_without_delaying_eof() {
+        // Include an exact batch boundary: 62 primitives plus the two array
+        // markers must finish without an unnecessary wake or Pending at EOF.
+        for (length, expected_yields) in [(0, 0), (62, 0), (63, 1), (128, 2)] {
+            let value = JsonValue::Array(vec![JsonValue::from("value"); length]);
+            let expected = crate::encode::encode_stream_events(value.clone(), None);
+            let mut stream = AsyncEncodeEventStream::new(value, None);
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(counter.clone());
+            let mut context = Context::from_waker(&waker);
+            let mut events = Vec::new();
+            let mut yields = 0;
+            loop {
+                match Pin::new(&mut stream).poll_next(&mut context) {
+                    Poll::Ready(Some(event)) => events.push(event),
+                    Poll::Ready(None) => break,
+                    Poll::Pending => yields += 1,
+                }
+            }
+            assert_eq!(events, expected);
+            assert_eq!(yields, expected_yields);
+            assert_eq!(counter.0.load(Ordering::Relaxed), expected_yields);
+            for _ in 0..2 {
+                assert_eq!(
+                    Pin::new(&mut stream).poll_next(&mut context),
+                    Poll::Ready(None)
+                );
+            }
+            assert_eq!(counter.0.load(Ordering::Relaxed), expected_yields);
+        }
+    }
+
+    #[test]
+    fn async_event_collector_yields_and_preserves_normalized_structure() {
+        use std::future::Future;
+
+        let value = JsonValue::Object(vec![(
+            "outer".into(),
+            JsonValue::Object(vec![(
+                "inner".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Primitive(
+                        StringOrNumberOrBoolOrNull::Number(f64::NAN)
+                    );
+                    63
+                ]),
+            )]),
+        )]);
+        let options = EncodeOptions {
+            key_folding: Some(crate::options::KeyFoldingMode::Safe),
+            replacer: Some(Arc::new(|_, value, _| {
+                if matches!(
+                    value,
+                    JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null)
+                ) {
+                    Some(JsonValue::from("normalized"))
+                } else {
+                    Some(value.clone())
+                }
+            })),
+            ..Default::default()
+        };
+        let expected = crate::encode::encode_stream_events(value.clone(), Some(options.clone()));
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(try_encode_events_async(value, Some(options)));
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        let Poll::Ready(Ok(events)) = future.as_mut().poll(&mut context) else {
+            panic!("expected remaining events after cooperative yield");
+        };
+        assert_eq!(events, expected);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            JsonStreamEvent::Key { key, .. } if key == "outer"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            JsonStreamEvent::Primitive { value: StringOrNumberOrBoolOrNull::String(value) }
+                if value == "normalized"
+        )));
     }
 }

@@ -372,6 +372,43 @@ let options = EncodeOptions {
 
 ---
 
+## Incremental Library APIs
+
+Use `encode_lines_iter` to format TOON one line at a time, and `decode_stream_iter` to
+read lines as fallible JSON events. Both iterators stop work when dropped:
+
+```rust
+use toon::{JsonValue, decode_stream_iter, encode_lines_iter};
+
+fn main() -> toon::error::Result<()> {
+    let value = JsonValue::Object(vec![("answer".into(), JsonValue::from(42_i64))]);
+    let lines = encode_lines_iter(value, None);
+    for event in decode_stream_iter(lines, None) {
+        println!("{:?}", event?);
+    }
+    Ok(())
+}
+```
+
+For file or stdin readers, `decode_stream_from_lines` accepts `Result<String>` lines and
+propagates read failures without discarding them. Use `BufRead::split(b'\n')`, convert each
+byte line to UTF-8, and map input failures to `ToonError` before passing the iterator. This
+preserves trailing carriage returns for the decoder's own CRLF handling. Drain the decoder
+to validate the whole document: a count mismatch or unexpected trailing line can be
+discovered after earlier events have been emitted. After an error, the iterator ends.
+
+The existing `encode_lines`, `decode_stream_sync`, and asynchronous vector-returning helpers
+collect their results. With `--features async-stream`, `AsyncEncodeStream` and
+`AsyncDecodeStream` expose incremental streams with cooperative scheduler handoffs, using the
+same encoding and decoding engines as the synchronous APIs. Their inputs are synchronous
+values or line iterators; they do not turn blocking input reads into asynchronous I/O.
+
+Encoding retains the normalized input value and checks array eligibility before emitting
+its header. Decoding retains open container state and the current line's events, including
+for nested objects, list arrays, and tabular arrays. A single large inline array is one line.
+
+---
+
 ## How It Works
 
 ### Encoding Algorithm
@@ -477,16 +514,20 @@ TOON Input (lines)
 
 ```rust
 enum JsonStreamEvent {
-    ObjectStart,
-    ObjectEnd,
-    ArrayStart { length: usize },
-    ArrayEnd,
-    Key(String),
-    Value(JsonPrimitive),
+    StartObject,
+    EndObject,
+    StartArray { length: usize },
+    EndArray,
+    Key { key: String, was_quoted: bool },
+    Primitive { value: JsonPrimitive },
 }
 ```
 
-The streaming design allows processing arbitrarily large TOON files with constant memory overhead.
+The event iterator does not retain the full input or all emitted events. Value-returning APIs
+build a complete result tree. The CLI also keeps this tree so repeated object keys can merge,
+strict conflicts are reported consistently, and optional path expansion remains correct. Its
+normal decode path reads lines incrementally and writes JSON directly, without additional
+full-input, event-vector, or serialized-output buffers. `--stats` retains the texts for analysis.
 
 ---
 
@@ -574,7 +615,9 @@ Common errors and fixes:
 
 ## Limitations
 
-- Async streaming decode (`decode_stream`) yields line-by-line for simple objects and buffers arrays
+- Collecting APIs retain their result; use the iterator/stream types for incremental consumption
+- The CLI decoder retains the value tree for duplicate-key merging and path expansion
+- Decoder nesting is limited to 127 containers; a single line still needs to fit in memory
 - WebAssembly bindings require building with `--features wasm` for `wasm32-unknown-unknown`
 
 ---
@@ -588,7 +631,9 @@ A: No. This is a spec-first port of TOON.
 A: Yes. Full spec conformance verified via fixture tests. CLI flags match the TypeScript reference exactly.
 
 **Q: Does it stream?**  
-A: Decode uses event streaming internally; CLI streaming output is implemented.
+A: The library's line/event iterators and async stream types process output incrementally,
+including nested arrays. The CLI writes output directly and reads TOON lines incrementally,
+while retaining the value tree needed for its object-merge semantics. See the memory details above.
 
 **Q: Why nightly Rust?**  
 A: The project targets Rust 2024 with strict linting and nightly toolchain components.

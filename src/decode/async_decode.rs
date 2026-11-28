@@ -1,14 +1,12 @@
 //! Async streaming decode using the asupersync runtime.
 //!
-//! This module provides true async streaming for TOON decoding with:
-//! - Yield points between line processing for cooperative scheduling
-//! - Cancellation support via asupersync's capability context
-//! - Stream-based API for processing large TOON inputs
+//! Uses the same incremental decoder as the synchronous iterator, with bounded work between
+//! cooperative yields. Dropping the stream stops input consumption immediately.
 //!
 //! # Example
 //!
 //! ```ignore
-//! use toon::decode::async_decode::{try_decode_stream_async, AsyncDecodeStream};
+//! use toon::decode::{try_decode_stream_async, AsyncDecodeStream};
 //! use asupersync::stream::StreamExt;
 //!
 //! async fn decode_large_file(lines: Vec<String>) {
@@ -23,360 +21,69 @@
 //! ```
 
 use crate::JsonStreamEvent;
-use crate::decode::decoders as decoder_impl;
-use crate::decode::parser::{
-    is_array_header_content, is_key_value_content, parse_array_header_line, parse_key_token,
-    parse_primitive_token,
-};
-use crate::decode::scanner::{
-    Depth, ParsedLine, StreamingScanState, create_scan_state, parse_line_incremental,
-};
-use crate::error::{Result, ToonError};
+use crate::decode::decoders::{DecodeStep, DecodeStream, ResultLines};
+use crate::error::Result;
 use crate::options::DecodeStreamOptions;
-use crate::shared::constants::{COLON, DEFAULT_DELIMITER, LIST_ITEM_PREFIX};
-use crate::shared::string_utils::find_closing_quote;
-use asupersync::stream::{Stream, StreamExt, iter};
-use std::collections::VecDeque;
+use asupersync::stream::{Stream, StreamExt};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// State for incremental decoding
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecoderState {
-    /// Haven't seen any lines yet
-    Initial,
-    /// Processing simple key-value pairs (can emit incrementally)
-    SimpleObject { base_depth: Depth },
-    /// Saw an array header, need to process array specially
-    ArrayMode,
-    /// Processing is complete
-    Finished,
-}
-
-/// Context for tracking nested object structures.
-/// Arrays fall back to batch processing, so we only track object depth incrementally.
-type ObjectDepth = Depth;
+/// Bound both event delivery and blank-line scans between scheduler handoffs.
+const STEPS_PER_YIELD: usize = 64;
 
 /// Async stream that yields `JsonStreamEvent` items from TOON input lines.
 ///
-/// This stream processes TOON input line-by-line, yielding events as they are
-/// decoded. It supports cancellation and cooperative scheduling through
-/// asupersync's stream primitives.
+/// Processes input line by line without buffering complete arrays or the document. Errors
+/// terminate the stream, and all decoding and validation rules match [`DecodeStream`].
 ///
 /// # Incremental Processing
 ///
 /// The stream emits events incrementally when possible:
 /// - Simple flat objects emit Key + Primitive events as lines arrive
 /// - Nested objects push/pop context and emit events at structure boundaries
-/// - Arrays with headers require buffering until all items are processed
+/// - List and tabular arrays emit each item as its line is read
 pub struct AsyncDecodeStream<I: Iterator<Item = String>> {
-    /// The underlying line iterator
-    lines: I,
-    /// Decode options
-    options: DecodeStreamOptions,
-    /// Internal state for incremental scanning
-    scan_state: StreamingScanState,
-    /// Event queue for yielding
-    event_queue: VecDeque<JsonStreamEvent>,
-    /// Decoder state machine
-    state: DecoderState,
-    /// Stack of object depths for tracking nested structures
-    context_stack: Vec<ObjectDepth>,
-    /// Buffer for lines that need batch processing (arrays)
-    line_buffer: Vec<ParsedLine>,
-    /// Whether we've finished reading all lines
-    lines_exhausted: bool,
-    /// Error encountered during processing
-    error: Option<ToonError>,
-    /// Last emitted depth for tracking structure boundaries
-    last_depth: Option<Depth>,
+    // The box keeps the source iterator stationary, including iterators that are !Unpin.
+    decoder: DecodeStream<ResultLines<Box<I>>>,
+    steps: usize,
+    finished: bool,
 }
 
 impl<I: Iterator<Item = String>> AsyncDecodeStream<I> {
     /// Create a new async decode stream from an iterator of lines.
     pub fn new(lines: I, options: Option<DecodeStreamOptions>) -> Self {
-        let options = options.unwrap_or_default();
         Self {
-            lines,
-            options,
-            scan_state: create_scan_state(),
-            event_queue: VecDeque::new(),
-            state: DecoderState::Initial,
-            context_stack: Vec::new(),
-            line_buffer: Vec::new(),
-            lines_exhausted: false,
-            error: None,
-            last_depth: None,
+            decoder: DecodeStream::new(Box::new(lines).map(Ok), options),
+            steps: 0,
+            finished: false,
         }
-    }
-
-    /// Get the indent size from options
-    fn indent_size(&self) -> usize {
-        self.options.indent.unwrap_or(2)
-    }
-
-    /// Get the strict mode setting
-    fn strict(&self) -> bool {
-        self.options.strict.unwrap_or(true)
-    }
-
-    /// Process the next available event or line
-    fn process_next(&mut self) -> Result<Option<JsonStreamEvent>> {
-        // Return queued events first
-        if let Some(event) = self.event_queue.pop_front() {
-            return Ok(Some(event));
-        }
-
-        // Check for stored error
-        if let Some(err) = self.error.take() {
-            return Err(err);
-        }
-
-        // If finished, nothing more to do
-        if self.state == DecoderState::Finished {
-            return Ok(None);
-        }
-
-        // If lines are exhausted, finalize
-        if self.lines_exhausted {
-            return self.finalize();
-        }
-
-        // Get next line
-        let Some(raw_line) = self.lines.next() else {
-            self.lines_exhausted = true;
-            return self.finalize();
-        };
-
-        // Parse the line (capture values before borrowing scan_state)
-        let indent_size = self.indent_size();
-        let strict = self.strict();
-        let parsed = parse_line_incremental(&raw_line, &mut self.scan_state, indent_size, strict)?;
-
-        // Skip blank lines
-        let Some(line) = parsed else {
-            return Ok(None);
-        };
-
-        // Process based on current state
-        match self.state {
-            DecoderState::Initial => self.process_initial_line(line),
-            DecoderState::SimpleObject { base_depth } => {
-                self.process_simple_object_line(line, base_depth)
-            }
-            DecoderState::ArrayMode => {
-                // In array mode, buffer lines for batch processing
-                self.line_buffer.push(line);
-                Ok(None)
-            }
-            DecoderState::Finished => Ok(None),
-        }
-    }
-
-    /// Process the first line to determine document structure
-    fn process_initial_line(&mut self, line: ParsedLine) -> Result<Option<JsonStreamEvent>> {
-        // Check if it's an array header at root level
-        if is_array_header_content(&line.content)
-            && parse_array_header_line(&line.content, DEFAULT_DELIMITER)?.is_some()
-        {
-            // Array at root - need batch processing
-            self.state = DecoderState::ArrayMode;
-            self.line_buffer.push(line);
-            return Ok(None);
-        }
-
-        // Check if it's a key-value line (object)
-        if Self::is_key_value_line(&line) {
-            let depth = line.depth;
-            self.state = DecoderState::SimpleObject { base_depth: 0 };
-            self.context_stack.push(0);
-            self.event_queue.push_back(JsonStreamEvent::StartObject);
-            self.process_key_value_line(&line)?;
-            self.last_depth = Some(depth);
-            return Ok(self.event_queue.pop_front());
-        }
-
-        // Single primitive value
-        self.state = DecoderState::Finished;
-        Ok(Some(JsonStreamEvent::Primitive {
-            value: parse_primitive_token(line.content.trim())?,
-        }))
-    }
-
-    /// Process a line in simple object mode
-    fn process_simple_object_line(
-        &mut self,
-        line: ParsedLine,
-        base_depth: Depth,
-    ) -> Result<Option<JsonStreamEvent>> {
-        let current_depth = line.depth;
-
-        // Handle depth changes - emit EndObject for decreased depth
-        if let Some(last_depth) = self.last_depth
-            && current_depth < last_depth
-        {
-            // Pop contexts until we match the current depth
-            while let Some(&obj_depth) = self.context_stack.last() {
-                if obj_depth >= current_depth && obj_depth > base_depth {
-                    self.context_stack.pop();
-                    // Emit EndObject for closed nested object
-                    self.event_queue.push_back(JsonStreamEvent::EndObject);
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // Check if this line starts an array
-        if is_array_header_content(&line.content)
-            && parse_array_header_line(&line.content, DEFAULT_DELIMITER)?.is_some()
-        {
-            // Switch to array mode for batch processing
-            self.state = DecoderState::ArrayMode;
-            self.line_buffer.push(line);
-            // Return any pending EndObject events first
-            return Ok(self.event_queue.pop_front());
-        }
-
-        // Process key-value line
-        self.process_key_value_line(&line)?;
-        self.last_depth = Some(current_depth);
-
-        Ok(self.event_queue.pop_front())
-    }
-
-    /// Process a key-value line and queue events
-    fn process_key_value_line(&mut self, line: &ParsedLine) -> Result<()> {
-        let content = &line.content;
-
-        // Handle list items specially
-        if content.starts_with(LIST_ITEM_PREFIX) {
-            // List items indicate we need batch processing for proper array handling
-            self.state = DecoderState::ArrayMode;
-            self.line_buffer.push(line.clone());
-            return Ok(());
-        }
-
-        // Parse key-value
-        let (key, end, is_quoted) = parse_key_token(content, 0)?;
-        let rest = content[end..].trim();
-
-        if rest.is_empty() {
-            // Key without value - nested content follows
-            // We can't know yet if it's an array or object, so switch to batch mode
-            // This ensures correct Start{Array,Object} emission
-            self.state = DecoderState::ArrayMode;
-            self.line_buffer.push(line.clone());
-            return Ok(());
-        }
-
-        // Key with inline value - can emit incrementally
-        self.event_queue.push_back(JsonStreamEvent::Key {
-            key,
-            was_quoted: is_quoted,
-        });
-        self.event_queue.push_back(JsonStreamEvent::Primitive {
-            value: parse_primitive_token(rest)?,
-        });
-
-        Ok(())
-    }
-
-    /// Check if a line is a key-value line
-    fn is_key_value_line(line: &ParsedLine) -> bool {
-        let content = line.content.as_str();
-
-        // Handle list items
-        if content.starts_with(LIST_ITEM_PREFIX) {
-            return false;
-        }
-
-        // Handle quoted keys
-        if content.starts_with('"') {
-            if let Some(closing) = find_closing_quote(content, 0) {
-                return content[closing + 1..].contains(COLON);
-            }
-            return false;
-        }
-
-        // Regular key-value check
-        content.contains(COLON) && is_key_value_content(content)
-    }
-
-    /// Finalize decoding when all lines are read
-    fn finalize(&mut self) -> Result<Option<JsonStreamEvent>> {
-        // If we have buffered lines (array mode), do batch processing
-        if !self.line_buffer.is_empty() || self.state == DecoderState::ArrayMode {
-            return self.batch_decode_remaining();
-        }
-
-        // Close any remaining open object contexts
-        while self.context_stack.pop().is_some() {
-            self.event_queue.push_back(JsonStreamEvent::EndObject);
-        }
-
-        // If we haven't emitted anything for an empty document
-        if self.state == DecoderState::Initial {
-            self.state = DecoderState::Finished;
-            self.event_queue.push_back(JsonStreamEvent::StartObject);
-            self.event_queue.push_back(JsonStreamEvent::EndObject);
-        } else {
-            self.state = DecoderState::Finished;
-        }
-
-        Ok(self.event_queue.pop_front())
-    }
-
-    /// Fall back to batch decoding for complex structures
-    fn batch_decode_remaining(&mut self) -> Result<Option<JsonStreamEvent>> {
-        // Collect all remaining lines (capture values before borrowing scan_state)
-        let indent_size = self.indent_size();
-        let strict = self.strict();
-        for raw_line in self.lines.by_ref() {
-            if let Some(line) =
-                parse_line_incremental(&raw_line, &mut self.scan_state, indent_size, strict)?
-            {
-                self.line_buffer.push(line);
-            }
-        }
-
-        // Use sync decoder on buffered lines
-        let raw_lines: Vec<String> = self.line_buffer.iter().map(|p| p.raw.clone()).collect();
-
-        let events = decoder_impl::decode_stream_sync(
-            raw_lines,
-            Some(DecodeStreamOptions {
-                indent: self.options.indent,
-                strict: self.options.strict,
-            }),
-        )?;
-
-        // Queue all events
-        self.event_queue.extend(events);
-        self.line_buffer.clear();
-        self.context_stack.clear();
-        self.state = DecoderState::Finished;
-
-        Ok(self.event_queue.pop_front())
     }
 }
 
-impl<I: Iterator<Item = String> + Unpin> Stream for AsyncDecodeStream<I> {
+impl<I: Iterator<Item = String>> Stream for AsyncDecodeStream<I> {
     type Item = Result<JsonStreamEvent>;
 
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Loop until we either get an event or are truly finished
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
         loop {
-            match self.process_next() {
-                Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
-                Ok(None) => {
-                    // Check if we're truly done
-                    if self.state == DecoderState::Finished && self.event_queue.is_empty() {
-                        return Poll::Ready(None);
-                    }
-                    // Not done yet, continue processing
+            if self.steps == STEPS_PER_YIELD {
+                self.steps = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.steps += 1;
+            match self.decoder.step() {
+                DecodeStep::Event(event) => {
+                    self.finished = event.is_err();
+                    return Poll::Ready(Some(event));
                 }
-                Err(e) => return Poll::Ready(Some(Err(e))),
+                DecodeStep::Continue => {}
+                DecodeStep::Finished => {
+                    self.finished = true;
+                    return Poll::Ready(None);
+                }
             }
         }
     }
@@ -394,18 +101,12 @@ pub async fn try_decode_stream_async(
     lines: impl IntoIterator<Item = String>,
     options: Option<DecodeStreamOptions>,
 ) -> Result<Vec<JsonStreamEvent>> {
-    let lines_vec: Vec<String> = lines.into_iter().collect();
-
-    // Use asupersync's iter() to create a yielding stream
-    let line_stream = iter(lines_vec.clone());
-
-    // Process with yield points - for now, we batch process but with async wrapper
-    // This provides a yield point at the stream boundary
-    let _line_count = line_stream.count().await;
-
-    // Decode synchronously for now, but the async wrapper allows scheduler yields
-    // A future enhancement would use incremental event emission
-    decoder_impl::decode_stream_sync(lines_vec, options)
+    let mut stream = AsyncDecodeStream::new(lines.into_iter(), options);
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event?);
+    }
+    Ok(events)
 }
 
 /// Decode TOON lines into events asynchronously, panicking on error.
@@ -431,23 +132,25 @@ pub async fn try_decode_async(
     input: &str,
     options: Option<crate::options::DecodeOptions>,
 ) -> Result<crate::JsonValue> {
-    use crate::decode::event_builder::{build_node_from_events, node_to_json};
+    use crate::decode::event_builder::{NodeBuilder, node_to_json};
     use crate::decode::expand::expand_paths_safe;
     use crate::options::{ExpandPathsMode, resolve_decode_options};
 
     let resolved = resolve_decode_options(options);
-    let lines: Vec<String> = input.split('\n').map(String::from).collect();
+    let lines = input.split('\n').map(String::from);
 
-    let events = try_decode_stream_async(
+    let mut stream = AsyncDecodeStream::new(
         lines,
         Some(DecodeStreamOptions {
             indent: Some(resolved.indent),
             strict: Some(resolved.strict),
         }),
-    )
-    .await?;
-
-    let mut node = build_node_from_events(events, resolved.strict)?;
+    );
+    let mut builder = NodeBuilder::new(resolved.strict);
+    while let Some(event) = stream.next().await {
+        builder.push(event?)?;
+    }
+    let mut node = builder.finish()?;
 
     if resolved.expand_paths == ExpandPathsMode::Safe {
         node = expand_paths_safe(node, resolved.strict)?;
@@ -459,105 +162,200 @@ pub async fn try_decode_async(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StringOrNumberOrBoolOrNull;
+    use crate::JsonValue;
+    use crate::decode::event_builder::{build_node_from_events, node_to_json};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    fn collect_stream<I: Iterator<Item = String>>(
+        mut stream: AsyncDecodeStream<I>,
+    ) -> Result<Vec<JsonStreamEvent>> {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut events = Vec::new();
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Ready(Some(event)) => events.push(event?),
+                Poll::Ready(None) => return Ok(events),
+                Poll::Pending => {}
+            }
+        }
+    }
 
     #[test]
     fn test_async_decode_stream_creation() {
-        let lines = vec!["name: Alice".to_string(), "age: 30".to_string()];
-        let stream = AsyncDecodeStream::new(lines.into_iter(), None);
-        assert!(!stream.lines_exhausted);
-        assert_eq!(stream.state, DecoderState::Initial);
+        let read = Cell::new(0);
+        let lines = ["name: Alice", "age: 30"].into_iter().map(|line| {
+            read.set(read.get() + 1);
+            line.to_string()
+        });
+        let stream = AsyncDecodeStream::new(lines, None);
+        assert_eq!(read.get(), 0);
+        drop(stream);
+        assert_eq!(read.get(), 0);
     }
 
     #[test]
     fn test_incremental_simple_object() {
-        let lines = vec!["name: Alice".to_string(), "age: 30".to_string()];
-        let mut stream = AsyncDecodeStream::new(lines.into_iter(), None);
-
-        // Collect events manually
-        let mut events = Vec::new();
-        loop {
-            match stream.process_next() {
-                Ok(Some(event)) => events.push(event),
-                Ok(None) => {
-                    if stream.state == DecoderState::Finished && stream.event_queue.is_empty() {
-                        break;
-                    }
-                }
-                Err(e) => panic!("Error: {e}"),
-            }
-        }
-
-        // Should have: StartObject, Key, Primitive, Key, Primitive, EndObject
-        assert!(
-            events.len() >= 6,
-            "Expected at least 6 events, got {}",
-            events.len()
-        );
-        assert!(matches!(events[0], JsonStreamEvent::StartObject));
-        assert!(matches!(&events[1], JsonStreamEvent::Key { key, .. } if key == "name"));
-        assert!(
-            matches!(&events[2], JsonStreamEvent::Primitive { value: StringOrNumberOrBoolOrNull::String(s) } if s == "Alice")
+        let input = "first: 1\nitems[2]: 2,3\nroot:\n  child: 4\nlast: 5";
+        let events = collect_stream(AsyncDecodeStream::new(
+            input.lines().map(str::to_owned),
+            None,
+        ))
+        .unwrap();
+        let value = node_to_json(build_node_from_events(events, true).unwrap());
+        assert_eq!(
+            value,
+            JsonValue::Object(vec![
+                ("first".to_string(), JsonValue::from(1.0)),
+                (
+                    "items".to_string(),
+                    JsonValue::Array(vec![JsonValue::from(2.0), JsonValue::from(3.0)])
+                ),
+                (
+                    "root".to_string(),
+                    JsonValue::Object(vec![("child".to_string(), JsonValue::from(4.0))])
+                ),
+                ("last".to_string(), JsonValue::from(5.0)),
+            ])
         );
     }
 
     #[test]
     fn test_incremental_emits_events_as_lines_arrive() {
-        // Test that events are emitted incrementally, not all at the end
-        let lines = vec![
-            "first: 1".to_string(),
-            "second: 2".to_string(),
-            "third: 3".to_string(),
-        ];
-        let mut stream = AsyncDecodeStream::new(lines.into_iter(), None);
-
-        // Process just enough to get first few events
-        let mut events_after_first_line = Vec::new();
-        for _ in 0..10 {
-            // Limit iterations to avoid infinite loop
-            match stream.process_next() {
-                Ok(Some(event)) => events_after_first_line.push(event),
-                Ok(None) => {
-                    if !stream.lines_exhausted {
-                        // Haven't read all lines yet, but should have some events
-                        break;
-                    }
-                    if stream.state == DecoderState::Finished {
-                        break;
-                    }
-                }
-                Err(e) => panic!("Error: {e}"),
+        let read = Cell::new(0);
+        let lines = (0..=100_000).map(|index| {
+            read.set(read.get() + 1);
+            if index == 0 {
+                "[100000]:".to_string()
+            } else {
+                format!("  - {index}")
             }
-        }
-
-        // Should have at least StartObject and first Key/Primitive before reading all lines
-        assert!(
-            !events_after_first_line.is_empty(),
-            "Should have emitted events incrementally"
-        );
+        });
+        let mut stream = AsyncDecodeStream::new(lines, None);
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut context),
+            Poll::Ready(Some(Ok(JsonStreamEvent::StartArray { .. })))
+        ));
+        assert_eq!(read.get(), 1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut context),
+            Poll::Ready(Some(Ok(JsonStreamEvent::Primitive { .. })))
+        ));
+        assert_eq!(read.get(), 2);
+        drop(stream);
+        assert_eq!(read.get(), 2);
     }
 
     #[test]
     fn test_empty_document() {
-        let lines: Vec<String> = vec![];
-        let mut stream = AsyncDecodeStream::new(lines.into_iter(), None);
+        let events = collect_stream(AsyncDecodeStream::new(std::iter::empty(), None)).unwrap();
+        assert_eq!(
+            events,
+            [JsonStreamEvent::StartObject, JsonStreamEvent::EndObject]
+        );
+    }
 
-        let mut events = Vec::new();
-        loop {
-            match stream.process_next() {
-                Ok(Some(event)) => events.push(event),
-                Ok(None) => {
-                    if stream.state == DecoderState::Finished && stream.event_queue.is_empty() {
-                        break;
-                    }
+    #[test]
+    fn async_decoder_rejects_trailing_roots_and_blank_lines_in_arrays() {
+        for input in [
+            "42\nother: 1",
+            "[1]: 1\nother: 2",
+            "[2]{id}:\n  1\n\n  2",
+            "[2]:\n  - 1",
+            "first: 1\n  wrong: 2",
+        ] {
+            assert!(
+                collect_stream(AsyncDecodeStream::new(
+                    input.lines().map(str::to_owned),
+                    None
+                ))
+                .is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn async_decoder_stays_finished_after_eof_or_error() {
+        for input in ["", "[2]:\n  - 1"] {
+            let mut stream = AsyncDecodeStream::new(input.lines().map(str::to_owned), None);
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                match Pin::new(&mut stream).poll_next(&mut context) {
+                    Poll::Ready(None | Some(Err(_))) => break,
+                    Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
                 }
-                Err(e) => panic!("Error: {e}"),
+            }
+            for _ in 0..STEPS_PER_YIELD * 2 {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut context),
+                    Poll::Ready(None)
+                ));
             }
         }
+    }
 
-        // Empty document should produce empty object
-        assert_eq!(events.len(), 2);
-        assert!(matches!(events[0], JsonStreamEvent::StartObject));
-        assert!(matches!(events[1], JsonStreamEvent::EndObject));
+    #[test]
+    fn async_materialization_preserves_expansion_and_duplicate_validation() {
+        fn run<F: std::future::Future>(future: F) -> F::Output {
+            let mut future = std::pin::pin!(future);
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+                    return result;
+                }
+            }
+        }
+        let value = run(try_decode_async(
+            "a.b: 1",
+            Some(crate::options::DecodeOptions {
+                indent: None,
+                strict: None,
+                expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            value,
+            JsonValue::Object(vec![(
+                "a".to_string(),
+                JsonValue::Object(vec![("b".to_string(), JsonValue::from(1.0)),])
+            )])
+        );
+        assert!(run(try_decode_async("a: 1\na: 2", None)).is_err());
+        let events = run(try_decode_stream_async(["items[2]: 1,2".to_string()], None)).unwrap();
+        let value = node_to_json(build_node_from_events(events, true).unwrap());
+        assert_eq!(
+            value,
+            JsonValue::Object(vec![(
+                "items".to_string(),
+                JsonValue::Array(vec![JsonValue::from(1.0), JsonValue::from(2.0),])
+            )])
+        );
+    }
+
+    #[test]
+    fn async_decoder_yields_during_blank_runs_and_wakes_the_executor() {
+        struct WakeCounter(AtomicUsize);
+        impl Wake for WakeCounter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        let read = Cell::new(0);
+        let lines = std::iter::repeat_with(|| {
+            read.set(read.get() + 1);
+            String::new()
+        });
+        let mut stream = AsyncDecodeStream::new(lines, None);
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(read.get(), STEPS_PER_YIELD);
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
     }
 }
