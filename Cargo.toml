@@ -30,6 +30,7 @@ exclude = [
 [lib]
 name = "toon"
 path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "toon"
