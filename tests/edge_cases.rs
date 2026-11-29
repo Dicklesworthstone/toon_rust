@@ -734,6 +734,103 @@ fn nesting_limit_matches_the_json_reader() {
 }
 
 #[test]
+fn nested_dotted_paths_are_limited_before_constructing_the_expanded_tree() {
+    // Each path fits the old per-call recursion limit, and the source is only 126
+    // containers deep. Together they used to construct over 16,000 containers before
+    // checking the result's depth, aborting the process on an ordinary test-thread stack.
+    let mut input = String::new();
+    for depth in 0..126 {
+        input.push_str(&"  ".repeat(depth));
+        let key = std::iter::repeat_n("k", 253 - 2 * depth)
+            .collect::<Vec<_>>()
+            .join(".");
+        write!(input, "{key}:").unwrap();
+        input.push_str(if depth == 125 { " 1" } else { "\n" });
+    }
+    assert!(
+        try_decode(&input, None).is_ok(),
+        "the source depth is valid"
+    );
+
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            for strict in [true, false] {
+                let error = try_decode(
+                    &input,
+                    Some(DecodeOptions {
+                        strict: Some(strict),
+                        expand_paths: Some(ExpandPathsMode::Safe),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "Nesting depth exceeds 127 levels after path expansion"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn expanded_depth_counts_dotted_paths_and_their_value_containers() {
+    let cases = [
+        ("", " 1", JsonValue::from(1.0), 0),
+        ("", "", JsonValue::Object(vec![]), 1),
+        ("[1]", " 1", JsonValue::Array(vec![JsonValue::from(1.0)]), 1),
+        (
+            "[1]{x}",
+            "\n  1",
+            JsonValue::Array(vec![JsonValue::Object(vec![(
+                "x".to_string(),
+                JsonValue::from(1.0),
+            )])]),
+            2,
+        ),
+    ];
+    for (header, body, value, value_depth) in cases {
+        let segments = 127 - value_depth;
+        let key = std::iter::repeat_n("a", segments)
+            .collect::<Vec<_>>()
+            .join(".");
+        let input = format!("{key}{header}:{body}");
+        let mut expected = value;
+        for _ in 0..segments {
+            expected = JsonValue::Object(vec![("a".to_string(), expected)]);
+        }
+        for strict in [true, false] {
+            let options = Some(DecodeOptions {
+                strict: Some(strict),
+                expand_paths: Some(ExpandPathsMode::Safe),
+                ..Default::default()
+            });
+            assert_eq!(try_decode(&input, options.clone()).unwrap(), expected);
+            let error = try_decode(&format!("a.{input}"), options).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Nesting depth exceeds 127 levels after path expansion"
+            );
+        }
+    }
+}
+
+#[test]
+fn expanded_depth_accumulates_across_nested_paths() {
+    let outer = std::iter::repeat_n("a", 63).collect::<Vec<_>>().join(".");
+    let inner = std::iter::repeat_n("b", 64).collect::<Vec<_>>().join(".");
+    let options = Some(DecodeOptions {
+        expand_paths: Some(ExpandPathsMode::Safe),
+        ..Default::default()
+    });
+    assert!(try_decode(&format!("{outer}:\n  {inner}: 1"), options.clone()).is_ok());
+    assert!(try_decode(&format!("{outer}:\n  b.{inner}: 1"), options).is_err());
+}
+
+#[test]
 fn empty_tabular_array_at_json_nesting_limit() {
     let mut doc = String::new();
     for depth in 0..125 {

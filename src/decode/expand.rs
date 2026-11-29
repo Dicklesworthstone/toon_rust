@@ -24,52 +24,63 @@ fn depth_error() -> ToonError {
 /// Returns an error in strict mode when path expansion encounters a conflict,
 /// or when recursion depth exceeds the hard limit.
 pub fn expand_paths_safe(value: NodeValue, strict: bool) -> Result<NodeValue> {
-    let expanded = expand_paths_safe_inner(value, strict, 0)?;
-    // Expansion turns each dotted segment into a nested object, so it can nest deeper than the
-    // document did. The result stays within the limit the decoder and the JSON reader share,
-    // so toon never writes JSON it cannot read back.
-    if nesting_depth(&expanded) > MAX_NESTING_DEPTH {
+    expand_paths_safe_inner(value, strict, 0, 0)
+}
+
+/// Check the expanded depth before constructing a subtree. Checking only the completed tree
+/// was too late: nested dotted keys could build thousands of containers, overflowing the
+/// stack while measuring or dropping that tree even though the source depth was valid.
+fn check_expanded_depth(nesting: usize) -> Result<()> {
+    if nesting > MAX_NESTING_DEPTH {
         return Err(ToonError::message(format!(
             "Nesting depth exceeds {MAX_NESTING_DEPTH} levels after path expansion"
         )));
     }
-    Ok(expanded)
+    Ok(())
 }
 
-/// The number of nested objects and arrays, the outermost included (0 for a primitive).
-fn nesting_depth(value: &NodeValue) -> usize {
-    match value {
-        NodeValue::Primitive(_) => 0,
-        NodeValue::Array(items) => 1 + items.iter().map(nesting_depth).max().unwrap_or(0),
-        NodeValue::Object(obj) => {
-            1 + obj
-                .entries
-                .iter()
-                .map(|(_, value)| nesting_depth(value))
-                .max()
-                .unwrap_or(0)
-        }
-    }
-}
-
-fn expand_paths_safe_inner(value: NodeValue, strict: bool, depth: usize) -> Result<NodeValue> {
+fn expand_paths_safe_inner(
+    value: NodeValue,
+    strict: bool,
+    depth: usize,
+    nesting: usize,
+) -> Result<NodeValue> {
     if depth >= MAX_EXPAND_DEPTH {
         return Err(depth_error());
     }
     match value {
         NodeValue::Array(items) => {
+            check_expanded_depth(nesting + 1)?;
             let mut expanded = Vec::with_capacity(items.len());
             for item in items {
-                expanded.push(expand_paths_safe_inner(item, strict, depth + 1)?);
+                expanded.push(expand_paths_safe_inner(
+                    item,
+                    strict,
+                    depth + 1,
+                    nesting + 1,
+                )?);
             }
             Ok(NodeValue::Array(expanded))
         }
-        NodeValue::Object(obj) => Ok(NodeValue::Object(expand_object(obj, strict, depth + 1)?)),
+        NodeValue::Object(obj) => {
+            check_expanded_depth(nesting + 1)?;
+            Ok(NodeValue::Object(expand_object(
+                obj,
+                strict,
+                depth + 1,
+                nesting + 1,
+            )?))
+        }
         NodeValue::Primitive(value) => Ok(NodeValue::Primitive(value)),
     }
 }
 
-fn expand_object(obj: ObjectNode, strict: bool, depth: usize) -> Result<ObjectNode> {
+fn expand_object(
+    obj: ObjectNode,
+    strict: bool,
+    depth: usize,
+    nesting: usize,
+) -> Result<ObjectNode> {
     if depth >= MAX_EXPAND_DEPTH {
         return Err(depth_error());
     }
@@ -80,7 +91,6 @@ fn expand_object(obj: ObjectNode, strict: bool, depth: usize) -> Result<ObjectNo
     };
 
     for (key, value) in obj.entries {
-        let value = expand_paths_safe_inner(value, strict, depth + 1)?;
         let is_quoted = quoted_keys.contains(&key);
 
         if key.contains(DOT) && !is_quoted {
@@ -89,11 +99,23 @@ fn expand_object(obj: ObjectNode, strict: bool, depth: usize) -> Result<ObjectNo
                 .iter()
                 .all(|segment| is_identifier_segment(segment))
             {
+                // Preserve the recursion-limit error for an individually excessive path,
+                // without constructing that path just to discover the limit at its end.
+                if depth.saturating_add(segments.len()).saturating_add(1) >= MAX_EXPAND_DEPTH {
+                    return Err(depth_error());
+                }
+                // The containing object already accounts for the first segment. Every
+                // additional segment adds an object around the value, which itself may
+                // contain further dotted paths, arrays, or empty containers.
+                let child_nesting = nesting.saturating_add(segments.len() - 1);
+                check_expanded_depth(child_nesting)?;
+                let value = expand_paths_safe_inner(value, strict, depth + 1, child_nesting)?;
                 insert_path_entries(&mut expanded.entries, &segments, value, strict, depth + 1)?;
                 continue;
             }
         }
 
+        let value = expand_paths_safe_inner(value, strict, depth + 1, nesting)?;
         insert_literal_entry(&mut expanded.entries, key, value, strict, depth + 1)?;
     }
 
