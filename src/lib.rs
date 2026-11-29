@@ -16,7 +16,10 @@ pub use decode::{
     decode_stream_iter, decode_stream_sync, try_decode, try_decode_from_lines, try_decode_stream,
     try_decode_stream_sync,
 };
-pub use encode::{EncodeLines, encode, encode_lines, encode_lines_iter, encode_stream_events};
+pub use encode::{
+    EncodeLines, encode, encode_lines, encode_lines_iter, encode_stream_events, try_encode,
+    try_encode_lines, try_encode_lines_iter, try_encode_stream_events,
+};
 pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,
     ResolvedEncodeOptions,

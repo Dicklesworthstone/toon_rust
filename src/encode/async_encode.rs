@@ -21,9 +21,9 @@
 
 use crate::encode::normalize::normalize_json_value;
 use crate::encode::replacer::apply_replacer;
-use crate::encode::{EncodeLines, encode_lines_iter};
+use crate::encode::{EncodeLines, try_encode_lines_iter};
 use crate::error::Result;
-use crate::options::{EncodeOptions, resolve_encode_options};
+use crate::options::{EncodeOptions, try_resolve_encode_options};
 use crate::shared::validation::is_valid_unquoted_key;
 use crate::{JsonStreamEvent, JsonValue};
 use asupersync::stream::{Stream, StreamExt};
@@ -51,9 +51,7 @@ impl AsyncEncodeStream {
     ///
     /// # Panics
     ///
-    /// Panics if the underlying encoding pipeline fails. In practice encoding a
-    /// normalized `JsonValue` is infallible today; callers that need to surface
-    /// errors should use [`Self::try_new`] instead.
+    /// Panics for invalid encoding options. Use [`Self::try_new`] to handle these errors.
     #[must_use]
     pub fn new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Self {
         Self::try_new(input, options).expect("AsyncEncodeStream::new failed")
@@ -63,10 +61,11 @@ impl AsyncEncodeStream {
     ///
     /// # Errors
     ///
-    /// Returns an error when the replacer or encoder pipeline surfaces one.
+    /// Returns an error for zero indentation or an unsupported delimiter, before input
+    /// conversion or replacer calls.
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
         Ok(Self {
-            lines: encode_lines_iter(input, options),
+            lines: try_encode_lines_iter(input, options)?,
             index: 0,
             since_yield: 0,
         })
@@ -152,9 +151,10 @@ impl AsyncEncodeEventStream {
     ///
     /// # Errors
     ///
-    /// Returns an error when the replacer or encoder pipeline surfaces one.
+    /// Returns an error for zero indentation or an unsupported delimiter, before input
+    /// conversion or replacer calls.
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
-        let resolved = resolve_encode_options(options);
+        let resolved = try_resolve_encode_options(options)?;
         let normalized = normalize_json_value(input.into());
         let replaced = if let Some(replacer) = &resolved.replacer {
             apply_replacer(&normalized, replacer)
@@ -289,7 +289,7 @@ pub async fn encode_lines_async(
 ///
 /// # Errors
 ///
-/// Returns an error when the replacer or encoder pipeline surfaces one.
+/// Returns an error for zero indentation or an unsupported delimiter.
 pub async fn try_encode_lines_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -318,7 +318,7 @@ pub async fn encode_async(input: impl Into<JsonValue>, options: Option<EncodeOpt
 ///
 /// # Errors
 ///
-/// Returns an error when the replacer or encoder pipeline surfaces one.
+/// Returns an error for zero indentation or an unsupported delimiter.
 pub async fn try_encode_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -358,12 +358,11 @@ pub async fn encode_events_async(
 ///
 /// # Errors
 ///
-/// Returns an error when the replacer or encoder pipeline surfaces one.
+/// Returns an error for zero indentation or an unsupported delimiter.
 pub async fn try_encode_events_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<Vec<JsonStreamEvent>> {
-    let input = input.into();
     let mut stream = AsyncEncodeEventStream::try_new(input, options)?;
 
     let mut events = Vec::new();
@@ -387,6 +386,77 @@ mod tests {
     impl Wake for WakeCounter {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn async_encoders_reject_invalid_options_before_conversion_or_replacement() {
+        use std::future::Future;
+
+        struct CountedInput(Arc<AtomicUsize>);
+
+        impl From<CountedInput> for JsonValue {
+            fn from(input: CountedInput) -> Self {
+                input.0.fetch_add(1, Ordering::Relaxed);
+                Self::from("value")
+            }
+        }
+
+        fn assert_immediate_error<T>(future: impl Future<Output = Result<T>>) {
+            let mut future = std::pin::pin!(future);
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                future.as_mut().poll(&mut context),
+                Poll::Ready(Err(_))
+            ));
+        }
+
+        for mut options in [
+            EncodeOptions {
+                indent: Some(0),
+                ..Default::default()
+            },
+            EncodeOptions {
+                delimiter: Some(';'),
+                ..Default::default()
+            },
+        ] {
+            let conversions = Arc::new(AtomicUsize::new(0));
+            let replacements = Arc::new(AtomicUsize::new(0));
+            let called = Arc::clone(&replacements);
+            options.replacer = Some(Arc::new(move |_, value, _| {
+                called.fetch_add(1, Ordering::Relaxed);
+                Some(value.clone())
+            }));
+
+            assert!(
+                AsyncEncodeStream::try_new(
+                    CountedInput(Arc::clone(&conversions)),
+                    Some(options.clone()),
+                )
+                .is_err()
+            );
+            assert!(
+                AsyncEncodeEventStream::try_new(
+                    CountedInput(Arc::clone(&conversions)),
+                    Some(options.clone()),
+                )
+                .is_err()
+            );
+            assert_immediate_error(try_encode_lines_async(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options.clone()),
+            ));
+            assert_immediate_error(try_encode_async(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options.clone()),
+            ));
+            assert_immediate_error(try_encode_events_async(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options),
+            ));
+            assert_eq!(conversions.load(Ordering::Relaxed), 0);
+            assert_eq!(replacements.load(Ordering::Relaxed), 0);
         }
     }
 

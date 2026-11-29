@@ -11,8 +11,15 @@ use crate::options::{KeyFoldingMode, ResolvedEncodeOptions};
 use crate::shared::constants::{DOT, LIST_ITEM_MARKER, LIST_ITEM_PREFIX};
 use crate::{JsonArray, JsonObject, JsonPrimitive, JsonValue};
 
+/// Encode a value using resolved options.
+///
+/// # Panics
+///
+/// Panics for zero indentation or an unsupported delimiter. Use
+/// [`crate::encode::try_encode_lines`] for a fallible encoding API.
 #[must_use]
 pub fn encode_json_value(value: &JsonValue, options: &ResolvedEncodeOptions) -> Vec<String> {
+    options.validate().unwrap_or_else(|err| panic!("{err}"));
     EncodeLines::new(value.clone(), options.clone()).collect()
 }
 

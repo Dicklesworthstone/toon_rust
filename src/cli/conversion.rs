@@ -12,7 +12,7 @@ use crate::{JsonValue, StringOrNumberOrBoolOrNull};
 ///
 /// # Errors
 ///
-/// Returns an error if the JSON input is invalid.
+/// Returns an error if the JSON input or encoding options are invalid.
 pub fn encode_to_toon_lines(
     input_json: &str,
     options: Option<EncodeOptions>,
@@ -24,7 +24,7 @@ pub fn encode_to_toon_lines(
 ///
 /// # Errors
 ///
-/// Returns an error if the JSON input is invalid.
+/// Returns an error if the JSON input or encoding options are invalid.
 pub fn encode_to_toon_iter(
     input_json: &str,
     options: Option<EncodeOptions>,
@@ -32,7 +32,7 @@ pub fn encode_to_toon_iter(
     let value: serde_json::Value =
         serde_json::from_str(input_json).map_err(|err| ToonError::json_parse(&err))?;
     let converted = JsonValue::from(value);
-    Ok(crate::encode::encode_lines_iter(converted, options))
+    crate::encode::try_encode_lines_iter(converted, options)
 }
 
 /// Decode TOON input into JSON output chunks.

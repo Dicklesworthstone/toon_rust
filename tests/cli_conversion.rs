@@ -22,6 +22,34 @@ fn encode_to_toon_lines_rejects_invalid_json() {
 }
 
 #[test]
+fn encode_conversions_return_option_errors_without_panicking() {
+    let input = r#"{"nested":{"items":[1,2]}}"#;
+    for (options, expected) in [
+        (
+            EncodeOptions {
+                indent: Some(0),
+                ..Default::default()
+            },
+            "Indentation size must be at least 1",
+        ),
+        (
+            EncodeOptions {
+                delimiter: Some(';'),
+                ..Default::default()
+            },
+            "Invalid delimiter",
+        ),
+    ] {
+        let error = encode_to_toon_lines(input, Some(options.clone())).unwrap_err();
+        assert!(error.to_string().contains(expected));
+        let Err(error) = encode_to_toon_iter(input, Some(options)) else {
+            panic!("invalid options must not create an encoder");
+        };
+        assert!(error.to_string().contains(expected));
+    }
+}
+
+#[test]
 fn iterator_conversion_preserves_folding_and_delimiters() {
     let lines = encode_to_toon_iter(
         r#"{"data":{"items":[{"a":1,"b":"x|y"},{"b":"z","a":2}]}}"#,

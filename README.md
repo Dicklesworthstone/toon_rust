@@ -374,6 +374,13 @@ let options = EncodeOptions {
 
 ## Incremental Library APIs
 
+When encoding options come from a caller or configuration, use `try_encode`,
+`try_encode_lines`, or `try_encode_lines_iter`. They return an error for zero indentation
+or a delimiter other than comma, tab, or pipe, before converting input or running a replacer.
+`try_encode_stream_events` provides the same validation for structural events. The matching
+functions without `try_` panic on invalid options, just like the non-fallible decode helpers;
+valid options produce the same output through either API.
+
 Use `encode_lines_iter` to format TOON one line at a time, and `decode_stream_iter` to
 read lines as fallible JSON events. Both iterators stop work when dropped:
 

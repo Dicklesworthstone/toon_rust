@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::JsonValue;
+use crate::error::{Result, ToonError};
 use crate::shared::constants::DEFAULT_DELIMITER;
 
 pub type EncodeReplacer =
@@ -72,6 +73,39 @@ pub fn resolve_encode_options(options: Option<EncodeOptions>) -> ResolvedEncodeO
         key_folding: options.key_folding.unwrap_or(KeyFoldingMode::Off),
         flatten_depth: options.flatten_depth.unwrap_or(usize::MAX),
         replacer: options.replacer,
+    }
+}
+
+/// Resolve defaults and reject settings that cannot produce valid TOON.
+///
+/// # Errors
+///
+/// Returns an error for zero indentation or an unsupported array delimiter.
+pub fn try_resolve_encode_options(options: Option<EncodeOptions>) -> Result<ResolvedEncodeOptions> {
+    let resolved = resolve_encode_options(options);
+    resolved.validate()?;
+    Ok(resolved)
+}
+
+impl ResolvedEncodeOptions {
+    /// Check options before converting input or invoking a replacer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for zero indentation or a delimiter other than comma, tab, or pipe.
+    pub fn validate(&self) -> Result<()> {
+        if self.indent == 0 {
+            return Err(ToonError::message(
+                "Indentation size must be at least 1 when encoding TOON",
+            ));
+        }
+        if !matches!(self.delimiter, ',' | '\t' | '|') {
+            return Err(ToonError::message(format!(
+                "Invalid delimiter {:?}. Valid delimiters are: comma (,), tab (\\t), pipe (|)",
+                self.delimiter
+            )));
+        }
+        Ok(())
     }
 }
 
