@@ -1,6 +1,7 @@
 use crate::JsonStreamEvent;
 use crate::decode::event_builder::EventValidator;
 use crate::error::{Result, ToonError};
+use std::io::Write;
 
 #[derive(Debug, Clone)]
 enum JsonContext {
@@ -19,17 +20,120 @@ enum JsonContext {
 ///
 /// Returns an error if the event stream is malformed (mismatched start/end
 /// events or primitives without keys in an object).
-#[allow(clippy::too_many_lines)]
 pub fn json_stream_from_events(
     events: impl IntoIterator<Item = JsonStreamEvent>,
     indent: usize,
 ) -> Result<Vec<String>> {
+    let mut chunks = Vec::new();
+    format_events(events.into_iter().map(Ok), indent, &mut chunks)?;
+    Ok(chunks)
+}
+
+/// Write fallible JSON events directly to an output without buffering the document.
+///
+/// Each event is validated and written before requesting another event. Only open container
+/// state and the currently formatted scalar are retained. Buffer file writers to avoid many
+/// small writes. Formatting matches [`json_stream_from_events`]; the caller owns flushing and
+/// any final newline.
+///
+/// This preserves event order, including repeated keys, rather than merging object members or
+/// expanding dotted paths. Array lengths are annotations; strict TOON count validation belongs
+/// to the decoder. Use the value-building decode APIs when duplicate-key resolution or path
+/// expansion is required.
+///
+/// On any error, output may contain an incomplete JSON prefix. No more events are requested and
+/// no further writes are attempted. Use a temporary destination when output must be atomic.
+///
+/// # Errors
+///
+/// Propagates source errors, rejects malformed event sequences or overflowing indentation,
+/// and preserves the underlying I/O error if the writer fails.
+///
+/// ```
+/// use toon::cli::json_stream::write_json_from_events;
+/// use toon::decode::decode_stream_iter;
+///
+/// let lines = ["items[2]{id}:", "  1", "  2"].map(str::to_string);
+/// let events = decode_stream_iter(lines, None);
+/// let mut output = Vec::new();
+/// write_json_from_events(events, 0, &mut output)?;
+/// assert_eq!(output, br#"{"items":[{"id":1},{"id":2}]}"#);
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn write_json_from_events(
+    events: impl IntoIterator<Item = Result<JsonStreamEvent>>,
+    indent: usize,
+    writer: &mut (impl Write + ?Sized),
+) -> Result<()> {
+    format_events(events, indent, &mut WriterOutput(writer))
+}
+
+/// Keep the collecting API's chunk boundaries while sharing the event formatter with I/O.
+trait JsonOutput {
+    fn text(&mut self, text: &str) -> Result<()>;
+    fn spaces(&mut self, count: usize) -> Result<()>;
+
+    fn owned_text(&mut self, text: String) -> Result<()> {
+        self.text(&text)
+    }
+}
+
+impl JsonOutput for Vec<String> {
+    fn text(&mut self, text: &str) -> Result<()> {
+        self.push(text.to_string());
+        Ok(())
+    }
+
+    fn spaces(&mut self, count: usize) -> Result<()> {
+        self.push(" ".repeat(count));
+        Ok(())
+    }
+
+    fn owned_text(&mut self, text: String) -> Result<()> {
+        self.push(text);
+        Ok(())
+    }
+}
+
+struct WriterOutput<'a, W: Write + ?Sized>(&'a mut W);
+
+impl<W: Write + ?Sized> JsonOutput for WriterOutput<'_, W> {
+    fn text(&mut self, text: &str) -> Result<()> {
+        self.0
+            .write_all(text.as_bytes())
+            .map_err(|error| ToonError::io("Failed to write JSON stream", None, error))
+    }
+
+    fn spaces(&mut self, mut count: usize) -> Result<()> {
+        const SPACES: &str = "                                                                ";
+        while count > 0 {
+            let chunk = count.min(SPACES.len());
+            self.text(&SPACES[..chunk])?;
+            count -= chunk;
+        }
+        Ok(())
+    }
+}
+
+fn write_indent(output: &mut impl JsonOutput, depth: usize, indent: usize) -> Result<()> {
+    let count = depth
+        .checked_mul(indent)
+        .ok_or_else(|| ToonError::event_stream("JSON indentation exceeds addressable size"))?;
+    output.spaces(count)
+}
+
+#[allow(clippy::too_many_lines)]
+fn format_events(
+    events: impl IntoIterator<Item = Result<JsonStreamEvent>>,
+    indent: usize,
+    out: &mut impl JsonOutput,
+) -> Result<()> {
     let mut stack: Vec<JsonContext> = Vec::new();
     let mut depth = 0usize;
-    let mut out = Vec::new();
     let mut validator = EventValidator::default();
 
     for event in events {
+        let event = event?;
         validator.accept(&event)?;
         let parent = stack.last_mut();
         match event {
@@ -38,18 +142,18 @@ pub fn json_stream_from_events(
                     match parent {
                         JsonContext::Array { needs_comma } => {
                             if *needs_comma {
-                                out.push(",".to_string());
+                                out.text(",")?;
                             }
                             if indent > 0 {
-                                out.push("\n".to_string());
-                                out.push(" ".repeat(depth * indent));
+                                out.text("\n")?;
+                                write_indent(out, depth, indent)?;
                             }
                         }
                         JsonContext::Object { .. } => {}
                     }
                 }
 
-                out.push("{".to_string());
+                out.text("{")?;
                 stack.push(JsonContext::Object {
                     needs_comma: false,
                     expect_value: false,
@@ -68,10 +172,10 @@ pub fn json_stream_from_events(
                     && let JsonContext::Object { needs_comma, .. } = context
                     && needs_comma
                 {
-                    out.push("\n".to_string());
-                    out.push(" ".repeat(depth * indent));
+                    out.text("\n")?;
+                    write_indent(out, depth, indent)?;
                 }
-                out.push("}".to_string());
+                out.text("}")?;
 
                 if let Some(parent) = stack.last_mut() {
                     match parent {
@@ -93,18 +197,18 @@ pub fn json_stream_from_events(
                     match parent {
                         JsonContext::Array { needs_comma } => {
                             if *needs_comma {
-                                out.push(",".to_string());
+                                out.text(",")?;
                             }
                             if indent > 0 {
-                                out.push("\n".to_string());
-                                out.push(" ".repeat(depth * indent));
+                                out.text("\n")?;
+                                write_indent(out, depth, indent)?;
                             }
                         }
                         JsonContext::Object { .. } => {}
                     }
                 }
 
-                out.push("[".to_string());
+                out.text("[")?;
                 stack.push(JsonContext::Array { needs_comma: false });
                 depth += 1;
             }
@@ -120,10 +224,10 @@ pub fn json_stream_from_events(
                     && let JsonContext::Array { needs_comma } = context
                     && needs_comma
                 {
-                    out.push("\n".to_string());
-                    out.push(" ".repeat(depth * indent));
+                    out.text("\n")?;
+                    write_indent(out, depth, indent)?;
                 }
-                out.push("]".to_string());
+                out.text("]")?;
 
                 if let Some(parent) = stack.last_mut() {
                     match parent {
@@ -150,15 +254,15 @@ pub fn json_stream_from_events(
                 };
 
                 if *needs_comma {
-                    out.push(",".to_string());
+                    out.text(",")?;
                 }
                 if indent > 0 {
-                    out.push("\n".to_string());
-                    out.push(" ".repeat(depth * indent));
+                    out.text("\n")?;
+                    write_indent(out, depth, indent)?;
                 }
 
-                out.push(serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string()));
-                out.push(if indent > 0 { ": " } else { ":" }.to_string());
+                out.owned_text(serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string()))?;
+                out.text(if indent > 0 { ": " } else { ":" })?;
 
                 *expect_value = true;
                 *needs_comma = true;
@@ -168,11 +272,11 @@ pub fn json_stream_from_events(
                     match parent {
                         JsonContext::Array { needs_comma } => {
                             if *needs_comma {
-                                out.push(",".to_string());
+                                out.text(",")?;
                             }
                             if indent > 0 {
-                                out.push("\n".to_string());
-                                out.push(" ".repeat(depth * indent));
+                                out.text("\n")?;
+                                write_indent(out, depth, indent)?;
                             }
                         }
                         JsonContext::Object { expect_value, .. } => {
@@ -185,7 +289,7 @@ pub fn json_stream_from_events(
                     }
                 }
 
-                out.push(stringify_primitive(&value));
+                out.owned_text(stringify_primitive(&value))?;
 
                 if let Some(parent) = stack.last_mut() {
                     match parent {
@@ -201,9 +305,7 @@ pub fn json_stream_from_events(
         }
     }
 
-    validator.finish()?;
-
-    Ok(out)
+    validator.finish()
 }
 
 fn stringify_primitive(value: &crate::JsonPrimitive) -> String {
