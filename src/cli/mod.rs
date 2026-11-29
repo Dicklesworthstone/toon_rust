@@ -212,20 +212,78 @@ fn write_output_with(
     write_document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> Result<()> {
     if let Some(path) = args.output_file() {
-        let file = File::create(path).map_err(|e| ToonError::file_create(path.to_path_buf(), e))?;
-        let mut file = BufWriter::new(file);
-        write_document(&mut file)
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.flush())
-            .map_err(|e| ToonError::file_write(path.to_path_buf(), e))?;
+        write_file_output(path, write_document)?;
     } else {
-        let mut handle = BufWriter::new(io::stdout().lock());
-        write_document(&mut handle)
-            .and_then(|()| handle.write_all(b"\n"))
-            .and_then(|()| handle.flush())
+        finish_document(BufWriter::new(io::stdout().lock()), write_document)
             .map_err(ToonError::stdout_write)?;
     }
     Ok(())
+}
+
+/// Stage regular files beside the destination, then replace it only after all writes succeed.
+/// Symlinks and special files retain their direct-write semantics (for example, /dev/stdout).
+fn write_file_output(
+    path: &Path,
+    write_document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
+    let permissions = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            // Atomic replacement needs directory permissions. Also require the original file
+            // to be writable, as File::create did, without truncating its existing contents.
+            File::options()
+                .write(true)
+                .open(path)
+                .map_err(|error| ToonError::file_create(path.to_path_buf(), error))?;
+            Some(metadata.permissions())
+        }
+        Ok(_) => {
+            let file = File::create(path)
+                .map_err(|error| ToonError::file_create(path.to_path_buf(), error))?;
+            return finish_document(BufWriter::new(file), write_document)
+                .map_err(|error| ToonError::file_write(path.to_path_buf(), error));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(ToonError::file_create(path.to_path_buf(), error)),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".toon-");
+    // Match File::create's normal creation mode, subject to the process umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder
+        .tempfile_in(parent)
+        .map_err(|error| ToonError::file_create(path.to_path_buf(), error))?;
+    // Existing destinations may be more restrictive than the process umask.
+    if let Some(permissions) = permissions {
+        temporary
+            .as_file()
+            .set_permissions(permissions)
+            .map_err(|error| ToonError::file_write(path.to_path_buf(), error))?;
+    }
+    finish_document(BufWriter::new(temporary.as_file_mut()), write_document)
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| ToonError::file_write(path.to_path_buf(), error))?;
+    temporary
+        .persist(path)
+        .map_err(|error| ToonError::file_write(path.to_path_buf(), error.error))?;
+    Ok(())
+}
+
+fn finish_document(
+    mut writer: impl Write,
+    write_document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    write_document(&mut writer)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 fn format_input_label(args: &Args) -> String {
@@ -293,6 +351,68 @@ fn estimate_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_write_failure_preserves_existing_file_and_cleans_staging_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.toon");
+        let original = b"previous valid document\n";
+        std::fs::write(&path, original).unwrap();
+        let result = write_file_output(&path, |writer| {
+            // Exceed BufWriter's capacity so the failure follows actual on-disk writes.
+            let data = vec![b'x'; 32 * 1024].into_boxed_slice();
+            writer.write_all(&data)?;
+            Err(io::Error::other("injected document write failure"))
+        });
+        assert!(matches!(result, Err(ToonError::Io { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn output_write_failure_does_not_publish_a_new_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new.toon");
+        let result = write_file_output(&path, |writer| {
+            writer.write_all(b"incomplete document")?;
+            Err(io::Error::other("injected document write failure"))
+        });
+        assert!(result.is_err());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn output_is_replaced_only_after_complete_document_is_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.toon");
+        std::fs::write(&path, "old\n").unwrap();
+        write_file_output(&path, |writer| {
+            writer.write_all(b"new")?;
+            writer.flush()?;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_output_preserves_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.toon");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_file_output(&path, |writer| writer.write_all(b"new")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
 
     #[test]
     fn percent_is_rounded_on_the_exact_quotient() {

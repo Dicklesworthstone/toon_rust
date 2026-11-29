@@ -40,6 +40,8 @@ required-features = ["cli"]
 [dependencies]
 # CLI (optional, enabled by `cli` feature)
 clap = { version = "4.6.9", features = ["derive", "env"], optional = true }
+# Stage regular-file CLI output before replacing an existing destination.
+tempfile = { version = "3.27.0", optional = true }
 
 # JSON interoperability (optional, enabled by `serde`, `cli`, and `wasm` features)
 # float_roundtrip: JSON number text is read as the nearest binary64 (the default fast path drops
@@ -116,7 +118,7 @@ lib = []
 # Optional `serde_json::Value` conversions and `json_to_toon` / `toon_to_json` helpers.
 serde = ["lib", "dep:serde_json"]
 # CLI binary (`toon`) and `toon::cli` module.
-cli = ["lib", "serde", "dep:clap"]
+cli = ["lib", "serde", "dep:clap", "dep:tempfile"]
 conformance = ["serde", "cli"]
 # Enable true async streaming using asupersync runtime
 async-stream = ["lib", "dep:asupersync"]

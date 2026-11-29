@@ -789,3 +789,44 @@ fn version_flag_shows_version() {
         .success()
         .stdout(predicate::str::contains("toon"));
 }
+
+#[test]
+fn output_file_in_current_directory_is_replaced_completely() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("output.toon"), "previous document\n").unwrap();
+    toon()
+        .current_dir(tmp.path())
+        .arg("--encode")
+        .arg("-o")
+        .arg("output.toon")
+        .write_stdin(r#"{"answer":42}"#)
+        .assert()
+        .success()
+        .stdout("");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("output.toon")).unwrap(),
+        "answer: 42\n"
+    );
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_symlink_is_followed_without_replacing_the_link() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("target.toon");
+    let link = tmp.path().join("output.toon");
+    fs::write(&target, "previous document\n").unwrap();
+    symlink("target.toon", &link).unwrap();
+    toon()
+        .arg("--encode")
+        .arg("-o")
+        .arg(&link)
+        .write_stdin(r#"{"answer":42}"#)
+        .assert()
+        .success();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "answer: 42\n");
+}
