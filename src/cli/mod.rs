@@ -4,7 +4,9 @@ pub mod json_stream;
 pub mod json_stringify;
 
 use crate::error::{Result, ToonError};
-use crate::options::{DecodeOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode};
+use crate::options::{
+    DecodeOptions, DecodeStreamOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode,
+};
 use args::{Args, ExpandPathsArg, KeyFoldingArg, Mode};
 use clap::Parser;
 use std::fs::File;
@@ -19,6 +21,12 @@ use std::path::Path;
 pub fn run() -> Result<()> {
     let args = Args::parse();
     let mode = args.detect_mode();
+
+    if args.stream && mode != Mode::Decode {
+        return Err(ToonError::message(
+            "--stream requires decoding: use --decode or a .toon input file",
+        ));
+    }
 
     match mode {
         Mode::Encode => run_encode(&args),
@@ -89,6 +97,11 @@ fn run_encode(args: &Args) -> Result<()> {
 }
 
 fn run_decode(args: &Args) -> Result<()> {
+    if args.stream && args.expand_paths == ExpandPathsArg::Safe {
+        return Err(ToonError::message(
+            "--stream cannot expand paths; omit --stream to use --expand-paths safe",
+        ));
+    }
     // Build decode options
     let options = DecodeOptions {
         indent: Some(usize::from(args.indent)),
@@ -99,7 +112,9 @@ fn run_decode(args: &Args) -> Result<()> {
         }),
     };
 
-    if args.stats {
+    if args.stream {
+        run_streaming_decode(args)?;
+    } else if args.stats {
         let input = read_input(args)?;
         let json_output = conversion::decode_to_json_chunks(&input, Some(options))
             .map_err(decode_error)?
@@ -109,7 +124,8 @@ fn run_decode(args: &Args) -> Result<()> {
     } else {
         let value = read_decoded_input(args, options).map_err(decode_error)?;
         write_output_with(args, |writer| {
-            json_stringify::write_json(&value, usize::from(args.indent), writer)
+            json_stringify::write_json(&value, usize::from(args.indent), writer)?;
+            Ok(())
         })?;
     }
 
@@ -123,6 +139,54 @@ fn run_decode(args: &Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn run_streaming_decode(args: &Args) -> Result<()> {
+    let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
+        write_output_with(args, |writer| {
+            stream_decode_reader(
+                reader,
+                DecodeStreamOptions {
+                    indent: Some(usize::from(args.indent)),
+                    strict: Some(!args.no_strict),
+                },
+                read_error,
+                writer,
+                |error| match args.output_file() {
+                    Some(path) => ToonError::file_write(path.to_path_buf(), error),
+                    None => ToonError::stdout_write(error),
+                },
+            )
+            .map_err(decode_error)
+            .map_err(DocumentError::Conversion)
+        })
+    };
+
+    if args.is_stdin() {
+        convert(&mut io::stdin().lock(), &ToonError::stdin_read)
+    } else {
+        let path = args
+            .input
+            .as_ref()
+            .ok_or_else(|| ToonError::message("No input file specified"))?;
+        // Open the input before preparing output, including conversions using the same path.
+        let file = File::open(path).map_err(|error| ToonError::file_read(path.clone(), error))?;
+        convert(&mut BufReader::new(file), &|error| {
+            ToonError::file_read(path.clone(), error)
+        })
+    }
+}
+
+fn stream_decode_reader(
+    reader: impl BufRead,
+    options: DecodeStreamOptions,
+    read_error: impl Fn(io::Error) -> ToonError,
+    writer: &mut (impl Write + ?Sized),
+    write_error: impl Fn(io::Error) -> ToonError,
+) -> Result<()> {
+    let indent = options.indent.unwrap_or(2);
+    let events = crate::decode_stream_from_lines(reader_lines(reader, read_error), Some(options));
+    json_stream::write_json_with_error_context(events, indent, writer, write_error)
 }
 
 fn decode_error(err: ToonError) -> ToonError {
@@ -152,17 +216,23 @@ fn decode_reader(
     options: DecodeOptions,
     read_error: impl Fn(io::Error) -> ToonError,
 ) -> Result<crate::JsonValue> {
+    conversion::decode_toon_lines(reader_lines(reader, read_error), Some(options))
+}
+
+fn reader_lines(
+    reader: impl BufRead,
+    read_error: impl Fn(io::Error) -> ToonError,
+) -> impl Iterator<Item = Result<String>> {
     // Preserve the CR for the scanner to normalize exactly once. BufRead::lines would strip
     // another CR and make malformed "-\r\r\n" list items valid only on this input path.
-    let lines = reader.split(b'\n').enumerate().map(|(index, line)| {
+    reader.split(b'\n').enumerate().map(move |(index, line)| {
         line.and_then(|bytes| {
             String::from_utf8(bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         })
         .map(|text| if index == 0 { strip_bom(text) } else { text })
         .map_err(&read_error)
-    });
-    conversion::decode_toon_lines(lines, Some(options))
+    })
 }
 
 fn read_input(args: &Args) -> Result<String> {
@@ -204,29 +274,63 @@ fn read_file(path: &Path) -> Result<String> {
 /// Write the document and its final newline, then flush, so that every write error (a full
 /// device, a closed pipe) is reported instead of being lost when a buffer is dropped.
 fn write_output(args: &Args, data: &str) -> Result<()> {
-    write_output_with(args, |writer| writer.write_all(data.as_bytes()))
+    write_output_with(args, |writer| {
+        writer.write_all(data.as_bytes())?;
+        Ok(())
+    })
 }
+
+/// Keep input/codec errors distinct from output errors while staging a streamed document.
+enum DocumentError {
+    Conversion(ToonError),
+    Output(io::Error),
+}
+
+impl From<io::Error> for DocumentError {
+    fn from(error: io::Error) -> Self {
+        Self::Output(error)
+    }
+}
+
+impl DocumentError {
+    fn with_output_context(self, output_error: impl FnOnce(io::Error) -> ToonError) -> ToonError {
+        match self {
+            Self::Conversion(error) => error,
+            Self::Output(error) => output_error(error),
+        }
+    }
+}
+
+type DocumentResult = std::result::Result<(), DocumentError>;
 
 fn write_output_with(
     args: &Args,
-    write_document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
 ) -> Result<()> {
     if let Some(path) = args.output_file() {
         write_file_output(path, write_document)?;
     } else {
         finish_document(BufWriter::new(io::stdout().lock()), write_document)
-            .map_err(ToonError::stdout_write)?;
+            .map_err(|error| error.with_output_context(ToonError::stdout_write))?;
     }
     Ok(())
 }
 
 /// Stage regular files beside the destination, then replace it only after all writes succeed.
-/// Symlinks and special files retain their direct-write semantics (for example, /dev/stdout).
+/// Symlinks to regular files keep their links and stage beside the resolved target. Special
+/// files retain direct writes (for example, /dev/stdout).
 fn write_file_output(
     path: &Path,
-    write_document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
 ) -> Result<()> {
     let permissions = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() && path.is_file() => {
+            // Direct truncation could destroy the still-open input when streaming to an
+            // output symlink that aliases it. Replace the regular target, never the link.
+            let target = std::fs::canonicalize(path)
+                .map_err(|error| ToonError::file_create(path.to_path_buf(), error))?;
+            return write_file_output(&target, write_document);
+        }
         Ok(metadata) if metadata.is_file() => {
             // Atomic replacement needs directory permissions. Also require the original file
             // to be writable, as File::create did, without truncating its existing contents.
@@ -239,8 +343,9 @@ fn write_file_output(
         Ok(_) => {
             let file = File::create(path)
                 .map_err(|error| ToonError::file_create(path.to_path_buf(), error))?;
-            return finish_document(BufWriter::new(file), write_document)
-                .map_err(|error| ToonError::file_write(path.to_path_buf(), error));
+            return finish_document(BufWriter::new(file), write_document).map_err(|error| {
+                error.with_output_context(|error| ToonError::file_write(path.to_path_buf(), error))
+            });
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(ToonError::file_create(path.to_path_buf(), error)),
@@ -268,8 +373,12 @@ fn write_file_output(
             .set_permissions(permissions)
             .map_err(|error| ToonError::file_write(path.to_path_buf(), error))?;
     }
-    finish_document(BufWriter::new(temporary.as_file_mut()), write_document)
-        .and_then(|()| temporary.as_file().sync_all())
+    finish_document(BufWriter::new(temporary.as_file_mut()), write_document).map_err(|error| {
+        error.with_output_context(|error| ToonError::file_write(path.to_path_buf(), error))
+    })?;
+    temporary
+        .as_file()
+        .sync_all()
         .map_err(|error| ToonError::file_write(path.to_path_buf(), error))?;
     temporary
         .persist(path)
@@ -279,11 +388,12 @@ fn write_file_output(
 
 fn finish_document(
     mut writer: impl Write,
-    write_document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> io::Result<()> {
+    write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
+) -> DocumentResult {
     write_document(&mut writer)?;
     writer.write_all(b"\n")?;
-    writer.flush()
+    writer.flush()?;
+    Ok(())
 }
 
 fn format_input_label(args: &Args) -> String {
@@ -353,6 +463,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streaming_reader_preserves_input_errors_and_stops_on_output_errors() {
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed output"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("a failed writer must not be flushed by the event pipeline")
+            }
+        }
+
+        let mut output = Vec::new();
+        let error = stream_decode_reader(
+            io::Cursor::new(b"first: 1\n\xff"),
+            DecodeStreamOptions::default(),
+            ToonError::stdin_read,
+            &mut output,
+            ToonError::stdout_write,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ToonError::Io { operation, source, .. }
+                if operation == "Failed to read stdin" && source.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(
+            !output.is_empty(),
+            "the first line should already be written"
+        );
+
+        let mut reader = io::Cursor::new(b"first: 1\nsecond: 2\n");
+        let error = stream_decode_reader(
+            &mut reader,
+            DecodeStreamOptions::default(),
+            ToonError::stdin_read,
+            &mut BrokenWriter,
+            ToonError::stdout_write,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ToonError::Io { operation, source, .. }
+                if operation == "Failed to write to stdout" && source.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(reader.position(), 9, "later input must remain unread");
+    }
+
+    #[test]
     fn output_write_failure_preserves_existing_file_and_cleans_staging_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("output.toon");
@@ -362,7 +521,7 @@ mod tests {
             // Exceed BufWriter's capacity so the failure follows actual on-disk writes.
             let data = vec![b'x'; 32 * 1024].into_boxed_slice();
             writer.write_all(&data)?;
-            Err(io::Error::other("injected document write failure"))
+            Err(io::Error::other("injected document write failure").into())
         });
         assert!(matches!(result, Err(ToonError::Io { .. })));
         assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -375,7 +534,7 @@ mod tests {
         let path = directory.path().join("new.toon");
         let result = write_file_output(&path, |writer| {
             writer.write_all(b"incomplete document")?;
-            Err(io::Error::other("injected document write failure"))
+            Err(io::Error::other("injected document write failure").into())
         });
         assert!(result.is_err());
         assert!(!path.exists());
@@ -407,7 +566,11 @@ mod tests {
         let path = directory.path().join("output.toon");
         std::fs::write(&path, "old\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        write_file_output(&path, |writer| writer.write_all(b"new")).unwrap();
+        write_file_output(&path, |writer| {
+            writer.write_all(b"new")?;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640

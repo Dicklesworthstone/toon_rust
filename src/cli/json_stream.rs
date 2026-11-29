@@ -65,7 +65,26 @@ pub fn write_json_from_events(
     indent: usize,
     writer: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    format_events(events, indent, &mut WriterOutput(writer))
+    write_json_with_error_context(events, indent, writer, |error| {
+        ToonError::io("Failed to write JSON stream", None, error)
+    })
+}
+
+/// Let the CLI attach the output filename without changing errors from the input source.
+pub(crate) fn write_json_with_error_context(
+    events: impl IntoIterator<Item = Result<JsonStreamEvent>>,
+    indent: usize,
+    writer: &mut (impl Write + ?Sized),
+    write_error: impl Fn(std::io::Error) -> ToonError,
+) -> Result<()> {
+    format_events(
+        events,
+        indent,
+        &mut WriterOutput {
+            writer,
+            write_error,
+        },
+    )
 }
 
 /// Keep the collecting API's chunk boundaries while sharing the event formatter with I/O.
@@ -95,13 +114,16 @@ impl JsonOutput for Vec<String> {
     }
 }
 
-struct WriterOutput<'a, W: Write + ?Sized>(&'a mut W);
+struct WriterOutput<'a, W: Write + ?Sized, F> {
+    writer: &'a mut W,
+    write_error: F,
+}
 
-impl<W: Write + ?Sized> JsonOutput for WriterOutput<'_, W> {
+impl<W: Write + ?Sized, F: Fn(std::io::Error) -> ToonError> JsonOutput for WriterOutput<'_, W, F> {
     fn text(&mut self, text: &str) -> Result<()> {
-        self.0
+        self.writer
             .write_all(text.as_bytes())
-            .map_err(|error| ToonError::io("Failed to write JSON stream", None, error))
+            .map_err(&self.write_error)
     }
 
     fn spaces(&mut self, mut count: usize) -> Result<()> {

@@ -830,3 +830,240 @@ fn output_symlink_is_followed_without_replacing_the_link() {
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     assert_eq!(fs::read_to_string(&target).unwrap(), "answer: 42\n");
 }
+
+#[test]
+fn streaming_decode_matches_materialized_output_for_unique_members() {
+    for input in [
+        "",
+        "true",
+        "[3]: 1,true,null",
+        "\u{feff}name: 東京\r\nrows[2]{id,name}:\r\n  1,Ada\r\n  2,Lin\r\n",
+        "nested:\n  items[2]:\n    - name: first\n      active: true\n    - [2|]: x|y\nempty[0]:",
+    ] {
+        let expected = toon()
+            .arg("--decode")
+            .write_stdin(input)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        toon()
+            .args(["--decode", "--stream"])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+    toon()
+        .args(["--decode", "--stream", "--indent", "0"])
+        .write_stdin("values[3]: 1,true,null")
+        .assert()
+        .success()
+        .stdout("{\"values\":[1,true,null]}\n");
+}
+
+#[test]
+fn streaming_decode_preserves_repeated_members_in_source_order() {
+    toon()
+        .args(["--decode", "--stream", "--indent", "0"])
+        .write_stdin("a: 1\na: 2")
+        .assert()
+        .success()
+        .stdout("{\"a\":1,\"a\":2}\n");
+    toon()
+        .args(["--decode", "--stream", "--no-strict", "--indent", "0"])
+        .write_stdin("items[4]: x,y")
+        .assert()
+        .success()
+        .stdout("{\"items\":[\"x\",\"y\"]}\n");
+}
+
+#[test]
+fn streaming_decode_rejects_incompatible_modes_before_output() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("output.json");
+    for flags in [
+        &["--stream", "--encode"][..],
+        &["--stream", "--decode", "--stats"],
+        &["--stream", "--decode", "--expand-paths", "safe"],
+        &["--stream"],
+    ] {
+        fs::write(&output, "previous document\n").unwrap();
+        toon()
+            .args(flags)
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("a: 1")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("--stream"));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "previous document\n");
+    }
+}
+
+#[test]
+fn streaming_decode_keeps_files_unchanged_on_late_input_errors() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("output.json");
+    for input in [b"first: 1\nrows[2]:\n  - x\n".as_slice(), b"first: 1\n\xff"] {
+        fs::write(&output, "previous document\n").unwrap();
+        toon()
+            .args(["--decode", "--stream"])
+            .arg("-o")
+            .arg(&output)
+            .write_stdin(input)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Decoded").not());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "previous document\n");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+    let new_output = tmp.path().join("new.json");
+    toon()
+        .args(["--decode", "--stream"])
+        .arg("-o")
+        .arg(&new_output)
+        .write_stdin("first: 1\nrows[2]:\n  - x\n")
+        .assert()
+        .failure();
+    assert!(!new_output.exists());
+}
+
+#[test]
+fn streaming_decode_supports_same_path_and_automatic_mode_detection() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("document.toon");
+    fs::write(&path, "rows[2]{id}:\n  1\n  2\n").unwrap();
+    toon()
+        .arg("--stream")
+        .arg(&path)
+        .arg("-o")
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("Decoded"));
+    let result: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_json_values_equal(&result, &serde_json::json!({"rows":[{"id":1},{"id":2}]}));
+
+    let invalid = "first: 1\nrows[2]:\n  - x\n";
+    fs::write(&path, invalid).unwrap();
+    toon()
+        .arg("--stream")
+        .arg(&path)
+        .arg("-o")
+        .arg(&path)
+        .assert()
+        .failure();
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_output_symlink_can_alias_input_without_truncating_it() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("input.toon");
+    let link = tmp.path().join("output.json");
+    symlink("input.toon", &link).unwrap();
+    fs::write(&target, "rows[2]{id}:\n  1\n  2\n").unwrap();
+    toon()
+        .arg("--stream")
+        .arg(&target)
+        .arg("-o")
+        .arg(&link)
+        .assert()
+        .success();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    let result: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+    assert_json_values_equal(&result, &serde_json::json!({"rows":[{"id":1},{"id":2}]}));
+
+    let invalid = "first: 1\nrows[2]:\n  - x\n";
+    fs::write(&target, invalid).unwrap();
+    toon()
+        .arg("--stream")
+        .arg(&target)
+        .arg("-o")
+        .arg(&link)
+        .assert()
+        .failure();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), invalid);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn streaming_decode_reports_output_context_on_write_and_flush_failures() {
+    for input in [
+        "key: value".to_string(),
+        format!("key: {}", "x".repeat(20_000)),
+    ] {
+        toon()
+            .args(["--decode", "--stream", "-o", "/dev/full"])
+            .write_stdin(input)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Failed to write to file"))
+            .stderr(predicate::str::contains("/dev/full"))
+            .stderr(predicate::str::contains("Failed to decode TOON").not())
+            .stderr(predicate::str::contains("Decoded").not());
+    }
+}
+
+#[test]
+fn streaming_decode_writes_to_stdout_before_input_reaches_eof() {
+    use std::io::{Read, Write};
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut child = ChildGuard(
+        ProcessCommand::new(env!("CARGO_BIN_EXE_toon"))
+            .args(["--decode", "--stream"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let mut output = child.0.stdout.take().unwrap();
+    let (progress, received) = mpsc::channel();
+    let reading = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; 4096];
+        output.read_exact(&mut bytes)?;
+        progress.send(()).map_err(std::io::Error::other)?;
+        output.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let value = "x".repeat(16_384);
+    writeln!(input, "rows[2]{{value}}:\n  {value}").unwrap();
+    input.flush().unwrap();
+    assert!(
+        received.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "JSON output must arrive while the input pipe is still open"
+    );
+    input.write_all(b"  done\n").unwrap();
+    drop(input);
+    assert!(child.0.wait().unwrap().success());
+    let bytes = reading.join().unwrap().unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        actual,
+        serde_json::json!({"rows":[{"value":value},{"value":"done"}]})
+    );
+}

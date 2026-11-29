@@ -340,6 +340,7 @@ Common flags:
 - `-o, --output <file>` (`-` or omitted: stdout)
 - `-e, --encode`
 - `-d, --decode`
+- `--stream`: decode directly from input lines to JSON output without retaining the document
 - `--delimiter <d>`: `,` or `comma`, `\t`, `tab` or a TAB character, `|` or `pipe`
 - `--indent <n>`: 0 to 16; encode needs at least 1; on decode it is both the TOON input
   indentation and the JSON output indentation (0 = compact JSON)
@@ -354,8 +355,31 @@ Exit codes: 0 success, 1 conversion or I/O error (including a failed write of th
 
 Regular output files are written to a temporary sibling, flushed and synchronized, then
 replaced atomically. A failed write leaves the previous destination intact, including
-same-path conversions. Existing file permissions are preserved. Stdout, symbolic links,
-and special files retain direct-write behavior.
+same-path conversions. Existing file permissions are preserved. Symlinks to regular files
+keep their links and stage output beside the resolved target. Stdout and special files retain
+direct-write behavior.
+
+### Streaming large documents
+
+```bash
+# Decode a large file without building a complete value tree
+toon large.toon --stream -o large.json
+
+# Start producing JSON while the input pipe is still open
+cat large.toon | toon --decode --stream
+```
+
+`--stream` retains the current input line, its pending events, and open-container state.
+Object members are emitted in source order, including repeated names; they are not merged.
+Use the default decoding mode when object merging or `--expand-paths safe` is needed.
+`--stream` cannot be combined with `--stats` or encoding. `--no-strict` still controls TOON
+syntax and count validation, and `--indent 0` selects compact JSON output.
+
+A late input or validation error returns a failure status and can leave a partial JSON prefix
+on stdout or a special output file. Regular output files are published only after the input
+has been completely consumed and validated, including when input and output share a path or
+an existing output symlink points to the input file.
+
 
 ---
 

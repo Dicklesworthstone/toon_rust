@@ -31,6 +31,14 @@ pub struct Args {
     #[arg(short, long, conflicts_with = "encode")]
     pub decode: bool,
 
+    /// Decode directly to JSON without retaining the document
+    #[arg(long, conflicts_with_all = ["encode", "stats"], long_help =
+        "Decode directly to JSON without retaining the document. Requires decode mode and \
+         --expand-paths off. Object members are emitted in source order, including repeated \
+         keys; they are not merged. A late input error can leave partial output on stdout. \
+         Regular output files are replaced only after the entire input succeeds.")]
+    pub stream: bool,
+
     /// Delimiter for arrays: comma (`,` or `comma`), tab (`\t` or `tab`), or pipe (`|` or `pipe`)
     #[arg(long, default_value = ",", value_parser = parse_delimiter)]
     pub delimiter: char,
@@ -158,6 +166,7 @@ mod tests {
             output: None,
             encode: true,
             decode: false,
+            stream: false,
             delimiter: ',',
             indent: 2,
             no_strict: false,
@@ -176,6 +185,7 @@ mod tests {
             output: None,
             encode: false,
             decode: false,
+            stream: false,
             delimiter: ',',
             indent: 2,
             no_strict: false,
