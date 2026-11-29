@@ -17,8 +17,9 @@ pub use decode::{
     try_decode_stream_sync,
 };
 pub use encode::{
-    EncodeLines, encode, encode_lines, encode_lines_iter, encode_stream_events, try_encode,
-    try_encode_lines, try_encode_lines_iter, try_encode_stream_events,
+    EncodeEvents, EncodeLines, encode, encode_lines, encode_lines_iter, encode_stream_events,
+    encode_stream_events_iter, try_encode, try_encode_lines, try_encode_lines_iter,
+    try_encode_stream_events, try_encode_stream_events_iter,
 };
 pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,

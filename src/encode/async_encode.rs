@@ -19,12 +19,11 @@
 //! }
 //! ```
 
-use crate::encode::normalize::try_normalize_json_value;
-use crate::encode::replacer::try_apply_replacer;
-use crate::encode::{EncodeLines, try_encode_lines_iter};
+use crate::encode::{
+    EncodeEvents, EncodeLines, try_encode_lines_iter, try_encode_stream_events_iter,
+};
 use crate::error::Result;
-use crate::options::{EncodeOptions, try_resolve_encode_options};
-use crate::shared::validation::is_valid_unquoted_key;
+use crate::options::EncodeOptions;
 use crate::{JsonStreamEvent, JsonValue};
 use asupersync::stream::{Stream, StreamExt};
 use std::pin::Pin;
@@ -115,26 +114,10 @@ impl Stream for AsyncEncodeStream {
 /// tabular column ordering affect the TOON line representation, not these
 /// structural events. Event delivery yields cooperatively between batches.
 pub struct AsyncEncodeEventStream {
-    /// Stack of iterators for nested structures
-    stack: Vec<EncodeStackFrame>,
-    /// Whether we've started
-    started: bool,
-    /// Root value (only used once at start)
-    root: Option<JsonValue>,
+    /// Unconsumed input and the shared incremental event encoder.
+    events: EncodeEvents,
     /// Events delivered since the last cooperative yield.
     since_yield: usize,
-}
-
-enum EncodeStackFrame {
-    Object {
-        entries: std::vec::IntoIter<(String, JsonValue)>,
-        pending_value: Option<JsonValue>,
-    },
-    Array {
-        items: std::vec::IntoIter<JsonValue>,
-        length: usize,
-        emitted_start: bool,
-    },
 }
 
 impl AsyncEncodeEventStream {
@@ -157,99 +140,10 @@ impl AsyncEncodeEventStream {
     /// conversion or replacer calls. Also rejects input or replacement values that exceed
     /// the decoder's supported nesting depth.
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
-        let resolved = try_resolve_encode_options(options)?;
-        let normalized = try_normalize_json_value(input.into(), 0)?;
-        let replaced = if let Some(replacer) = &resolved.replacer {
-            try_apply_replacer(&normalized, replacer)?
-        } else {
-            normalized
-        };
-
         Ok(Self {
-            stack: Vec::new(),
-            started: false,
-            root: Some(replaced),
+            events: try_encode_stream_events_iter(input, options)?,
             since_yield: 0,
         })
-    }
-
-    fn next_event(&mut self) -> Option<JsonStreamEvent> {
-        // Handle root value on first call
-        if !self.started {
-            self.started = true;
-            if let Some(root) = self.root.take() {
-                return self.start_value(root);
-            }
-        }
-
-        // Process the current frame on the stack
-        let frame = self.stack.last_mut()?;
-
-        match frame {
-            EncodeStackFrame::Object {
-                entries,
-                pending_value,
-            } => {
-                // If we have a pending value, process it
-                if let Some(value) = pending_value.take() {
-                    return self.start_value(value);
-                }
-
-                // Get next entry
-                if let Some((key, value)) = entries.next() {
-                    *pending_value = Some(value);
-                    let was_quoted = !is_valid_unquoted_key(&key);
-                    return Some(JsonStreamEvent::Key { key, was_quoted });
-                }
-
-                // Object exhausted - emit end
-                self.stack.pop();
-                Some(JsonStreamEvent::EndObject)
-            }
-            EncodeStackFrame::Array {
-                items,
-                length,
-                emitted_start,
-            } => {
-                // Emit start array if not done
-                if !*emitted_start {
-                    *emitted_start = true;
-                    return Some(JsonStreamEvent::StartArray { length: *length });
-                }
-
-                // Get next item
-                if let Some(item) = items.next() {
-                    return self.start_value(item);
-                }
-
-                // Array exhausted - emit end
-                self.stack.pop();
-                Some(JsonStreamEvent::EndArray)
-            }
-        }
-    }
-
-    fn start_value(&mut self, value: JsonValue) -> Option<JsonStreamEvent> {
-        match value {
-            JsonValue::Primitive(p) => Some(JsonStreamEvent::Primitive { value: p }),
-            JsonValue::Array(arr) => {
-                let length = arr.len();
-                self.stack.push(EncodeStackFrame::Array {
-                    items: arr.into_iter(),
-                    length,
-                    emitted_start: false,
-                });
-                // Recursively get the start array event
-                self.next_event()
-            }
-            JsonValue::Object(obj) => {
-                self.stack.push(EncodeStackFrame::Object {
-                    entries: obj.into_iter(),
-                    pending_value: None,
-                });
-                Some(JsonStreamEvent::StartObject)
-            }
-        }
     }
 }
 
@@ -257,12 +151,12 @@ impl Stream for AsyncEncodeEventStream {
     type Item = JsonStreamEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.since_yield == ITEMS_PER_YIELD && (self.root.is_some() || !self.stack.is_empty()) {
+        if self.since_yield == ITEMS_PER_YIELD && !self.events.is_empty() {
             self.since_yield = 0;
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let event = self.next_event();
+        let event = self.events.next();
         if event.is_some() {
             self.since_yield += 1;
         }
@@ -395,6 +289,18 @@ mod tests {
         }
     }
 
+    fn collect_events(mut stream: AsyncEncodeEventStream) -> Vec<JsonStreamEvent> {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut events = Vec::new();
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Ready(Some(event)) => events.push(event),
+                Poll::Ready(None) => return events,
+                Poll::Pending => {}
+            }
+        }
+    }
+
     #[test]
     fn async_constructors_reject_excessive_input_and_replacement_nesting() {
         use crate::decode::decoders::MAX_NESTING_DEPTH;
@@ -520,13 +426,21 @@ mod tests {
             "key".to_string(),
             JsonValue::Primitive(StringOrNumberOrBoolOrNull::String("value".to_string())),
         )]);
-        let mut stream = AsyncEncodeEventStream::new(value, None);
-
-        // Manually poll the stream
-        let events: Vec<_> = std::iter::from_fn(|| stream.next_event()).collect();
-
-        assert!(events.len() >= 3); // StartObject, Key, Primitive, EndObject
-        assert!(matches!(events[0], JsonStreamEvent::StartObject));
+        let events = collect_events(AsyncEncodeEventStream::new(value, None));
+        assert_eq!(
+            events,
+            vec![
+                JsonStreamEvent::StartObject,
+                JsonStreamEvent::Key {
+                    key: "key".into(),
+                    was_quoted: false,
+                },
+                JsonStreamEvent::Primitive {
+                    value: StringOrNumberOrBoolOrNull::String("value".into()),
+                },
+                JsonStreamEvent::EndObject,
+            ]
+        );
     }
 
     #[test]
@@ -550,8 +464,7 @@ mod tests {
         let sync_events = crate::encode::encode_stream_events(value.clone(), None);
 
         // Get events from async stream
-        let mut stream = AsyncEncodeEventStream::new(value, None);
-        let async_events: Vec<_> = std::iter::from_fn(|| stream.next_event()).collect();
+        let async_events = collect_events(AsyncEncodeEventStream::new(value, None));
 
         assert_eq!(sync_events.len(), async_events.len());
         for (sync_ev, async_ev) in sync_events.iter().zip(async_events.iter()) {

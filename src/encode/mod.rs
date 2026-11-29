@@ -21,6 +21,7 @@ use crate::error::Result;
 use crate::options::{EncodeOptions, try_resolve_encode_options};
 use crate::shared::validation::is_valid_unquoted_key;
 use crate::{JsonStreamEvent, JsonValue};
+use std::iter::FusedIterator;
 
 /// Encode a JSON value to TOON.
 ///
@@ -143,6 +144,55 @@ pub fn try_encode_stream_events(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<Vec<JsonStreamEvent>> {
+    Ok(try_encode_stream_events_iter(input, options)?.collect())
+}
+
+/// Encode normalized, replaced JSON as an owned iterator of structural events.
+///
+/// Options, nesting, normalization, and the optional replacer are processed before
+/// iteration. Each subsequent call emits one event without collecting the event stream.
+/// Object keys and string values move into their events instead of being cloned. Dropping
+/// the iterator discards the unconsumed input and stops event generation.
+///
+/// Event order and key quoting match [`encode_stream_events`]. Key folding and tabular
+/// column ordering affect TOON lines, not this structural representation.
+///
+/// # Panics
+///
+/// Panics for invalid encoding options or excessive input/replacement nesting.
+/// Use [`try_encode_stream_events_iter`] to handle these errors.
+///
+/// # Examples
+///
+/// ```
+/// use toon::{JsonStreamEvent, JsonValue};
+/// use toon::encode::encode_stream_events_iter;
+///
+/// let value = JsonValue::Array(vec![JsonValue::from(true), JsonValue::from(false)]);
+/// let mut events = encode_stream_events_iter(value, None);
+/// assert_eq!(events.next(), Some(JsonStreamEvent::StartArray { length: 2 }));
+/// assert_eq!(events.count(), 3); // two values and the closing array event
+/// ```
+pub fn encode_stream_events_iter(
+    input: impl Into<JsonValue>,
+    options: Option<EncodeOptions>,
+) -> EncodeEvents {
+    try_encode_stream_events_iter(input, options).unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// Validate and prepare an incremental structural-event encoder.
+///
+/// Validation, normalization, and replacement finish before returning. Event generation
+/// then retains only the unconsumed input and a traversal stack proportional to nesting.
+///
+/// # Errors
+///
+/// Returns an error for invalid options before converting input or invoking a replacer.
+/// Also rejects input or replacement values beyond the decoder's nesting limit.
+pub fn try_encode_stream_events_iter(
+    input: impl Into<JsonValue>,
+    options: Option<EncodeOptions>,
+) -> Result<EncodeEvents> {
     let resolved = try_resolve_encode_options(options)?;
     let normalized = try_normalize_json_value(input.into(), 0)?;
     let replaced = if let Some(replacer) = &resolved.replacer {
@@ -150,41 +200,114 @@ pub fn try_encode_stream_events(
     } else {
         normalized
     };
-
-    let mut events = Vec::new();
-    emit_events(&replaced, &mut events);
-    Ok(events)
+    Ok(EncodeEvents::new(replaced))
 }
 
-fn emit_events(value: &JsonValue, events: &mut Vec<JsonStreamEvent>) {
-    match value {
-        JsonValue::Primitive(p) => {
-            events.push(JsonStreamEvent::Primitive { value: p.clone() });
+/// An owned iterator that emits one structural JSON event at a time.
+///
+/// Construct this with [`encode_stream_events_iter`] or [`try_encode_stream_events_iter`].
+/// The input has already been normalized and replaced; events are generated on demand,
+/// moving keys and scalar values out of the remaining input. Empty objects and arrays
+/// still emit their opening and closing events.
+#[derive(Debug)]
+pub struct EncodeEvents {
+    root: Option<JsonValue>,
+    stack: Vec<EncodeEventFrame>,
+}
+
+#[derive(Debug)]
+enum EncodeEventFrame {
+    Object {
+        entries: std::vec::IntoIter<(String, JsonValue)>,
+        pending_value: Option<JsonValue>,
+    },
+    Array(std::vec::IntoIter<JsonValue>),
+}
+
+impl EncodeEvents {
+    const fn new(value: JsonValue) -> Self {
+        Self {
+            root: Some(value),
+            stack: Vec::new(),
         }
-        JsonValue::Array(arr) => {
-            events.push(JsonStreamEvent::StartArray { length: arr.len() });
-            for item in arr {
-                emit_events(item, events);
+    }
+
+    /// Whether there are no events left, including closing container markers.
+    ///
+    /// This does not traverse or consume the remaining input.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.root.is_none() && self.stack.is_empty()
+    }
+
+    fn start_value(&mut self, value: JsonValue) -> JsonStreamEvent {
+        match value {
+            JsonValue::Primitive(value) => JsonStreamEvent::Primitive { value },
+            JsonValue::Array(items) => {
+                let length = items.len();
+                self.stack.push(EncodeEventFrame::Array(items.into_iter()));
+                JsonStreamEvent::StartArray { length }
             }
-            events.push(JsonStreamEvent::EndArray);
-        }
-        JsonValue::Object(obj) => {
-            events.push(JsonStreamEvent::StartObject);
-            for (key, val) in obj {
-                events.push(JsonStreamEvent::Key {
-                    key: key.clone(),
-                    was_quoted: !is_valid_unquoted_key(key),
+            JsonValue::Object(entries) => {
+                self.stack.push(EncodeEventFrame::Object {
+                    entries: entries.into_iter(),
+                    pending_value: None,
                 });
-                emit_events(val, events);
+                JsonStreamEvent::StartObject
             }
-            events.push(JsonStreamEvent::EndObject);
         }
     }
 }
 
+impl Iterator for EncodeEvents {
+    type Item = JsonStreamEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(root) = self.root.take() {
+            return Some(self.start_value(root));
+        }
+
+        match self.stack.last_mut()? {
+            EncodeEventFrame::Object {
+                entries,
+                pending_value,
+            } => {
+                if let Some(value) = pending_value.take() {
+                    return Some(self.start_value(value));
+                }
+                if let Some((key, value)) = entries.next() {
+                    *pending_value = Some(value);
+                    let was_quoted = !is_valid_unquoted_key(&key);
+                    return Some(JsonStreamEvent::Key { key, was_quoted });
+                }
+                self.stack.pop();
+                Some(JsonStreamEvent::EndObject)
+            }
+            EncodeEventFrame::Array(items) => {
+                if let Some(value) = items.next() {
+                    return Some(self.start_value(value));
+                }
+                self.stack.pop();
+                Some(JsonStreamEvent::EndArray)
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.is_empty() {
+            (0, Some(0))
+        } else {
+            (1, None)
+        }
+    }
+}
+
+impl FusedIterator for EncodeEvents {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JsonPrimitive;
     use crate::decode::decoders::MAX_NESTING_DEPTH;
     use crate::options::DecodeOptions;
     use std::sync::Arc;
@@ -235,12 +358,14 @@ mod tests {
                     .join("\n"),
                 encoded
             );
+            assert!(try_encode_stream_events_iter(value.clone(), None).is_ok());
             assert!(try_encode_stream_events(value, None).is_ok());
 
             let value = nested_value(MAX_NESTING_DEPTH + 1, shape);
             assert!(try_encode(value.clone(), None).is_err());
             assert!(try_encode_lines(value.clone(), None).is_err());
             assert!(try_encode_lines_iter(value.clone(), None).is_err());
+            assert!(try_encode_stream_events_iter(value.clone(), None).is_err());
             assert!(try_encode_stream_events(value, None).is_err());
         }
     }
@@ -301,6 +426,7 @@ mod tests {
             assert!(try_encode(value.clone(), Some(options.clone())).is_err());
             assert!(try_encode_lines(value.clone(), Some(options.clone())).is_err());
             assert!(try_encode_lines_iter(value.clone(), Some(options.clone())).is_err());
+            assert!(try_encode_stream_events_iter(value.clone(), Some(options.clone())).is_err());
             assert!(try_encode_stream_events(value, Some(options)).is_err());
         }
     }
@@ -349,6 +475,13 @@ mod tests {
             .is_err()
         );
         assert!(
+            try_encode_stream_events_iter(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options.clone())
+            )
+            .is_err()
+        );
+        assert!(
             try_encode_stream_events(
                 CountedInput(Arc::clone(&conversions)),
                 Some(options.clone())
@@ -358,6 +491,208 @@ mod tests {
         assert!(try_encode(JsonValue::from("value"), Some(options)).is_err());
         assert_eq!(conversions.load(Ordering::Relaxed), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn event_iterator_preserves_nested_structure_key_order_and_duplicates() {
+        let value = JsonValue::Object(vec![
+            (
+                "safe".into(),
+                JsonValue::Array(vec![JsonValue::from(true), JsonValue::Object(vec![])]),
+            ),
+            (
+                "space key".into(),
+                JsonValue::Object(vec![("leaf".into(), JsonValue::Array(vec![]))]),
+            ),
+            ("safe".into(), JsonValue::from(false)),
+        ]);
+        let expected = vec![
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::Key {
+                key: "safe".into(),
+                was_quoted: false,
+            },
+            JsonStreamEvent::StartArray { length: 2 },
+            JsonStreamEvent::Primitive {
+                value: JsonPrimitive::Bool(true),
+            },
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndArray,
+            JsonStreamEvent::Key {
+                key: "space key".into(),
+                was_quoted: true,
+            },
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::Key {
+                key: "leaf".into(),
+                was_quoted: false,
+            },
+            JsonStreamEvent::StartArray { length: 0 },
+            JsonStreamEvent::EndArray,
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::Key {
+                key: "safe".into(),
+                was_quoted: false,
+            },
+            JsonStreamEvent::Primitive {
+                value: JsonPrimitive::Bool(false),
+            },
+            JsonStreamEvent::EndObject,
+        ];
+        let options = EncodeOptions {
+            key_folding: Some(crate::options::KeyFoldingMode::Safe),
+            delimiter: Some('|'),
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_stream_events_iter(value.clone(), Some(options.clone())).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(encode_stream_events(value, Some(options)), expected);
+    }
+
+    #[test]
+    fn event_iterator_finishes_primitive_and_empty_roots_without_extra_events() {
+        for (value, expected) in [
+            (
+                JsonValue::from("root"),
+                vec![JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::String("root".into()),
+                }],
+            ),
+            (
+                JsonValue::Object(vec![]),
+                vec![JsonStreamEvent::StartObject, JsonStreamEvent::EndObject],
+            ),
+            (
+                JsonValue::Array(vec![]),
+                vec![
+                    JsonStreamEvent::StartArray { length: 0 },
+                    JsonStreamEvent::EndArray,
+                ],
+            ),
+        ] {
+            let mut events = encode_stream_events_iter(value, None);
+            for event in expected {
+                assert!(!events.is_empty());
+                assert_eq!(events.size_hint(), (1, None));
+                assert_eq!(events.next(), Some(event));
+            }
+            assert!(events.is_empty());
+            assert_eq!(events.size_hint(), (0, Some(0)));
+            assert_eq!(events.next(), None);
+            assert_eq!(events.next(), None);
+        }
+    }
+
+    #[test]
+    fn event_iterator_normalizes_and_finishes_replacement_before_emitting() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&calls);
+        let input = JsonValue::Array(vec![
+            JsonValue::Primitive(JsonPrimitive::Number(f64::NAN)),
+            JsonValue::Primitive(JsonPrimitive::Number(-0.0)),
+            JsonValue::from("omit"),
+            JsonValue::from(true),
+        ]);
+        let options = EncodeOptions {
+            replacer: Some(Arc::new(move |_, value, path| {
+                called.fetch_add(1, Ordering::Relaxed);
+                if path.is_empty() || value == &JsonValue::from("omit") {
+                    None
+                } else if value == &JsonValue::Primitive(JsonPrimitive::Null) {
+                    Some(JsonValue::from("was null"))
+                } else {
+                    Some(value.clone())
+                }
+            })),
+            ..Default::default()
+        };
+        let events = try_encode_stream_events_iter(input, Some(options)).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            events.collect::<Vec<_>>(),
+            vec![
+                JsonStreamEvent::StartArray { length: 3 },
+                JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::String("was null".into()),
+                },
+                JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::Number(0.0),
+                },
+                JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::Bool(true),
+                },
+                JsonStreamEvent::EndArray,
+            ]
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn event_iterator_transfers_owned_key_and_string_buffers() {
+        let key = "long key ".repeat(1024);
+        let value = "long string value ".repeat(1024);
+        let key_buffer = key.as_ptr();
+        let value_buffer = value.as_ptr();
+        let mut events =
+            encode_stream_events_iter(JsonValue::Object(vec![(key, JsonValue::from(value))]), None);
+        assert_eq!(events.next(), Some(JsonStreamEvent::StartObject));
+        let Some(JsonStreamEvent::Key { key, was_quoted }) = events.next() else {
+            panic!("expected object key");
+        };
+        assert!(was_quoted);
+        assert_eq!(key.as_ptr(), key_buffer);
+        let Some(JsonStreamEvent::Primitive {
+            value: JsonPrimitive::String(value),
+        }) = events.next()
+        else {
+            panic!("expected string value");
+        };
+        assert_eq!(value.as_ptr(), value_buffer);
+        assert_eq!(events.next(), Some(JsonStreamEvent::EndObject));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn event_iterator_handles_large_arrays_without_collecting_events() {
+        let value = JsonValue::Array(
+            (0..100_000)
+                .map(|index| JsonValue::from(f64::from(index)))
+                .collect(),
+        );
+        let mut events = try_encode_stream_events_iter(value, None).unwrap();
+        assert_eq!(
+            events.next(),
+            Some(JsonStreamEvent::StartArray { length: 100_000 })
+        );
+        for index in 0..100_000 {
+            assert_eq!(
+                events.next(),
+                Some(JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::Number(f64::from(index)),
+                })
+            );
+        }
+        assert!(!events.is_empty());
+        assert_eq!(events.next(), Some(JsonStreamEvent::EndArray));
+        assert!(events.is_empty());
+        assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn event_iterator_rejects_deep_owned_input_and_replacements_before_returning() {
+        assert!(
+            try_encode_stream_events_iter(nested_value(20_000, NestedShape::Arrays), None).is_err()
+        );
+        let options = EncodeOptions {
+            replacer: Some(Arc::new(|_, _, _| {
+                Some(nested_value(20_000, NestedShape::Objects))
+            })),
+            ..Default::default()
+        };
+        assert!(try_encode_stream_events_iter(JsonValue::from(true), Some(options)).is_err());
     }
 
     #[test]

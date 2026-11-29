@@ -391,6 +391,12 @@ Checked encoders also reject input and replacer-generated trees deeper than the 
 Safe path expansion checks that same limit before constructing expanded objects, including
 depth accumulated across several nested dotted keys.
 
+Use `encode_stream_events_iter` or its checked counterpart
+`try_encode_stream_events_iter` to emit structural JSON events one at a time. They retain the
+unconsumed input and a stack of open containers, transferring keys and scalar strings into
+events without creating a complete event vector. Options, normalization, and replacers run
+before the iterator is returned. The collecting and asynchronous event APIs share this traversal.
+
 Use `encode_lines_iter` to format TOON one line at a time, and `decode_stream_iter` to
 read lines as fallible JSON events. Both iterators stop work when dropped:
 
