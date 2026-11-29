@@ -1,10 +1,63 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::decode::decoders::MAX_NESTING_DEPTH;
 use crate::decode::event_builder::{NodeValue, ObjectNode};
 use crate::error::{Result, ToonError};
 use crate::shared::constants::DOT;
 use crate::shared::validation::is_identifier_segment;
+
+/// Preserve insertion order while locating existing path segments without scanning every
+/// sibling. The index lives for the entire expansion, including merges into shared prefixes.
+struct ExpandedObject {
+    entries: Vec<(String, ExpandedValue)>,
+    index: HashMap<String, usize>,
+}
+
+enum ExpandedValue {
+    Primitive(crate::JsonPrimitive),
+    Array(Vec<Self>),
+    Object(ExpandedObject),
+}
+
+impl ExpandedObject {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    fn push(&mut self, key: String, value: ExpandedValue) -> usize {
+        let position = self.entries.len();
+        self.index.insert(key.clone(), position);
+        self.entries.push((key, value));
+        position
+    }
+
+    fn into_node(self) -> ObjectNode {
+        ObjectNode {
+            entries: self
+                .entries
+                .into_iter()
+                .map(|(key, value)| (key, value.into_node()))
+                .collect(),
+            // Quoted keys were already resolved while expanding each source object.
+            quoted_keys: HashSet::new(),
+        }
+    }
+}
+
+impl ExpandedValue {
+    fn into_node(self) -> NodeValue {
+        match self {
+            Self::Primitive(value) => NodeValue::Primitive(value),
+            Self::Array(items) => {
+                NodeValue::Array(items.into_iter().map(Self::into_node).collect())
+            }
+            Self::Object(object) => NodeValue::Object(object.into_node()),
+        }
+    }
+}
 
 /// Hard cap on recursion depth during path expansion. Protects against stack
 /// overflow on pathologically nested TOON inputs (deeply nested arrays, deeply
@@ -24,7 +77,7 @@ fn depth_error() -> ToonError {
 /// Returns an error in strict mode when path expansion encounters a conflict,
 /// or when recursion depth exceeds the hard limit.
 pub fn expand_paths_safe(value: NodeValue, strict: bool) -> Result<NodeValue> {
-    expand_paths_safe_inner(value, strict, 0, 0)
+    expand_paths_safe_inner(value, strict, 0, 0).map(ExpandedValue::into_node)
 }
 
 /// Check the expanded depth before constructing a subtree. Checking only the completed tree
@@ -44,7 +97,7 @@ fn expand_paths_safe_inner(
     strict: bool,
     depth: usize,
     nesting: usize,
-) -> Result<NodeValue> {
+) -> Result<ExpandedValue> {
     if depth >= MAX_EXPAND_DEPTH {
         return Err(depth_error());
     }
@@ -60,18 +113,18 @@ fn expand_paths_safe_inner(
                     nesting + 1,
                 )?);
             }
-            Ok(NodeValue::Array(expanded))
+            Ok(ExpandedValue::Array(expanded))
         }
         NodeValue::Object(obj) => {
             check_expanded_depth(nesting + 1)?;
-            Ok(NodeValue::Object(expand_object(
+            Ok(ExpandedValue::Object(expand_object(
                 obj,
                 strict,
                 depth + 1,
                 nesting + 1,
             )?))
         }
-        NodeValue::Primitive(value) => Ok(NodeValue::Primitive(value)),
+        NodeValue::Primitive(value) => Ok(ExpandedValue::Primitive(value)),
     }
 }
 
@@ -80,15 +133,12 @@ fn expand_object(
     strict: bool,
     depth: usize,
     nesting: usize,
-) -> Result<ObjectNode> {
+) -> Result<ExpandedObject> {
     if depth >= MAX_EXPAND_DEPTH {
         return Err(depth_error());
     }
     let quoted_keys = obj.quoted_keys;
-    let mut expanded = ObjectNode {
-        entries: Vec::new(),
-        quoted_keys: HashSet::new(),
-    };
+    let mut expanded = ExpandedObject::new();
 
     for (key, value) in obj.entries {
         let is_quoted = quoted_keys.contains(&key);
@@ -110,22 +160,22 @@ fn expand_object(
                 let child_nesting = nesting.saturating_add(segments.len() - 1);
                 check_expanded_depth(child_nesting)?;
                 let value = expand_paths_safe_inner(value, strict, depth + 1, child_nesting)?;
-                insert_path_entries(&mut expanded.entries, &segments, value, strict, depth + 1)?;
+                insert_path_entries(&mut expanded, &segments, value, strict, depth + 1)?;
                 continue;
             }
         }
 
         let value = expand_paths_safe_inner(value, strict, depth + 1, nesting)?;
-        insert_literal_entry(&mut expanded.entries, key, value, strict, depth + 1)?;
+        insert_literal_entry(&mut expanded, key, value, strict, depth + 1)?;
     }
 
     Ok(expanded)
 }
 
 fn insert_path_entries(
-    entries: &mut Vec<(String, NodeValue)>,
+    target: &mut ExpandedObject,
     segments: &[&str],
-    value: NodeValue,
+    value: ExpandedValue,
     strict: bool,
     depth: usize,
 ) -> Result<()> {
@@ -137,81 +187,51 @@ fn insert_path_entries(
     }
 
     if segments.len() == 1 {
-        return insert_literal_entry(entries, segments[0].to_string(), value, strict, depth + 1);
+        return insert_literal_entry(target, segments[0].to_string(), value, strict, depth + 1);
     }
 
-    let key = segments[0].to_string();
-    if let Some(index) = find_entry_index(entries, &key) {
-        let needs_object = !matches!(entries[index].1, NodeValue::Object(_));
+    let key = segments[0];
+    let position = if let Some(&position) = target.index.get(key) {
+        let needs_object = !matches!(target.entries[position].1, ExpandedValue::Object(_));
         if needs_object {
             if strict {
                 return Err(ToonError::message(format!(
                     "Path expansion conflict at segment \"{key}\": expected object but found {existing}",
-                    existing = node_type_name(&entries[index].1)
+                    existing = node_type_name(&target.entries[position].1)
                 )));
             }
-            entries[index].1 = NodeValue::Object(ObjectNode {
-                entries: Vec::new(),
-                quoted_keys: HashSet::new(),
-            });
+            target.entries[position].1 = ExpandedValue::Object(ExpandedObject::new());
         }
-
-        if let NodeValue::Object(obj) = &mut entries[index].1 {
-            return insert_path_entries(&mut obj.entries, &segments[1..], value, strict, depth + 1);
-        }
+        position
     } else {
-        entries.push((
-            key,
-            NodeValue::Object(ObjectNode {
-                entries: Vec::new(),
-                quoted_keys: HashSet::new(),
-            }),
-        ));
-        let index = entries.len() - 1;
-        if let NodeValue::Object(obj) = &mut entries[index].1 {
-            return insert_path_entries(&mut obj.entries, &segments[1..], value, strict, depth + 1);
-        }
+        target.push(
+            key.to_string(),
+            ExpandedValue::Object(ExpandedObject::new()),
+        )
+    };
+    if let ExpandedValue::Object(object) = &mut target.entries[position].1 {
+        insert_path_entries(object, &segments[1..], value, strict, depth + 1)?;
     }
 
     Ok(())
 }
 
 fn insert_literal_entry(
-    entries: &mut Vec<(String, NodeValue)>,
+    target: &mut ExpandedObject,
     key: String,
-    value: NodeValue,
+    value: ExpandedValue,
     strict: bool,
     depth: usize,
 ) -> Result<()> {
     if depth >= MAX_EXPAND_DEPTH {
         return Err(depth_error());
     }
-    if let Some(index) = find_entry_index(entries, &key) {
-        let existing = entries[index].1.clone();
-        if can_merge(&existing, &value) {
-            let mut existing_obj = extract_object(existing)?;
-            let source_obj = extract_object(value)?;
-            merge_objects(&mut existing_obj, source_obj, strict, depth + 1)?;
-            entries[index].1 = NodeValue::Object(existing_obj);
-        } else if strict {
-            return Err(ToonError::message(format!(
-                "Path expansion conflict at key \"{key}\": cannot merge {left} with {right}",
-                left = node_type_name(&existing),
-                right = node_type_name(&value)
-            )));
-        } else {
-            entries[index].1 = value;
-        }
-    } else {
-        entries.push((key, value));
-    }
-
-    Ok(())
+    merge_entry(target, key, value, strict, depth)
 }
 
 fn merge_objects(
-    target: &mut ObjectNode,
-    source: ObjectNode,
+    target: &mut ExpandedObject,
+    source: ExpandedObject,
     strict: bool,
     depth: usize,
 ) -> Result<()> {
@@ -219,51 +239,44 @@ fn merge_objects(
         return Err(depth_error());
     }
     for (key, value) in source.entries {
-        if let Some(index) = find_entry_index(&target.entries, &key) {
-            let existing = target.entries[index].1.clone();
-            if can_merge(&existing, &value) {
-                let mut existing_obj = extract_object(existing)?;
-                let source_obj = extract_object(value)?;
-                merge_objects(&mut existing_obj, source_obj, strict, depth + 1)?;
-                target.entries[index].1 = NodeValue::Object(existing_obj);
-            } else if strict {
-                return Err(ToonError::message(format!(
-                    "Path expansion conflict at key \"{key}\": cannot merge {left} with {right}",
-                    left = node_type_name(&existing),
-                    right = node_type_name(&value)
-                )));
-            } else {
-                target.entries[index].1 = value;
-            }
-        } else {
-            target.entries.push((key, value));
-        }
+        merge_entry(target, key, value, strict, depth)?;
     }
     Ok(())
 }
 
-fn find_entry_index(entries: &[(String, NodeValue)], key: &str) -> Option<usize> {
-    entries.iter().position(|(k, _)| k == key)
-}
-
-const fn can_merge(left: &NodeValue, right: &NodeValue) -> bool {
-    matches!((left, right), (NodeValue::Object(_), NodeValue::Object(_)))
-}
-
-fn extract_object(value: NodeValue) -> Result<ObjectNode> {
-    match value {
-        NodeValue::Object(obj) => Ok(obj),
-        other => Err(ToonError::message(format!(
-            "Expected object but found {}",
-            node_type_name(&other)
-        ))),
+/// Merge already expanded values by ownership. A later object can contribute keys to an
+/// existing subtree without cloning that subtree or rebuilding its sibling index.
+fn merge_entry(
+    target: &mut ExpandedObject,
+    key: String,
+    value: ExpandedValue,
+    strict: bool,
+    depth: usize,
+) -> Result<()> {
+    if let Some(&position) = target.index.get(&key) {
+        match (&mut target.entries[position].1, value) {
+            (ExpandedValue::Object(existing), ExpandedValue::Object(source)) => {
+                merge_objects(existing, source, strict, depth + 1)?;
+            }
+            (existing, later) if !strict => *existing = later,
+            (existing, later) => {
+                return Err(ToonError::message(format!(
+                    "Path expansion conflict at key \"{key}\": cannot merge {left} with {right}",
+                    left = node_type_name(existing),
+                    right = node_type_name(&later)
+                )));
+            }
+        }
+    } else {
+        target.push(key, value);
     }
+    Ok(())
 }
 
-const fn node_type_name(value: &NodeValue) -> &'static str {
+const fn node_type_name(value: &ExpandedValue) -> &'static str {
     match value {
-        NodeValue::Primitive(_) => "primitive",
-        NodeValue::Array(_) => "array",
-        NodeValue::Object(_) => "object",
+        ExpandedValue::Primitive(_) => "primitive",
+        ExpandedValue::Array(_) => "array",
+        ExpandedValue::Object(_) => "object",
     }
 }

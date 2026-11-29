@@ -987,6 +987,85 @@ fn safe_folding_round_trips_through_safe_expansion() {
 }
 
 #[test]
+fn safe_expansion_preserves_wide_flat_and_shared_prefix_objects() {
+    // Descending keys exercise insertion order rather than an accidentally sorted result.
+    // Both a flat object and a shared dotted prefix previously rescanned every prior key.
+    for prefix in ["", "record."] {
+        let mut input = String::new();
+        let mut entries = Vec::new();
+        for index in (0..20_000).rev() {
+            let key = format!("field{index}");
+            writeln!(input, "{prefix}{key}: {index}").unwrap();
+            entries.push((key, JsonValue::from(f64::from(index))));
+        }
+        let fields = JsonValue::Object(entries);
+        let expected = if prefix.is_empty() {
+            fields
+        } else {
+            JsonValue::Object(vec![("record".to_string(), fields)])
+        };
+        for strict in [true, false] {
+            let options = DecodeOptions {
+                strict: Some(strict),
+                ..expand_safe()
+            };
+            assert_eq!(try_decode(&input, Some(options)).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn safe_expansion_merges_wide_nested_objects_in_source_order() {
+    let mut input = String::new();
+    let mut expected = Vec::new();
+    for index in 0..10_000 {
+        let key = format!("field{index}");
+        writeln!(input, "record.values.{key}: {index}").unwrap();
+        expected.push((key, JsonValue::from(f64::from(index))));
+    }
+    input.push_str("record:\n  values:\n");
+    for index in 10_000..20_000 {
+        let key = format!("field{index}");
+        writeln!(input, "    {key}: {index}").unwrap();
+        expected.push((key, JsonValue::from(f64::from(index))));
+    }
+    let expected = JsonValue::Object(vec![(
+        "record".to_string(),
+        JsonValue::Object(vec![("values".to_string(), JsonValue::Object(expected))]),
+    )]);
+    for strict in [true, false] {
+        let options = DecodeOptions {
+            strict: Some(strict),
+            ..expand_safe()
+        };
+        assert_eq!(try_decode(&input, Some(options)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn safe_expansion_preserves_order_through_lenient_type_replacements() {
+    let input = "record.first: 1\nmiddle: true\nrecord: 0\nrecord.next: 2\nrecord.last: 3";
+    let options = DecodeOptions {
+        strict: Some(false),
+        ..expand_safe()
+    };
+    assert_eq!(
+        try_decode(input, Some(options)).unwrap(),
+        JsonValue::Object(vec![
+            (
+                "record".to_string(),
+                JsonValue::Object(vec![
+                    ("next".to_string(), JsonValue::from(2.0)),
+                    ("last".to_string(), JsonValue::from(3.0)),
+                ]),
+            ),
+            ("middle".to_string(), JsonValue::from(true)),
+        ])
+    );
+    assert!(try_decode(input, Some(expand_safe())).is_err());
+}
+
+#[test]
 fn strings_that_only_start_like_numbers_stay_bare() {
     let toon = encode(
         serde_json::json!({ "a": "007abc", "b": "00:", "c": "007", "d": "-05", "e": "1e309" }),
