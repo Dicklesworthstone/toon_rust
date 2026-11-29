@@ -15,8 +15,8 @@ pub use async_encode::{
     encode_lines_async,
 };
 
-use crate::encode::normalize::normalize_json_value;
-use crate::encode::replacer::apply_replacer;
+use crate::encode::normalize::try_normalize_json_value;
+use crate::encode::replacer::try_apply_replacer;
 use crate::error::Result;
 use crate::options::{EncodeOptions, try_resolve_encode_options};
 use crate::shared::validation::is_valid_unquoted_key;
@@ -26,7 +26,8 @@ use crate::{JsonStreamEvent, JsonValue};
 ///
 /// # Panics
 ///
-/// Panics for invalid encoding options. Use [`try_encode`] to handle these errors.
+/// Panics for invalid encoding options or excessive input/replacement nesting.
+/// Use [`try_encode`] to handle these errors.
 pub fn encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> String {
     try_encode(input, options).unwrap_or_else(|err| panic!("{err}"))
 }
@@ -36,7 +37,8 @@ pub fn encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> St
 /// # Errors
 ///
 /// Returns an error for zero indentation or an unsupported delimiter, before converting
-/// input or calling the optional replacer.
+/// input or calling the optional replacer. Also rejects input or replacement values that
+/// exceed the decoder's supported nesting depth.
 pub fn try_encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<String> {
     let mut output = String::new();
     for (index, line) in try_encode_lines_iter(input, options)?.enumerate() {
@@ -52,7 +54,8 @@ pub fn try_encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -
 ///
 /// # Panics
 ///
-/// Panics for invalid encoding options. Use [`try_encode_lines`] to handle these errors.
+/// Panics for invalid encoding options or excessive input/replacement nesting.
+/// Use [`try_encode_lines`] to handle these errors.
 pub fn encode_lines(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Vec<String> {
     try_encode_lines(input, options).unwrap_or_else(|err| panic!("{err}"))
 }
@@ -61,7 +64,8 @@ pub fn encode_lines(input: impl Into<JsonValue>, options: Option<EncodeOptions>)
 ///
 /// # Errors
 ///
-/// Returns an error for zero indentation or an unsupported delimiter.
+/// Returns an error for zero indentation, an unsupported delimiter, or an input or
+/// replacement value that exceeds the decoder's supported nesting depth.
 pub fn try_encode_lines(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -77,7 +81,8 @@ pub fn try_encode_lines(
 ///
 /// # Panics
 ///
-/// Panics for invalid encoding options. Use [`try_encode_lines_iter`] to handle these errors.
+/// Panics for invalid encoding options or excessive input/replacement nesting.
+/// Use [`try_encode_lines_iter`] to handle these errors.
 pub fn encode_lines_iter(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -92,15 +97,16 @@ pub fn encode_lines_iter(
 ///
 /// # Errors
 ///
-/// Returns an error for zero indentation or an unsupported delimiter.
+/// Returns an error for zero indentation, an unsupported delimiter, or an input or
+/// replacement value that exceeds the decoder's supported nesting depth.
 pub fn try_encode_lines_iter(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<EncodeLines> {
     let resolved = try_resolve_encode_options(options)?;
-    let normalized = normalize_json_value(input.into());
+    let normalized = try_normalize_json_value(input.into(), 0)?;
     let replaced = if let Some(replacer) = &resolved.replacer {
-        apply_replacer(&normalized, replacer)
+        try_apply_replacer(&normalized, replacer)?
     } else {
         normalized
     };
@@ -116,7 +122,8 @@ pub fn try_encode_lines_iter(
 ///
 /// # Panics
 ///
-/// Panics for invalid encoding options. Use [`try_encode_stream_events`] to handle these errors.
+/// Panics for invalid encoding options or excessive input/replacement nesting.
+/// Use [`try_encode_stream_events`] to handle these errors.
 #[must_use]
 pub fn encode_stream_events(
     input: impl Into<JsonValue>,
@@ -130,15 +137,16 @@ pub fn encode_stream_events(
 /// # Errors
 ///
 /// Returns an error for zero indentation or an unsupported delimiter, before input conversion
-/// or replacer calls. Event order and semantics match [`encode_stream_events`].
+/// or replacer calls. Also rejects input or replacement values that exceed the decoder's
+/// supported nesting depth. Event order and semantics match [`encode_stream_events`].
 pub fn try_encode_stream_events(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<Vec<JsonStreamEvent>> {
     let resolved = try_resolve_encode_options(options)?;
-    let normalized = normalize_json_value(input.into());
+    let normalized = try_normalize_json_value(input.into(), 0)?;
     let replaced = if let Some(replacer) = &resolved.replacer {
-        apply_replacer(&normalized, replacer)
+        try_apply_replacer(&normalized, replacer)?
     } else {
         normalized
     };
@@ -177,9 +185,106 @@ fn emit_events(value: &JsonValue, events: &mut Vec<JsonStreamEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::decoders::MAX_NESTING_DEPTH;
     use crate::options::DecodeOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum NestedShape {
+        Arrays,
+        Objects,
+        Mixed,
+    }
+
+    fn nested_value(depth: usize, shape: NestedShape) -> JsonValue {
+        let mut value = JsonValue::from(true);
+        for level in 0..depth {
+            let array = match shape {
+                NestedShape::Arrays => true,
+                NestedShape::Objects => false,
+                NestedShape::Mixed => level.is_multiple_of(2),
+            };
+            value = if array {
+                JsonValue::Array(vec![value])
+            } else {
+                JsonValue::Object(vec![("child".into(), value)])
+            };
+        }
+        value
+    }
+
+    #[test]
+    fn checked_encoders_share_the_decoder_nesting_limit() {
+        for shape in [
+            NestedShape::Arrays,
+            NestedShape::Objects,
+            NestedShape::Mixed,
+        ] {
+            let value = nested_value(MAX_NESTING_DEPTH, shape);
+            let encoded = try_encode(value.clone(), None).unwrap();
+            assert_eq!(crate::try_decode(&encoded, None).unwrap(), value);
+            assert_eq!(
+                try_encode_lines(value.clone(), None).unwrap().join("\n"),
+                encoded
+            );
+            assert_eq!(
+                try_encode_lines_iter(value.clone(), None)
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                encoded
+            );
+            assert!(try_encode_stream_events(value, None).is_ok());
+
+            let value = nested_value(MAX_NESTING_DEPTH + 1, shape);
+            assert!(try_encode(value.clone(), None).is_err());
+            assert!(try_encode_lines(value.clone(), None).is_err());
+            assert!(try_encode_lines_iter(value.clone(), None).is_err());
+            assert!(try_encode_stream_events(value, None).is_err());
+        }
+    }
+
+    #[test]
+    fn rejected_deep_input_is_discarded_without_recursion_or_replacer_calls() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&calls);
+        // Rejecting the first branch must also safely discard the unvisited second branch.
+        let value = JsonValue::Object(vec![
+            ("first".into(), nested_value(20_000, NestedShape::Arrays)),
+            ("second".into(), nested_value(20_000, NestedShape::Objects)),
+        ]);
+        let error = try_encode(
+            value,
+            Some(EncodeOptions {
+                replacer: Some(Arc::new(move |_, value, _| {
+                    called.fetch_add(1, Ordering::Relaxed);
+                    Some(value.clone())
+                })),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Nesting depth exceeds 127 levels during encoding"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_folding_does_not_hide_excessive_value_nesting() {
+        assert!(
+            try_encode(
+                nested_value(MAX_NESTING_DEPTH + 1, NestedShape::Objects),
+                Some(EncodeOptions {
+                    key_folding: Some(crate::options::KeyFoldingMode::Safe),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn fallible_encoders_reject_structurally_invalid_options() {
@@ -202,14 +307,16 @@ mod tests {
 
     #[test]
     fn invalid_options_are_rejected_before_conversion_or_replacer() {
-        struct MustNotConvert;
+        struct CountedInput(Arc<AtomicUsize>);
 
-        impl From<MustNotConvert> for JsonValue {
-            fn from(_: MustNotConvert) -> Self {
-                panic!("input must not be converted when options are invalid")
+        impl From<CountedInput> for JsonValue {
+            fn from(input: CountedInput) -> Self {
+                input.0.fetch_add(1, Ordering::Relaxed);
+                Self::from("converted")
             }
         }
 
+        let conversions = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let called = calls.clone();
         let options = EncodeOptions {
@@ -220,11 +327,36 @@ mod tests {
             })),
             ..Default::default()
         };
-        assert!(try_encode(MustNotConvert, Some(options.clone())).is_err());
-        assert!(try_encode_lines(MustNotConvert, Some(options.clone())).is_err());
-        assert!(try_encode_lines_iter(MustNotConvert, Some(options.clone())).is_err());
-        assert!(try_encode_stream_events(MustNotConvert, Some(options.clone())).is_err());
+        assert!(
+            try_encode(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options.clone())
+            )
+            .is_err()
+        );
+        assert!(
+            try_encode_lines(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options.clone())
+            )
+            .is_err()
+        );
+        assert!(
+            try_encode_lines_iter(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options.clone())
+            )
+            .is_err()
+        );
+        assert!(
+            try_encode_stream_events(
+                CountedInput(Arc::clone(&conversions)),
+                Some(options.clone())
+            )
+            .is_err()
+        );
         assert!(try_encode(JsonValue::from("value"), Some(options)).is_err());
+        assert_eq!(conversions.load(Ordering::Relaxed), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 

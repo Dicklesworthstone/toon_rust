@@ -19,8 +19,8 @@
 //! }
 //! ```
 
-use crate::encode::normalize::normalize_json_value;
-use crate::encode::replacer::apply_replacer;
+use crate::encode::normalize::try_normalize_json_value;
+use crate::encode::replacer::try_apply_replacer;
 use crate::encode::{EncodeLines, try_encode_lines_iter};
 use crate::error::Result;
 use crate::options::{EncodeOptions, try_resolve_encode_options};
@@ -51,7 +51,8 @@ impl AsyncEncodeStream {
     ///
     /// # Panics
     ///
-    /// Panics for invalid encoding options. Use [`Self::try_new`] to handle these errors.
+    /// Panics for invalid encoding options or excessive input/replacement nesting.
+    /// Use [`Self::try_new`] to handle these errors.
     #[must_use]
     pub fn new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Self {
         Self::try_new(input, options).expect("AsyncEncodeStream::new failed")
@@ -62,7 +63,8 @@ impl AsyncEncodeStream {
     /// # Errors
     ///
     /// Returns an error for zero indentation or an unsupported delimiter, before input
-    /// conversion or replacer calls.
+    /// conversion or replacer calls. Also rejects input or replacement values that exceed
+    /// the decoder's supported nesting depth.
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
         Ok(Self {
             lines: try_encode_lines_iter(input, options)?,
@@ -152,12 +154,13 @@ impl AsyncEncodeEventStream {
     /// # Errors
     ///
     /// Returns an error for zero indentation or an unsupported delimiter, before input
-    /// conversion or replacer calls.
+    /// conversion or replacer calls. Also rejects input or replacement values that exceed
+    /// the decoder's supported nesting depth.
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
         let resolved = try_resolve_encode_options(options)?;
-        let normalized = normalize_json_value(input.into());
+        let normalized = try_normalize_json_value(input.into(), 0)?;
         let replaced = if let Some(replacer) = &resolved.replacer {
-            apply_replacer(&normalized, replacer)
+            try_apply_replacer(&normalized, replacer)?
         } else {
             normalized
         };
@@ -289,7 +292,8 @@ pub async fn encode_lines_async(
 ///
 /// # Errors
 ///
-/// Returns an error for zero indentation or an unsupported delimiter.
+/// Returns an error for invalid options or an input or replacement value that exceeds
+/// the decoder's supported nesting depth.
 pub async fn try_encode_lines_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -318,7 +322,8 @@ pub async fn encode_async(input: impl Into<JsonValue>, options: Option<EncodeOpt
 ///
 /// # Errors
 ///
-/// Returns an error for zero indentation or an unsupported delimiter.
+/// Returns an error for invalid options or an input or replacement value that exceeds
+/// the decoder's supported nesting depth.
 pub async fn try_encode_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -358,7 +363,8 @@ pub async fn encode_events_async(
 ///
 /// # Errors
 ///
-/// Returns an error for zero indentation or an unsupported delimiter.
+/// Returns an error for invalid options or an input or replacement value that exceeds
+/// the decoder's supported nesting depth.
 pub async fn try_encode_events_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
@@ -387,6 +393,37 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn async_constructors_reject_excessive_input_and_replacement_nesting() {
+        use crate::decode::decoders::MAX_NESTING_DEPTH;
+
+        fn nested_array(depth: usize) -> JsonValue {
+            let mut value = JsonValue::from(true);
+            for _ in 0..depth {
+                value = JsonValue::Array(vec![value]);
+            }
+            value
+        }
+
+        for depth in [MAX_NESTING_DEPTH, MAX_NESTING_DEPTH + 1, 20_000] {
+            assert_eq!(
+                AsyncEncodeStream::try_new(nested_array(depth), None).is_ok(),
+                depth == MAX_NESTING_DEPTH
+            );
+            assert_eq!(
+                AsyncEncodeEventStream::try_new(nested_array(depth), None).is_ok(),
+                depth == MAX_NESTING_DEPTH
+            );
+        }
+
+        let options = EncodeOptions {
+            replacer: Some(Arc::new(|_, _, _| Some(nested_array(20_000)))),
+            ..Default::default()
+        };
+        assert!(AsyncEncodeStream::try_new(JsonValue::from(true), Some(options.clone())).is_err());
+        assert!(AsyncEncodeEventStream::try_new(JsonValue::from(true), Some(options)).is_err());
     }
 
     #[test]

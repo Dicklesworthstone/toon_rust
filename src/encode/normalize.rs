@@ -1,4 +1,80 @@
+use crate::decode::decoders::MAX_NESTING_DEPTH;
+use crate::error::{Result, ToonError};
 use crate::{JsonArray, JsonObject, JsonPrimitive, JsonValue, StringOrNumberOrBoolOrNull};
+
+/// Check container depth before recursive normalization, cloning, or replacer traversal.
+/// `ancestor_depth` counts the containers enclosing this subtree.
+pub(crate) fn validate_nesting_depth(value: &JsonValue, ancestor_depth: usize) -> Result<()> {
+    enum Children<'a> {
+        Array(std::slice::Iter<'a, JsonValue>),
+        Object(std::slice::Iter<'a, (String, JsonValue)>),
+    }
+
+    impl<'a> Children<'a> {
+        fn next(&mut self) -> Option<&'a JsonValue> {
+            match self {
+                Self::Array(items) => items.next(),
+                Self::Object(entries) => entries.next().map(|(_, value)| value),
+            }
+        }
+    }
+
+    // Retain only the iterators along the current path, even for very wide objects.
+    let mut stack = Vec::new();
+    let mut current = value;
+    loop {
+        let children = match current {
+            JsonValue::Primitive(_) => None,
+            JsonValue::Array(items) => Some(Children::Array(items.iter())),
+            JsonValue::Object(entries) => Some(Children::Object(entries.iter())),
+        };
+        if let Some(children) = children {
+            if ancestor_depth.saturating_add(stack.len()) >= MAX_NESTING_DEPTH {
+                return Err(ToonError::message(format!(
+                    "Nesting depth exceeds {MAX_NESTING_DEPTH} levels during encoding"
+                )));
+            }
+            stack.push(children);
+        }
+
+        loop {
+            let Some(children) = stack.last_mut() else {
+                return Ok(());
+            };
+            if let Some(value) = children.next() {
+                current = value;
+                break;
+            }
+            stack.pop();
+        }
+    }
+}
+
+/// Dispose of an invalid owned tree without recursively dropping its descendants.
+/// Returning an error alone would still overflow the stack for deeply nested inputs.
+fn discard_value(value: JsonValue) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            JsonValue::Primitive(_) => {}
+            JsonValue::Array(items) => pending.extend(items),
+            JsonValue::Object(entries) => {
+                pending.extend(entries.into_iter().map(|(_, value)| value));
+            }
+        }
+    }
+}
+
+pub(crate) fn try_normalize_json_value(
+    value: JsonValue,
+    ancestor_depth: usize,
+) -> Result<JsonValue> {
+    if let Err(error) = validate_nesting_depth(&value, ancestor_depth) {
+        discard_value(value);
+        return Err(error);
+    }
+    Ok(normalize_json_value(value))
+}
 
 pub fn normalize_json_value(value: JsonValue) -> JsonValue {
     match value {

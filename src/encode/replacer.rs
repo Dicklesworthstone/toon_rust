@@ -1,11 +1,29 @@
-use crate::encode::normalize::normalize_json_value;
+use crate::encode::normalize::{try_normalize_json_value, validate_nesting_depth};
+use crate::error::Result;
 use crate::options::{EncodeReplacer, PathSegment};
 use crate::{JsonArray, JsonObject, JsonValue};
 
+/// Apply a replacer to a JSON value.
+///
+/// # Panics
+///
+/// Panics if the input or a replacement exceeds the supported nesting depth.
+/// Use [`try_apply_replacer`] to handle this error.
 pub fn apply_replacer(root: &JsonValue, replacer: &EncodeReplacer) -> JsonValue {
+    try_apply_replacer(root, replacer).unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// Apply a replacer while checking every replacement against the remaining nesting budget.
+///
+/// # Errors
+///
+/// Returns an error if the input or a replacement exceeds the supported nesting depth.
+/// Invalid replacement trees are discarded without recursive destruction.
+pub fn try_apply_replacer(root: &JsonValue, replacer: &EncodeReplacer) -> Result<JsonValue> {
+    validate_nesting_depth(root, 0)?;
     let replaced_root = replacer("", root, &[]);
     if let Some(value) = replaced_root {
-        let normalized = normalize_json_value(value);
+        let normalized = try_normalize_json_value(value, 0)?;
         return transform_children(normalized, replacer, &[]);
     }
 
@@ -16,11 +34,13 @@ fn transform_children(
     value: JsonValue,
     replacer: &EncodeReplacer,
     path: &[PathSegment],
-) -> JsonValue {
+) -> Result<JsonValue> {
     match value {
-        JsonValue::Object(entries) => JsonValue::Object(transform_object(entries, replacer, path)),
-        JsonValue::Array(values) => JsonValue::Array(transform_array(values, replacer, path)),
-        JsonValue::Primitive(value) => JsonValue::Primitive(value),
+        JsonValue::Object(entries) => {
+            transform_object(entries, replacer, path).map(JsonValue::Object)
+        }
+        JsonValue::Array(values) => transform_array(values, replacer, path).map(JsonValue::Array),
+        JsonValue::Primitive(value) => Ok(JsonValue::Primitive(value)),
     }
 }
 
@@ -28,7 +48,7 @@ fn transform_object(
     entries: JsonObject,
     replacer: &EncodeReplacer,
     path: &[PathSegment],
-) -> JsonObject {
+) -> Result<JsonObject> {
     let mut result = Vec::new();
 
     for (key, value) in entries {
@@ -37,20 +57,20 @@ fn transform_object(
 
         let replacement = replacer(&key, &value, &next_path);
         if let Some(next_value) = replacement {
-            let normalized = normalize_json_value(next_value);
-            let transformed = transform_children(normalized, replacer, &next_path);
+            let normalized = try_normalize_json_value(next_value, next_path.len())?;
+            let transformed = transform_children(normalized, replacer, &next_path)?;
             result.push((key, transformed));
         }
     }
 
-    result
+    Ok(result)
 }
 
 fn transform_array(
     values: JsonArray,
     replacer: &EncodeReplacer,
     path: &[PathSegment],
-) -> JsonArray {
+) -> Result<JsonArray> {
     let mut result = Vec::new();
 
     for (idx, value) in values.into_iter().enumerate() {
@@ -60,19 +80,20 @@ fn transform_array(
         let key = idx.to_string();
         let replacement = replacer(&key, &value, &next_path);
         if let Some(next_value) = replacement {
-            let normalized = normalize_json_value(next_value);
-            let transformed = transform_children(normalized, replacer, &next_path);
+            let normalized = try_normalize_json_value(next_value, next_path.len())?;
+            let transformed = transform_children(normalized, replacer, &next_path)?;
             result.push(transformed);
         }
     }
 
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::StringOrNumberOrBoolOrNull;
+    use crate::decode::decoders::MAX_NESTING_DEPTH;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -86,6 +107,103 @@ mod tests {
 
     fn identity_replacer() -> EncodeReplacer {
         Arc::new(|_key, value, _path| Some(value.clone()))
+    }
+
+    fn nested_array(depth: usize) -> JsonValue {
+        let mut value = JsonValue::from(true);
+        for _ in 0..depth {
+            value = JsonValue::Array(vec![value]);
+        }
+        value
+    }
+
+    #[test]
+    fn borrowed_input_depth_is_checked_before_replacer_calls() {
+        let input = nested_array(MAX_NESTING_DEPTH + 1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&calls);
+        let replacer: EncodeReplacer = Arc::new(move |_, value, _| {
+            called.fetch_add(1, Ordering::Relaxed);
+            Some(value.clone())
+        });
+        assert!(try_apply_replacer(&input, &replacer).is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn oversized_root_replacement_is_discarded_without_recursion() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&calls);
+        let replacer: EncodeReplacer = Arc::new(move |_, _, _| {
+            called.fetch_add(1, Ordering::Relaxed);
+            Some(JsonValue::Array(vec![
+                nested_array(20_000),
+                nested_array(20_000),
+            ]))
+        });
+        assert!(try_apply_replacer(&JsonValue::from(true), &replacer).is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn replacement_depth_counts_enclosing_objects_and_arrays() {
+        // The replacement lives inside a root object and an array: two ancestors.
+        let input = JsonValue::Object(vec![(
+            "items".into(),
+            JsonValue::Array(vec![JsonValue::from("replace"), JsonValue::from("later")]),
+        )]);
+        for depth in [MAX_NESTING_DEPTH - 2, MAX_NESTING_DEPTH - 1, 20_000] {
+            let later_calls = Arc::new(AtomicUsize::new(0));
+            let later = Arc::clone(&later_calls);
+            let replacer: EncodeReplacer = Arc::new(move |_, value, _| {
+                if value == &JsonValue::from("replace") {
+                    Some(nested_array(depth))
+                } else {
+                    if value == &JsonValue::from("later") {
+                        later.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(value.clone())
+                }
+            });
+            let result = try_apply_replacer(&input, &replacer);
+            if depth == MAX_NESTING_DEPTH - 2 {
+                let value = result.unwrap();
+                let output = crate::try_encode(value.clone(), None).unwrap();
+                assert_eq!(crate::try_decode(&output, None).unwrap(), value);
+                assert_eq!(later_calls.load(Ordering::Relaxed), 1);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(later_calls.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn recursively_wrapping_replacer_stops_at_the_nesting_limit() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&calls);
+        let replacer: EncodeReplacer = Arc::new(move |_, value, _| {
+            called.fetch_add(1, Ordering::Relaxed);
+            Some(JsonValue::Array(vec![value.clone()]))
+        });
+        assert!(try_apply_replacer(&JsonValue::from(true), &replacer).is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), MAX_NESTING_DEPTH + 1);
+    }
+
+    #[test]
+    fn checked_encoders_propagate_replacer_depth_errors() {
+        let options = crate::options::EncodeOptions {
+            replacer: Some(Arc::new(|_, _, _| {
+                Some(nested_array(MAX_NESTING_DEPTH + 1))
+            })),
+            ..Default::default()
+        };
+        assert!(crate::try_encode(JsonValue::from(true), Some(options.clone())).is_err());
+        assert!(crate::try_encode_lines(JsonValue::from(true), Some(options.clone())).is_err());
+        assert!(
+            crate::try_encode_lines_iter(JsonValue::from(true), Some(options.clone())).is_err()
+        );
+        assert!(crate::try_encode_stream_events(JsonValue::from(true), Some(options)).is_err());
     }
 
     #[test]

@@ -352,6 +352,11 @@ Common flags:
 Exit codes: 0 success, 1 conversion or I/O error (including a failed write of the output),
 2 usage error.
 
+Regular output files are written to a temporary sibling, flushed and synchronized, then
+replaced atomically. A failed write leaves the previous destination intact, including
+same-path conversions. Existing file permissions are preserved. Stdout, symbolic links,
+and special files retain direct-write behavior.
+
 ---
 
 ## Configuration
@@ -381,6 +386,11 @@ or a delimiter other than comma, tab, or pipe, before converting input or runnin
 functions without `try_` panic on invalid options, just like the non-fallible decode helpers;
 valid options produce the same output through either API.
 
+Checked encoders also reject input and replacer-generated trees deeper than the decoder's
+127-container nesting limit. Rejected owned trees are discarded without recursive teardown.
+Safe path expansion checks that same limit before constructing expanded objects, including
+depth accumulated across several nested dotted keys.
+
 Use `encode_lines_iter` to format TOON one line at a time, and `decode_stream_iter` to
 read lines as fallible JSON events. Both iterators stop work when dropped:
 
@@ -403,6 +413,29 @@ byte line to UTF-8, and map input failures to `ToonError` before passing the ite
 preserves trailing carriage returns for the decoder's own CRLF handling. Drain the decoder
 to validate the whole document: a count mismatch or unexpected trailing line can be
 discovered after earlier events have been emitted. After an error, the iterator ends.
+
+With the `cli` feature (enabled by default), connect these events directly to a JSON output
+writer without collecting JSON chunks or a complete value:
+
+```rust
+use std::io::{BufWriter, Write};
+use toon::cli::json_stream::write_json_from_events;
+use toon::decode_stream_iter;
+
+fn main() -> toon::error::Result<()> {
+    let lines = ["rows[2]{id}:", "  1", "  2"].map(str::to_string);
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    write_json_from_events(decode_stream_iter(lines, None), 2, &mut output)?;
+    output.flush()?;
+    Ok(())
+}
+```
+
+The writer validates and writes each event before requesting the next. Source or output
+errors stop processing immediately; a failed stream can leave a partial JSON prefix in its
+destination. The caller controls flushing and any final newline. This API preserves repeated
+object members in event order; use value-building decode APIs when duplicate-object merging
+or safe path expansion is needed.
 
 The existing `encode_lines`, `decode_stream_sync`, and asynchronous vector-returning helpers
 collect their results. With `--features async-stream`, `AsyncEncodeStream` and

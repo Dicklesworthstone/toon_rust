@@ -3,7 +3,7 @@ use std::iter::FusedIterator;
 use std::sync::Arc;
 
 use crate::encode::folding::try_fold_key_chain_with_siblings;
-use crate::encode::normalize::{is_array_of_primitives, is_json_primitive};
+use crate::encode::normalize::{is_array_of_primitives, is_json_primitive, validate_nesting_depth};
 use crate::encode::primitives::{
     encode_and_join_primitives, encode_key, encode_primitive, format_header,
 };
@@ -15,11 +15,12 @@ use crate::{JsonArray, JsonObject, JsonPrimitive, JsonValue};
 ///
 /// # Panics
 ///
-/// Panics for zero indentation or an unsupported delimiter. Use
+/// Panics for zero indentation, an unsupported delimiter, or excessive input nesting. Use
 /// [`crate::encode::try_encode_lines`] for a fallible encoding API.
 #[must_use]
 pub fn encode_json_value(value: &JsonValue, options: &ResolvedEncodeOptions) -> Vec<String> {
     options.validate().unwrap_or_else(|err| panic!("{err}"));
+    validate_nesting_depth(value, 0).unwrap_or_else(|err| panic!("{err}"));
     EncodeLines::new(value.clone(), options.clone()).collect()
 }
 
@@ -465,6 +466,16 @@ mod tests {
     use super::*;
     use crate::encode::encode_lines_iter;
     use crate::options::EncodeOptions;
+
+    #[test]
+    #[should_panic(expected = "Nesting depth exceeds 127 levels during encoding")]
+    fn borrowed_encoder_rejects_unsupported_nesting() {
+        let mut value = JsonValue::from(true);
+        for _ in 0..=crate::decode::decoders::MAX_NESTING_DEPTH {
+            value = JsonValue::Array(vec![value]);
+        }
+        let _ = encode_json_value(&value, &crate::options::resolve_encode_options(None));
+    }
 
     #[test]
     fn iterator_formats_only_requested_descendants() {
