@@ -410,9 +410,59 @@ collect their results. With `--features async-stream`, `AsyncEncodeStream` and
 same encoding and decoding engines as the synchronous APIs. Their inputs are synchronous
 values or line iterators; they do not turn blocking input reads into asynchronous I/O.
 
+For a nonblocking source implementing `asupersync::stream::Stream<Item = Result<String>>`,
+use `toon::decode::AsyncDecodeLineStream`. It waits for input readiness, emits each line's
+events before polling for another line, and supports sources that do not implement `Unpin`.
+Source errors propagate once and stop decoding. Dropping the decoder drops its source.
+
+```rust
+use asupersync::stream::{Stream, StreamExt};
+use toon::decode::AsyncDecodeLineStream;
+use toon::error::Result;
+
+async fn consume(lines: impl Stream<Item = Result<String>>) -> Result<()> {
+    let mut events = AsyncDecodeLineStream::new(lines, None);
+    while let Some(event) = events.next().await {
+        println!("{:?}", event?);
+    }
+    Ok(())
+}
+```
+
+`toon::decode::try_decode_from_async_lines(lines, options).await` builds a complete
+`JsonValue` directly from the same asynchronous source, including duplicate-object merging
+and optional safe path expansion. It retains the resulting value, without a separate event
+vector. Both async input APIs accept one UTF-8 line per item, without its newline; they
+yield cooperatively between batches, while each individual line is parsed to completion.
+
 Encoding retains the normalized input value and checks array eligibility before emitting
 its header. Decoding retains open container state and the current line's events, including
 for nested objects, list arrays, and tabular arrays. A single large inline array is one line.
+
+---
+
+## WebAssembly
+
+The `wasm` feature builds both a Rust library and a WebAssembly module. To generate Node.js
+bindings and exercise the JavaScript API:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --locked --lib --no-default-features --features wasm \
+  --target wasm32-unknown-unknown
+# Use the wasm-bindgen CLI version matching Cargo.lock (currently 0.2.130).
+wasm-bindgen --target nodejs --out-dir target/wasm-node \
+  target/wasm32-unknown-unknown/debug/toon.wasm
+node --test tests/wasm_bindings.cjs
+```
+
+Use `--target web` with `wasm-bindgen` for browser bindings. Exported functions accept JSON
+or TOON strings and return strings; conversion and option errors throw JavaScript `Error`
+objects. Optional settings use their defaults when omitted or `undefined`. Explicit values
+must have the documented type: numeric settings are finite nonnegative integers in the
+target's supported range, encoding indentation is positive, delimiters are exactly `,`,
+literal TAB, or `|`, and folding/expansion modes are `off` or `safe`. Getter exceptions are
+reported rather than silently replaced by defaults.
 
 ---
 

@@ -2,6 +2,8 @@
 //!
 //! Uses the same incremental decoder as the synchronous iterator, with bounded work between
 //! cooperative yields. Dropping the stream stops input consumption immediately.
+//! [`AsyncDecodeStream`] accepts synchronous line iterators; [`AsyncDecodeLineStream`] accepts
+//! fallible asynchronous line streams and waits for their readiness without blocking.
 //!
 //! # Example
 //!
@@ -21,7 +23,7 @@
 //! ```
 
 use crate::JsonStreamEvent;
-use crate::decode::decoders::{DecodeStep, DecodeStream, ResultLines};
+use crate::decode::decoders::{DecodeStep, DecodeStream, IncrementalDecoder, ResultLines};
 use crate::error::Result;
 use crate::options::DecodeStreamOptions;
 use asupersync::stream::{Stream, StreamExt};
@@ -89,6 +91,106 @@ impl<I: Iterator<Item = String>> Stream for AsyncDecodeStream<I> {
     }
 }
 
+/// Decode a fallible asynchronous source of TOON lines into structural events.
+///
+/// The source is polled only when the decoder needs another line. Events produced by a line
+/// are delivered before reading more input, preserving backpressure even for tabular rows.
+/// Source readiness and wakeups are forwarded through the caller's task context. Sources do
+/// not need to implement [`Unpin`]; they are pinned internally without being moved again.
+///
+/// Each source item is one UTF-8 line without its newline, as with [`DecodeStream`]. Map input
+/// failures to [`crate::error::ToonError`] before passing the source. Read and parse errors are
+/// yielded once, then the stream stays exhausted. Drain the stream to validate counts and
+/// trailing input; dropping it stops polling the source immediately.
+///
+/// Input processing and event delivery yield cooperatively between bounded batches. A single
+/// source poll or line parse still runs to completion, so the source must be nonblocking and
+/// each input line must fit in memory.
+///
+/// ```
+/// use asupersync::stream::{Stream, StreamExt};
+/// use toon::decode::AsyncDecodeLineStream;
+/// use toon::error::Result;
+/// use toon::JsonStreamEvent;
+///
+/// async fn consume<S: Stream<Item = Result<String>>>(lines: S) -> Result<usize> {
+///     let mut events = AsyncDecodeLineStream::new(lines, None);
+///     let mut values = 0;
+///     while let Some(event) = events.next().await {
+///         if matches!(event?, JsonStreamEvent::Primitive { .. }) {
+///             values += 1;
+///         }
+///     }
+///     Ok(values)
+/// }
+/// ```
+pub struct AsyncDecodeLineStream<S: Stream<Item = Result<String>>> {
+    lines: Pin<Box<S>>,
+    decoder: IncrementalDecoder,
+    input_finished: bool,
+    steps: usize,
+    finished: bool,
+}
+
+impl<S: Stream<Item = Result<String>>> AsyncDecodeLineStream<S> {
+    /// Pin the asynchronous source without polling it or reading any input.
+    #[must_use]
+    pub fn new(lines: S, options: Option<DecodeStreamOptions>) -> Self {
+        Self {
+            lines: Box::pin(lines),
+            decoder: IncrementalDecoder::new(&options.unwrap_or_default()),
+            input_finished: false,
+            steps: 0,
+            finished: false,
+        }
+    }
+}
+
+impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeLineStream<S> {
+    type Item = Result<JsonStreamEvent>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        loop {
+            if this.steps == STEPS_PER_YIELD {
+                this.steps = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.steps += 1;
+            if let Some(event) = this.decoder.next_event() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+            if this.input_finished {
+                this.finished = true;
+                return Poll::Ready(None);
+            }
+
+            let result = match this.lines.as_mut().poll_next(cx) {
+                Poll::Pending => {
+                    // Waiting on the source already hands control back to the scheduler.
+                    this.steps = 0;
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(Ok(line))) => this.decoder.push_line(&line),
+                Poll::Ready(Some(Err(error))) => Err(error),
+                Poll::Ready(None) => {
+                    this.input_finished = true;
+                    this.decoder.finish()
+                }
+            };
+            if let Err(error) = result {
+                this.finished = true;
+                this.decoder.clear_events();
+                return Poll::Ready(Some(Err(error)));
+            }
+        }
+    }
+}
+
 /// Try to decode TOON lines into events asynchronously using asupersync streams.
 ///
 /// This function creates an async stream from the input lines, processes them
@@ -132,28 +234,61 @@ pub async fn try_decode_async(
     input: &str,
     options: Option<crate::options::DecodeOptions>,
 ) -> Result<crate::JsonValue> {
-    use crate::decode::event_builder::{NodeBuilder, node_to_json};
-    use crate::decode::expand::expand_paths_safe;
-    use crate::options::{ExpandPathsMode, resolve_decode_options};
-
-    let resolved = resolve_decode_options(options);
+    let resolved = crate::options::resolve_decode_options(options);
     let lines = input.split('\n').map(String::from);
 
-    let mut stream = AsyncDecodeStream::new(
+    let stream = AsyncDecodeStream::new(
         lines,
         Some(DecodeStreamOptions {
             indent: Some(resolved.indent),
             strict: Some(resolved.strict),
         }),
     );
-    let mut builder = NodeBuilder::new(resolved.strict);
+    build_value_from_async_events(stream, &resolved).await
+}
+
+/// Decode asynchronous TOON input lines directly into a JSON value.
+///
+/// Processes each input line and event as it becomes available, retaining only the resulting
+/// value and open containers rather than collecting an intermediate event vector. Duplicate
+/// keys and optional safe path expansion follow [`try_decode_async`]'s materialization rules.
+/// Sources need not implement [`Unpin`].
+///
+/// # Errors
+///
+/// Propagates source errors and returns parsing, strict validation, duplicate-key, and
+/// path-expansion errors. An error stops source consumption immediately.
+pub async fn try_decode_from_async_lines(
+    lines: impl Stream<Item = Result<String>>,
+    options: Option<crate::options::DecodeOptions>,
+) -> Result<crate::JsonValue> {
+    let resolved = crate::options::resolve_decode_options(options);
+    let stream = AsyncDecodeLineStream::new(
+        lines,
+        Some(DecodeStreamOptions {
+            indent: Some(resolved.indent),
+            strict: Some(resolved.strict),
+        }),
+    );
+    build_value_from_async_events(stream, &resolved).await
+}
+
+async fn build_value_from_async_events(
+    mut stream: impl Stream<Item = Result<JsonStreamEvent>> + Unpin,
+    options: &crate::options::ResolvedDecodeOptions,
+) -> Result<crate::JsonValue> {
+    use crate::decode::event_builder::{NodeBuilder, node_to_json};
+    use crate::decode::expand::expand_paths_safe;
+    use crate::options::ExpandPathsMode;
+
+    let mut builder = NodeBuilder::new(options.strict);
     while let Some(event) = stream.next().await {
         builder.push(event?)?;
     }
     let mut node = builder.finish()?;
 
-    if resolved.expand_paths == ExpandPathsMode::Safe {
-        node = expand_paths_safe(node, resolved.strict)?;
+    if options.expand_paths == ExpandPathsMode::Safe {
+        node = expand_paths_safe(node, options.strict)?;
     }
 
     Ok(node_to_json(node))
@@ -164,13 +299,15 @@ mod tests {
     use super::*;
     use crate::JsonValue;
     use crate::decode::event_builder::{build_node_from_events, node_to_json};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::marker::PhantomPinned;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Wake, Waker};
 
-    fn collect_stream<I: Iterator<Item = String>>(
-        mut stream: AsyncDecodeStream<I>,
+    fn collect_stream<S: Stream<Item = Result<JsonStreamEvent>> + Unpin>(
+        mut stream: S,
     ) -> Result<Vec<JsonStreamEvent>> {
         let mut context = Context::from_waker(Waker::noop());
         let mut events = Vec::new();
@@ -180,6 +317,386 @@ mod tests {
                 Poll::Ready(None) => return Ok(events),
                 Poll::Pending => {}
             }
+        }
+    }
+
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+                return result;
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct SourceProbe {
+        polls: Cell<usize>,
+        advances: Cell<usize>,
+        dropped: Cell<bool>,
+    }
+
+    // Interior mutation lets the mock be !Unpin without any unsafe pin projection. It catches
+    // accidental Unpin bounds on real asynchronous sources such as generator-based streams.
+    struct TestLineSource<I> {
+        lines: RefCell<I>,
+        defer: bool,
+        ready: Cell<bool>,
+        ended: Cell<bool>,
+        probe: Rc<SourceProbe>,
+        _pinned: PhantomPinned,
+    }
+
+    impl<I: Iterator<Item = Result<String>>> TestLineSource<I> {
+        fn new(lines: I, defer: bool) -> (Self, Rc<SourceProbe>) {
+            let probe = Rc::new(SourceProbe::default());
+            (
+                Self {
+                    lines: RefCell::new(lines),
+                    defer,
+                    ready: Cell::new(false),
+                    ended: Cell::new(false),
+                    probe: Rc::clone(&probe),
+                    _pinned: PhantomPinned,
+                },
+                probe,
+            )
+        }
+    }
+
+    impl<I: Iterator<Item = Result<String>>> Stream for TestLineSource<I> {
+        type Item = Result<String>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.as_ref().get_ref();
+            assert!(!this.ended.get(), "source polled again after EOF");
+            this.probe.polls.set(this.probe.polls.get() + 1);
+            if this.defer && !this.ready.replace(true) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.ready.set(false);
+            this.probe.advances.set(this.probe.advances.get() + 1);
+            let next = this.lines.borrow_mut().next();
+            this.ended.set(next.is_none());
+            Poll::Ready(next)
+        }
+    }
+
+    impl<I> Drop for TestLineSource<I> {
+        fn drop(&mut self) {
+            self.probe.dropped.set(true);
+        }
+    }
+
+    struct WakeCounter(AtomicUsize);
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn async_line_source_preserves_pending_backpressure_and_early_drop() {
+        let lines = ["[2]{id}:", "  1", "  2"]
+            .into_iter()
+            .map(|line| Ok(line.to_string()));
+        let (source, probe) = TestLineSource::new(lines, true);
+        let mut stream = AsyncDecodeLineStream::new(source, None);
+        assert_eq!(probe.polls.get(), 0, "construction must not poll input");
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(
+            probe.polls.get(),
+            1,
+            "Pending must return without repolling"
+        );
+        assert_eq!(probe.advances.get(), 0);
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut context),
+            Poll::Ready(Some(Ok(JsonStreamEvent::StartArray { length: 2 })))
+        ));
+        assert_eq!(probe.advances.get(), 1);
+
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut context),
+            Poll::Ready(Some(Ok(JsonStreamEvent::StartObject)))
+        ));
+        assert_eq!(probe.advances.get(), 2);
+        let polls = probe.polls.get();
+        for expected in [
+            JsonStreamEvent::Key {
+                key: "id".to_string(),
+                was_quoted: false,
+            },
+            JsonStreamEvent::Primitive {
+                value: crate::JsonPrimitive::Number(1.0),
+            },
+            JsonStreamEvent::EndObject,
+        ] {
+            let Poll::Ready(Some(Ok(event))) = Pin::new(&mut stream).poll_next(&mut context) else {
+                panic!("queued row events must be ready before more input is read");
+            };
+            assert_eq!(event, expected);
+            assert_eq!(probe.polls.get(), polls);
+        }
+        drop(stream);
+        assert!(
+            probe.dropped.get(),
+            "dropping the decoder must drop its source"
+        );
+        assert_eq!(probe.advances.get(), 2, "the tail must remain unread");
+    }
+
+    #[test]
+    fn async_line_sources_match_sync_events_for_all_container_forms() {
+        for strict in [true, false] {
+            for input in [
+                "",
+                "\n42\n\n",
+                "[0]:",
+                "items[3]: 1,true,\"x,y\"",
+                "[2]{\"user.id\",name}:\n  1,Alice\n  2,Bob",
+                "root:\n  child:\n    name: Ada\n  items[2]:\n    - a: 1\n      b[2]: 2,3\n    - [1]:\n      - nested: true\ntail: null",
+            ] {
+                let options = Some(DecodeStreamOptions {
+                    strict: Some(strict),
+                    ..Default::default()
+                });
+                let expected = crate::decode::decode_stream_iter(
+                    input.split('\n').map(str::to_owned),
+                    options.clone(),
+                )
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+                let (source, probe) =
+                    TestLineSource::new(input.split('\n').map(|line| Ok(line.to_string())), true);
+                let actual = collect_stream(AsyncDecodeLineStream::new(source, options)).unwrap();
+                assert_eq!(actual, expected, "strict={strict}, input={input:?}");
+                assert_eq!(probe.advances.get(), input.split('\n').count() + 1);
+                assert!(probe.dropped.get());
+            }
+        }
+    }
+
+    #[test]
+    fn async_line_sources_preserve_read_errors_and_stop_polling() {
+        for strict in [true, false] {
+            let lines = [
+                Ok("[2]:".to_string()),
+                Ok("  - 1".to_string()),
+                Err(crate::error::ToonError::stdin_read(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "source connection closed",
+                ))),
+            ]
+            .into_iter()
+            .chain(std::iter::from_fn(|| panic!("read after source error")));
+            let (source, probe) = TestLineSource::new(lines, true);
+            let mut stream = AsyncDecodeLineStream::new(
+                source,
+                Some(DecodeStreamOptions {
+                    strict: Some(strict),
+                    ..Default::default()
+                }),
+            );
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                match Pin::new(&mut stream).poll_next(&mut context) {
+                    Poll::Ready(Some(Err(crate::error::ToonError::Io { source, .. }))) => {
+                        assert_eq!(source.kind(), std::io::ErrorKind::ConnectionReset);
+                        assert_eq!(source.to_string(), "source connection closed");
+                        break;
+                    }
+                    Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+                    result => panic!("expected the original read error: {result:?}"),
+                }
+            }
+            let polls = probe.polls.get();
+            for _ in 0..STEPS_PER_YIELD * 2 {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut context),
+                    Poll::Ready(None)
+                ));
+            }
+            assert_eq!(probe.polls.get(), polls);
+        }
+    }
+
+    #[test]
+    fn async_line_sources_validate_eof_once_and_remain_exhausted() {
+        for input in ["", "[1]:\n  - 1", "[2]:\n  - 1", "[1]: 1\nother: 2"] {
+            let expected =
+                crate::decode::decode_stream_iter(input.split('\n').map(str::to_owned), None)
+                    .map(|event| event.map_err(|error| error.to_string()))
+                    .collect::<Vec<_>>();
+            let (source, probe) =
+                TestLineSource::new(input.split('\n').map(|line| Ok(line.to_string())), true);
+            let mut stream = AsyncDecodeLineStream::new(source, None);
+            let mut context = Context::from_waker(Waker::noop());
+            let mut actual = Vec::new();
+            loop {
+                match Pin::new(&mut stream).poll_next(&mut context) {
+                    Poll::Ready(Some(event)) => {
+                        actual.push(event.map_err(|error| error.to_string()));
+                    }
+                    Poll::Ready(None) => break,
+                    Poll::Pending => {}
+                }
+            }
+            assert_eq!(actual, expected, "input={input:?}");
+            let polls = probe.polls.get();
+            for _ in 0..STEPS_PER_YIELD * 2 {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_next(&mut context),
+                    Poll::Ready(None)
+                ));
+            }
+            assert_eq!(probe.polls.get(), polls);
+        }
+    }
+
+    #[test]
+    fn async_line_source_yields_during_ready_blank_runs() {
+        let (source, probe) =
+            TestLineSource::new(std::iter::repeat_with(|| Ok(String::new())), false);
+        let mut stream = AsyncDecodeLineStream::new(source, None);
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(probe.advances.get(), STEPS_PER_YIELD);
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn async_line_source_yields_while_delivering_a_wide_inline_array() {
+        let values = vec!["1"; STEPS_PER_YIELD * 4].join(",");
+        let line = format!("[{}]: {values}", STEPS_PER_YIELD * 4);
+        let (source, probe) = TestLineSource::new(std::iter::once(Ok(line)), false);
+        let mut stream = AsyncDecodeLineStream::new(source, None);
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        let mut emitted = 0;
+        while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut stream).poll_next(&mut context) {
+            emitted += 1;
+            assert!(emitted < STEPS_PER_YIELD);
+        }
+        assert!(emitted > 0);
+        assert_eq!(
+            probe.advances.get(),
+            1,
+            "queued events cannot pull more input"
+        );
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn async_line_materialization_merges_objects_and_respects_quoted_paths() {
+        let input = "root:\n  \"literal.dot\": 1\nroot:\n  other.child: 2";
+        let (source, probe) =
+            TestLineSource::new(input.split('\n').map(|line| Ok(line.to_string())), true);
+        let value = run(try_decode_from_async_lines(
+            source,
+            Some(crate::options::DecodeOptions {
+                expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            value,
+            JsonValue::Object(vec![(
+                "root".to_string(),
+                JsonValue::Object(vec![
+                    ("literal.dot".to_string(), JsonValue::from(1.0)),
+                    (
+                        "other".to_string(),
+                        JsonValue::Object(vec![("child".to_string(), JsonValue::from(2.0))])
+                    ),
+                ])
+            )])
+        );
+        assert_eq!(
+            probe.advances.get(),
+            5,
+            "all lines and EOF must be consumed"
+        );
+        assert!(probe.dropped.get());
+    }
+
+    #[test]
+    fn async_line_materialization_rejects_conflicts_and_honors_lenient_mode() {
+        for (input, expected) in [
+            (
+                "key: 1\nkey: 2",
+                JsonValue::Object(vec![("key".to_string(), JsonValue::from(2.0))]),
+            ),
+            (
+                "root: 1\nroot.child: 2",
+                JsonValue::Object(vec![(
+                    "root".to_string(),
+                    JsonValue::Object(vec![("child".to_string(), JsonValue::from(2.0))]),
+                )]),
+            ),
+        ] {
+            for strict in [true, false] {
+                let (source, probe) =
+                    TestLineSource::new(input.split('\n').map(|line| Ok(line.to_string())), true);
+                let result = run(try_decode_from_async_lines(
+                    source,
+                    Some(crate::options::DecodeOptions {
+                        strict: Some(strict),
+                        expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+                        ..Default::default()
+                    }),
+                ));
+                if strict {
+                    assert!(result.is_err(), "strict conflict was accepted: {input}");
+                } else {
+                    assert_eq!(result.unwrap(), expected);
+                }
+                assert!(probe.dropped.get());
+            }
+        }
+    }
+
+    #[test]
+    fn async_line_materialization_preserves_source_errors() {
+        for strict in [true, false] {
+            let lines = [
+                Ok("key: 1".to_string()),
+                Err(crate::error::ToonError::stdin_read(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "line source timed out",
+                ))),
+            ]
+            .into_iter()
+            .chain(std::iter::from_fn(|| panic!("read after source error")));
+            let (source, probe) = TestLineSource::new(lines, true);
+            let result = run(try_decode_from_async_lines(
+                source,
+                Some(crate::options::DecodeOptions {
+                    strict: Some(strict),
+                    ..Default::default()
+                }),
+            ));
+            let Err(crate::error::ToonError::Io { source, .. }) = result else {
+                panic!("the original input error must propagate");
+            };
+            assert_eq!(source.kind(), std::io::ErrorKind::TimedOut);
+            assert_eq!(source.to_string(), "line source timed out");
+            assert_eq!(probe.advances.get(), 2);
+            assert!(probe.dropped.get());
         }
     }
 
@@ -300,15 +817,6 @@ mod tests {
 
     #[test]
     fn async_materialization_preserves_expansion_and_duplicate_validation() {
-        fn run<F: std::future::Future>(future: F) -> F::Output {
-            let mut future = std::pin::pin!(future);
-            let mut context = Context::from_waker(Waker::noop());
-            loop {
-                if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
-                    return result;
-                }
-            }
-        }
         let value = run(try_decode_async(
             "a.b: 1",
             Some(crate::options::DecodeOptions {
@@ -339,12 +847,6 @@ mod tests {
 
     #[test]
     fn async_decoder_yields_during_blank_runs_and_wakes_the_executor() {
-        struct WakeCounter(AtomicUsize);
-        impl Wake for WakeCounter {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
         let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&counter));
         let mut context = Context::from_waker(&waker);

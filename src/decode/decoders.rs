@@ -50,7 +50,7 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
         if self.failed {
             return DecodeStep::Finished;
         }
-        if let Some(event) = self.decoder.events.pop_front() {
+        if let Some(event) = self.decoder.next_event() {
             return DecodeStep::Event(Ok(event));
         }
         if self.input_finished {
@@ -66,12 +66,11 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
         };
         if let Err(error) = result {
             self.failed = true;
-            self.decoder.events.clear();
+            self.decoder.clear_events();
             return DecodeStep::Event(Err(error));
         }
         self.decoder
-            .events
-            .pop_front()
+            .next_event()
             .map_or(DecodeStep::Continue, |event| DecodeStep::Event(Ok(event)))
     }
 }
@@ -140,7 +139,7 @@ enum Frame {
     },
 }
 
-struct IncrementalDecoder {
+pub(crate) struct IncrementalDecoder {
     indent: usize,
     strict: bool,
     scan: crate::decode::scanner::StreamingScanState,
@@ -150,7 +149,7 @@ struct IncrementalDecoder {
 }
 
 impl IncrementalDecoder {
-    fn new(options: &DecodeStreamOptions) -> Self {
+    pub(crate) fn new(options: &DecodeStreamOptions) -> Self {
         Self {
             indent: options.indent.unwrap_or(2),
             strict: options.strict.unwrap_or(true),
@@ -161,7 +160,15 @@ impl IncrementalDecoder {
         }
     }
 
-    fn push_line(&mut self, raw: &str) -> Result<()> {
+    pub(crate) fn next_event(&mut self) -> Option<JsonStreamEvent> {
+        self.events.pop_front()
+    }
+
+    pub(crate) fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
+    pub(crate) fn push_line(&mut self, raw: &str) -> Result<()> {
         let parsed = crate::decode::scanner::parse_line_incremental(
             raw,
             &mut self.scan,
@@ -479,7 +486,7 @@ impl IncrementalDecoder {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
+    pub(crate) fn finish(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.root, RootState::Complete) {
             RootState::Initial => {
                 self.events.push_back(JsonStreamEvent::StartObject);
