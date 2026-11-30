@@ -7,6 +7,8 @@ pub mod encode;
 pub mod error;
 #[path = "cli/json_stringify.rs"]
 pub mod json;
+#[path = "cli/json_stream.rs"]
+pub mod json_stream;
 pub mod options;
 pub mod shared;
 
@@ -24,6 +26,7 @@ pub use encode::{
     try_encode_stream_events, try_encode_stream_events_iter,
 };
 pub use json::{json_stringify, write_json};
+pub use json_stream::{json_stream_from_events, write_json_from_events, write_json_from_toon};
 pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,
     ResolvedEncodeOptions,

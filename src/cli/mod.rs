@@ -1,7 +1,7 @@
 pub mod args;
 pub mod conversion;
-pub mod json_stream;
 pub use crate::json as json_stringify;
+pub use crate::json_stream;
 
 use crate::error::{Result, ToonError};
 use crate::options::{

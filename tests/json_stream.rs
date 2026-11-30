@@ -1,13 +1,12 @@
 use std::cell::Cell;
 use std::io::{self, Write};
 use std::rc::Rc;
-use toon::cli::json_stream::{json_stream_from_events, write_json_from_events};
-use toon::cli::json_stringify::json_stringify_lines;
 use toon::decode::decode_stream_iter;
 use toon::error::ToonError;
+use toon::json::json_stringify_lines;
 use toon::{
     JsonStreamEvent, JsonValue, StringOrNumberOrBoolOrNull, decode_stream_sync, encode,
-    encode_stream_events,
+    encode_stream_events, json_stream_from_events, write_json_from_events, write_json_from_toon,
 };
 
 #[test]
@@ -32,10 +31,14 @@ fn json_stringify_lines_matches_serde_for_compact() {
     // Same value as serde's text; an integer-valued number is written `1` (JSON.stringify), not
     // serde's `1.0`.
     assert_eq!(actual, r#"{"a":1,"b":[true,"x"]}"#);
-    let reparsed: serde_json::Value = serde_json::from_str(&actual).unwrap();
-    assert_eq!(JsonValue::from(reparsed), value);
+    #[cfg(feature = "serde")]
+    {
+        let reparsed: serde_json::Value = serde_json::from_str(&actual).unwrap();
+        assert_eq!(JsonValue::from(reparsed), value);
+    }
 }
 
+#[cfg(feature = "serde")]
 #[test]
 fn json_stringify_lines_matches_serde_for_pretty() {
     let value = JsonValue::Array(vec![
@@ -135,6 +138,7 @@ fn direct_event_writer_matches_value_and_chunk_formatting() {
             write_json_from_events(events.into_iter().map(Ok), indent, writer).unwrap();
             assert_eq!(output, expected.as_bytes());
             assert_eq!(output, chunks.concat().as_bytes());
+            #[cfg(feature = "serde")]
             assert!(serde_json::from_slice::<serde_json::Value>(&output).is_ok());
         }
     }
@@ -448,6 +452,7 @@ fn json_stream_rejects_sequences_that_would_produce_invalid_json() {
     }
 }
 
+#[cfg(feature = "serde")]
 fn serde_value(value: &JsonValue) -> serde_json::Value {
     match value {
         JsonValue::Primitive(primitive) => match primitive {
@@ -634,9 +639,189 @@ fn encode_stream_events_roundtrip_with_decode() {
     let from_decode = json_stream_from_events(decode_events, 0).unwrap().concat();
     let from_encode = json_stream_from_events(encode_events, 0).unwrap().concat();
 
-    // Parse and compare as JSON values to handle formatting differences
-    let decode_json: serde_json::Value = serde_json::from_str(&from_decode).unwrap();
-    let encode_json: serde_json::Value = serde_json::from_str(&from_encode).unwrap();
+    assert_eq!(from_decode, from_encode);
+    #[cfg(feature = "serde")]
+    {
+        // Retain the independent JSON parser check when interoperability is enabled.
+        let decode_json: serde_json::Value = serde_json::from_str(&from_decode).unwrap();
+        let encode_json: serde_json::Value = serde_json::from_str(&from_encode).unwrap();
+        assert_eq!(decode_json, encode_json);
+    }
+}
 
-    assert_eq!(decode_json, encode_json);
+#[test]
+fn reader_transcoding_handles_short_reads_bom_crlf_and_independent_indents() {
+    let input = "\u{feff}items[2]{id}:\r\n    1\r\n    2\r\n";
+    let options = toon::DecodeStreamOptions {
+        indent: Some(4),
+        strict: Some(true),
+    };
+    for (indent, expected) in [
+        (0, "{\"items\":[{\"id\":1},{\"id\":2}]}"),
+        (
+            2,
+            "{\n  \"items\": [\n    {\n      \"id\": 1\n    },\n    {\n      \"id\": 2\n    }\n  ]\n}",
+        ),
+    ] {
+        let reader = io::BufReader::with_capacity(1, input.as_bytes());
+        let mut output = Vec::new();
+        let writer: &mut dyn Write = &mut output;
+        write_json_from_toon(reader, Some(options.clone()), indent, writer).unwrap();
+        assert_eq!(output, expected.as_bytes());
+    }
+
+    for (input, expected) in [
+        ("\u{feff}", "{}"),
+        ("\"\u{feff}\"\r\n", "\"\u{feff}\""),
+        ("a: 1\na: 2\n", "{\"a\":1,\"a\":2}"),
+        ("a.b: 1\n", "{\"a.b\":1}"),
+        ("[3\t]: a\tb\tc", "[\"a\",\"b\",\"c\"]"),
+    ] {
+        let mut output = Vec::new();
+        write_json_from_toon(input.as_bytes(), None, 0, &mut output).unwrap();
+        assert_eq!(output, expected.as_bytes());
+    }
+}
+
+#[test]
+fn reader_transcoding_preserves_input_errors_and_late_validation_failures() {
+    use std::io::Read;
+
+    struct BrokenInput;
+    impl Read for BrokenInput {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(61))
+        }
+    }
+
+    let input = b"[2]:\n  - 1\n".as_slice().chain(BrokenInput);
+    let mut output = Vec::new();
+    let error = write_json_from_toon(io::BufReader::new(input), None, 0, &mut output)
+        .expect_err("a late read failure must not be mistaken for clean EOF");
+    let ToonError::Io {
+        operation, source, ..
+    } = error
+    else {
+        panic!("input error lost its I/O type: {error}");
+    };
+    assert_eq!(operation, "Failed to read TOON input");
+    assert_eq!(source.raw_os_error(), Some(61));
+    assert_eq!(output, b"[1");
+
+    let mut output = Vec::new();
+    let error = write_json_from_toon(b"[2]:\n  - 1\n  - \xff\n".as_slice(), None, 0, &mut output)
+        .expect_err("invalid UTF-8 must be an input error");
+    assert!(
+        matches!(error, ToonError::Io { source, .. } if source.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(output, b"[1");
+
+    for input in ["[2]:\n  - 1\n", "[1]: 1\nextra: 2\n", "[1]:\n  -\r\r\n"] {
+        let mut output = Vec::new();
+        assert!(
+            write_json_from_toon(input.as_bytes(), None, 0, &mut output).is_err(),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn reader_transcoding_streams_large_tables_and_stops_before_more_input_on_write_error() {
+    use std::io::{BufRead, Read};
+
+    const ROWS: usize = 100_000;
+    struct Rows {
+        line: usize,
+        offset: usize,
+        consumed: Rc<Cell<usize>>,
+        output_bytes: Rc<Cell<usize>>,
+    }
+    impl Read for Rows {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = buffer.len().min(available.len());
+            buffer[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+    impl BufRead for Rows {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let line: &[u8] = if self.line == 0 {
+                b"[100000]{id}:\n"
+            } else if self.line <= ROWS {
+                // Every previous row must already be written before another is requested.
+                assert!(self.output_bytes.get() >= (self.line - 1) * 9);
+                b"  1\n"
+            } else {
+                b""
+            };
+            Ok(&line[self.offset..])
+        }
+
+        fn consume(&mut self, count: usize) {
+            self.offset += count;
+            let line_len = if self.line == 0 { 14 } else { 4 };
+            if self.offset == line_len {
+                self.line += 1;
+                self.offset = 0;
+                self.consumed.set(self.line);
+            }
+        }
+    }
+    struct Sink {
+        bytes: Rc<Cell<usize>>,
+        fail: bool,
+    }
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.fail {
+                return Err(io::Error::from_raw_os_error(32));
+            }
+            self.bytes.set(self.bytes.get() + data.len());
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("the caller owns flushing")
+        }
+    }
+    for fail in [false, true] {
+        let consumed = Rc::new(Cell::new(0));
+        let bytes = Rc::new(Cell::new(0));
+        let reader = Rows {
+            line: 0,
+            offset: 0,
+            consumed: Rc::clone(&consumed),
+            output_bytes: Rc::clone(&bytes),
+        };
+        let result = write_json_from_toon(
+            reader,
+            None,
+            0,
+            &mut Sink {
+                bytes: Rc::clone(&bytes),
+                fail,
+            },
+        );
+        if fail {
+            let ToonError::Io {
+                operation, source, ..
+            } = result.unwrap_err()
+            else {
+                panic!("output error lost its I/O type");
+            };
+            assert_eq!(operation, "Failed to write JSON stream");
+            assert_eq!(source.raw_os_error(), Some(32));
+            assert_eq!(
+                consumed.get(),
+                1,
+                "writer failure must stop before reading a row"
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(consumed.get(), ROWS + 1);
+            assert_eq!(bytes.get(), ROWS * 9 + 1);
+        }
+    }
 }

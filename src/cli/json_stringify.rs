@@ -291,8 +291,14 @@ fn push_spaces<O: JsonOutput>(buf: &mut O, mut count: usize) -> std::result::Res
     Ok(())
 }
 
-/// Adapt the shared string escaper for CLI event output, preserving writer errors directly.
-#[cfg(feature = "cli")]
+/// Collect one escaped JSON string without constructing a value or cloning the input.
+pub(crate) fn quote_json_string(value: &str) -> String {
+    let mut output = String::new();
+    stringify_string_to_buf(value, &mut output).unwrap_or_else(|never| match never {});
+    output
+}
+
+/// Adapt the shared string escaper for event output, preserving writer errors directly.
 pub(crate) fn write_json_string(writer: &mut (impl Write + ?Sized), value: &str) -> io::Result<()> {
     stringify_string_to_buf(value, &mut IoOutput(writer))
 }

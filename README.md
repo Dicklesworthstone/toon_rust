@@ -211,6 +211,13 @@ original I/O error and avoids collecting a complete output string. CLI, library,
 output share JSON escaping and JavaScript-compatible number text: `1.0` becomes `1`,
 negative zero becomes `0`, and exponent thresholds follow the existing CLI formatter.
 
+For documents that should not be retained in memory, the same dependency-free build also
+provides `write_json_from_toon(reader, options, json_indent, writer)` and
+`write_json_from_events(events, json_indent, writer)`. The first connects any `BufRead`
+input directly to a JSON writer; the second accepts fallible structural events. Both retain
+only the current line/event and open-container state. They preserve repeated object members
+and leave output flushing to the caller; the streaming examples below explain error handling.
+
 To also enable `serde_json::Value` conversions and JSON-text input through `json_to_toon`
 without pulling in the CLI (`clap`), enable `serde`:
 
@@ -472,13 +479,32 @@ preserves trailing carriage returns for the decoder's own CRLF handling. Drain t
 to validate the whole document: a count mismatch or unexpected trailing line can be
 discovered after earlier events have been emitted. After an error, the iterator ends.
 
-With the `cli` feature (enabled by default), connect these events directly to a JSON output
-writer without collecting JSON chunks or a complete value:
+For buffered files or stdin, `write_json_from_toon` performs the line adaptation and event
+formatting without collecting JSON chunks or a complete value. It is available in the
+zero-dependency core. TOON parsing options and JSON output indentation are independent:
 
 ```rust
 use std::io::{BufWriter, Write};
-use toon::cli::json_stream::write_json_from_events;
-use toon::decode_stream_iter;
+use toon::write_json_from_toon;
+
+fn main() -> toon::error::Result<()> {
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    write_json_from_toon(std::io::stdin().lock(), None, 0, &mut output)?;
+    output.flush()?;
+    Ok(())
+}
+```
+
+The reader accepts one leading UTF-8 BOM and handles CRLF consistently with the string
+decoder. Input errors retain their original I/O payload, invalid UTF-8 is reported as an
+input error, and the first observed EOF permanently ends the document. A buffered reader
+may have prefetched bytes, but the pipeline requests no further lines after an error.
+
+If you already have structural events, connect them directly to a JSON output writer:
+
+```rust
+use std::io::{BufWriter, Write};
+use toon::{decode_stream_iter, write_json_from_events};
 
 fn main() -> toon::error::Result<()> {
     let lines = ["rows[2]{id}:", "  1", "  2"].map(str::to_string);
@@ -489,7 +515,7 @@ fn main() -> toon::error::Result<()> {
 }
 ```
 
-The writer validates and writes each event before requesting the next. Source or output
+Both writers validate and write each event before requesting the next. Source or output
 errors stop processing immediately; a failed stream can leave a partial JSON prefix in its
 destination. The caller controls flushing and any final newline. This API preserves repeated
 object members in event order; use value-building decode APIs when duplicate-object merging

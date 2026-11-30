@@ -78,7 +78,6 @@ required-features = ["cli"]
 
 [[test]]
 name = "json_stream"
-required-features = ["cli"]
 
 [[test]]
 name = "encode_fixtures"
