@@ -15,8 +15,10 @@ pub fn json_stringify_lines(value: &JsonValue, indent: usize) -> Vec<String> {
 
 /// Write JSON directly to an output without allocating the complete serialized document.
 ///
-/// Formatting is identical to [`json_stringify_lines`]. The caller owns flushing and any
-/// final newline. Buffer file writers when serializing many small values.
+/// Formatting is identical to [`json_stringify_lines`]. Strings and object keys are escaped
+/// directly to the writer without allocating an escaped copy of the complete scalar. The
+/// caller owns flushing and any final newline. Buffer file writers when serializing many
+/// small values.
 ///
 /// # Errors
 ///
@@ -33,6 +35,13 @@ pub fn write_json(
 trait JsonOutput {
     type Error;
     fn text(&mut self, text: &str) -> std::result::Result<(), Self::Error>;
+
+    fn string(&mut self, value: &str) -> std::result::Result<(), Self::Error> {
+        match serde_json::to_string(value) {
+            Ok(text) => self.text(&text),
+            Err(_) => self.text("\"\""),
+        }
+    }
 }
 
 impl JsonOutput for String {
@@ -51,6 +60,10 @@ impl<W: Write + ?Sized> JsonOutput for IoOutput<'_, W> {
 
     fn text(&mut self, text: &str) -> io::Result<()> {
         self.0.write_all(text.as_bytes())
+    }
+
+    fn string(&mut self, value: &str) -> io::Result<()> {
+        write_json_string(self.0, value)
     }
 }
 
@@ -140,7 +153,7 @@ fn stringify_object_to_buf<O: JsonOutput>(
             buf.text("\n")?;
             push_indent(buf, (depth + 1) * indent)?;
         }
-        push_json_string(buf, key)?;
+        buf.string(key)?;
         buf.text(if indent > 0 { ": " } else { ":" })?;
         stringify_value_to_buf(value, depth + 1, indent, buf)?;
     }
@@ -162,7 +175,7 @@ fn stringify_primitive_to_buf<O: JsonOutput>(
         crate::StringOrNumberOrBoolOrNull::Number(n) => {
             buf.text(&crate::encode::primitives::format_json_number(*n))
         }
-        crate::StringOrNumberOrBoolOrNull::String(s) => push_json_string(buf, s),
+        crate::StringOrNumberOrBoolOrNull::String(s) => buf.string(s),
     }
 }
 
@@ -178,16 +191,15 @@ fn push_indent<O: JsonOutput>(buf: &mut O, mut count: usize) -> std::result::Res
     Ok(())
 }
 
-/// Push a JSON-escaped string (with quotes) directly to buffer.
+/// Write a quoted JSON string using borrowed UTF-8 runs and fixed-size escape scratch.
 ///
-/// The escaping is `serde_json`'s, the same as the streaming writer's (and JavaScript's
-/// `JSON.stringify`): `\b \f \n \r \t \" \\`, `\u00XX` for the other C0 controls, everything
-/// else as is. `--expand-paths safe` used to spell the same string differently.
-fn push_json_string<O: JsonOutput>(buf: &mut O, s: &str) -> std::result::Result<(), O::Error> {
-    match serde_json::to_string(s) {
-        Ok(text) => buf.text(&text),
-        Err(_) => buf.text("\"\""),
-    }
+/// The serializer preserves the collecting APIs' escaping exactly. Converting its error
+/// back into an I/O error recovers the original writer error, including its custom payload.
+pub(crate) fn write_json_string(
+    writer: &mut (impl Write + ?Sized),
+    value: &str,
+) -> io::Result<()> {
+    serde_json::to_writer(writer, value).map_err(io::Error::from)
 }
 
 #[cfg(test)]
@@ -471,5 +483,216 @@ mod tests {
         assert_eq!(parsed["age"], 30.0);
         assert_eq!(parsed["active"], true);
         assert!(parsed["nothing"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod string_writer_tests {
+    use super::*;
+    use crate::cli::json_stream::{json_stream_from_events, write_json_from_events};
+    use crate::error::ToonError;
+    use crate::{JsonPrimitive, JsonStreamEvent};
+    use std::cell::Cell;
+    use std::ops::Range;
+
+    fn object_events(key: String, value: String) -> [JsonStreamEvent; 4] {
+        [
+            JsonStreamEvent::StartObject,
+            JsonStreamEvent::Key {
+                key,
+                was_quoted: true,
+            },
+            JsonStreamEvent::Primitive {
+                value: JsonPrimitive::String(value),
+            },
+            JsonStreamEvent::EndObject,
+        ]
+    }
+
+    #[test]
+    fn direct_writers_borrow_large_string_and_key_fragments() {
+        struct BorrowingWriter {
+            sources: [Range<usize>; 2],
+            bytes: usize,
+            borrowed_bytes: usize,
+        }
+        impl Write for BorrowingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.len() > 6 {
+                    let start = bytes.as_ptr() as usize;
+                    assert!(
+                        self.sources.iter().any(|source| {
+                            start >= source.start && bytes.len() <= source.end.saturating_sub(start)
+                        }),
+                        "a large string fragment was copied into an intermediate buffer"
+                    );
+                    self.borrowed_bytes += bytes.len();
+                }
+                self.bytes += bytes.len();
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("the caller owns flushing")
+            }
+        }
+
+        const LARGE_RUN: usize = 2 * 1024 * 1024;
+        let key = format!("{}\n\\\"", "k".repeat(LARGE_RUN));
+        let text = format!("\0{}\u{1}", "😀".repeat(LARGE_RUN / 4));
+        let sources = [
+            key.as_ptr() as usize..key.as_ptr() as usize + key.len(),
+            text.as_ptr() as usize..text.as_ptr() as usize + text.len(),
+        ];
+        let value = JsonValue::Object(vec![(key, JsonValue::from(text))]);
+        let mut writer = BorrowingWriter {
+            sources,
+            bytes: 0,
+            borrowed_bytes: 0,
+        };
+        write_json(&value, 0, &mut writer).unwrap();
+        assert_eq!(writer.bytes, 2 * LARGE_RUN + 25);
+        assert_eq!(writer.borrowed_bytes, 2 * LARGE_RUN);
+
+        let JsonValue::Object(mut fields) = value else {
+            panic!("expected the test object")
+        };
+        let (key, JsonValue::Primitive(JsonPrimitive::String(text))) = fields.pop().unwrap() else {
+            panic!("expected the test string")
+        };
+        writer.bytes = 0;
+        writer.borrowed_bytes = 0;
+        write_json_from_events(object_events(key, text).into_iter().map(Ok), 0, &mut writer)
+            .unwrap();
+        assert_eq!(writer.bytes, 2 * LARGE_RUN + 25);
+        assert_eq!(writer.borrowed_bytes, 2 * LARGE_RUN);
+    }
+
+    #[test]
+    fn direct_writers_preserve_escapes_unicode_and_collecting_chunks() {
+        let cases = [
+            (
+                "\0\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}",
+                r#""\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007""#,
+            ),
+            (
+                "\u{8}\t\n\u{b}\u{c}\r\u{e}\u{f}",
+                r#""\b\t\n\u000b\f\r\u000e\u000f""#,
+            ),
+            (
+                "\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}",
+                r#""\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017""#,
+            ),
+            (
+                "\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}",
+                r#""\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f""#,
+            ),
+            ("", r#""""#),
+            (
+                "\"\\/\u{7f}\u{85}\u{2028}\u{2029}\u{feff}é😀",
+                "\"\\\"\\\\/\u{7f}\u{85}\u{2028}\u{2029}\u{feff}é😀\"",
+            ),
+        ];
+        for (text, escaped) in cases {
+            let value = JsonValue::Object(vec![(text.to_string(), JsonValue::from(text))]);
+            let expected = format!("{{{escaped}:{escaped}}}");
+            let mut output = Vec::new();
+            write_json(&value, 0, &mut output).unwrap();
+            assert_eq!(output, expected.as_bytes());
+            assert_eq!(json_stringify_lines(&value, 0), [expected.clone()]);
+
+            let events = object_events(text.to_string(), text.to_string());
+            let chunks = json_stream_from_events(events.clone(), 0).unwrap();
+            assert_eq!(chunks, ["{", escaped, ":", escaped, "}"]);
+            output.clear();
+            write_json_from_events(events.into_iter().map(Ok), 0, &mut output).unwrap();
+            assert_eq!(output, expected.as_bytes());
+        }
+    }
+
+    #[derive(Debug)]
+    struct OutputStopped;
+
+    impl std::fmt::Display for OutputStopped {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("injected output failure")
+        }
+    }
+
+    impl std::error::Error for OutputStopped {}
+
+    struct FailingWriter {
+        output: Vec<u8>,
+        remaining: usize,
+        failed: bool,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(!self.failed, "write after failure");
+            if self.remaining == 0 {
+                self.failed = true;
+                return Err(io::Error::new(io::ErrorKind::StorageFull, OutputStopped));
+            }
+            let count = bytes.len().min(self.remaining).min(2);
+            self.output.extend_from_slice(&bytes[..count]);
+            self.remaining -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("the caller owns flushing")
+        }
+    }
+
+    fn assert_original_error(error: &io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|source| source.downcast_ref::<OutputStopped>().is_some())
+        );
+    }
+
+    #[test]
+    fn escape_write_failures_preserve_error_and_stop_before_next_event() {
+        let expected = br#"{"key\u0001after":"value\u0002after"}"#;
+        // Fail after the slash and 'u' inside the key, then inside the scalar value.
+        for (limit, expected_pulls) in [(7, 2), (26, 3)] {
+            let value = JsonValue::Object(vec![(
+                "key\u{1}after".to_string(),
+                JsonValue::from("value\u{2}after"),
+            )]);
+            let mut writer = FailingWriter {
+                output: Vec::new(),
+                remaining: limit,
+                failed: false,
+            };
+            let error = write_json(&value, 0, &mut writer).unwrap_err();
+            assert_original_error(&error);
+            assert!(writer.failed);
+            assert_eq!(writer.output, &expected[..limit]);
+
+            let pulls = Cell::new(0);
+            let source = object_events("key\u{1}after".into(), "value\u{2}after".into())
+                .into_iter()
+                .map(|event| {
+                    pulls.set(pulls.get() + 1);
+                    Ok(event)
+                });
+            let mut writer = FailingWriter {
+                output: Vec::new(),
+                remaining: limit,
+                failed: false,
+            };
+            let error = write_json_from_events(source, 0, &mut writer).unwrap_err();
+            let ToonError::Io { source, .. } = error else {
+                panic!("expected the original output error")
+            };
+            assert_original_error(&source);
+            assert!(writer.failed);
+            assert_eq!(writer.output, &expected[..limit]);
+            assert_eq!(pulls.get(), expected_pulls);
+        }
     }
 }

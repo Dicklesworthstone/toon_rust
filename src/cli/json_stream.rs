@@ -1,4 +1,5 @@
 use crate::JsonStreamEvent;
+use crate::cli::json_stringify::write_json_string;
 use crate::decode::event_builder::EventValidator;
 use crate::error::{Result, ToonError};
 use std::io::Write;
@@ -32,9 +33,10 @@ pub fn json_stream_from_events(
 /// Write fallible JSON events directly to an output without buffering the document.
 ///
 /// Each event is validated and written before requesting another event. Only open container
-/// state and the currently formatted scalar are retained. Buffer file writers to avoid many
-/// small writes. Formatting matches [`json_stream_from_events`]; the caller owns flushing and
-/// any final newline.
+/// state and the current event are retained. Strings and keys are escaped directly to the
+/// writer without allocating a complete escaped copy. Buffer file writers to avoid many small
+/// writes. Formatting matches [`json_stream_from_events`]; the caller owns flushing and any
+/// final newline.
 ///
 /// This preserves event order, including repeated keys, rather than merging object members or
 /// expanding dotted paths. Array lengths are annotations; strict TOON count validation belongs
@@ -95,6 +97,10 @@ trait JsonOutput {
     fn owned_text(&mut self, text: String) -> Result<()> {
         self.text(&text)
     }
+
+    fn string(&mut self, value: &str) -> Result<()> {
+        self.owned_text(serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string()))
+    }
 }
 
 impl JsonOutput for Vec<String> {
@@ -134,6 +140,10 @@ impl<W: Write + ?Sized, F: Fn(std::io::Error) -> ToonError> JsonOutput for Write
             count -= chunk;
         }
         Ok(())
+    }
+
+    fn string(&mut self, value: &str) -> Result<()> {
+        write_json_string(self.writer, value).map_err(&self.write_error)
     }
 }
 
@@ -283,7 +293,7 @@ fn format_events(
                     write_indent(out, depth, indent)?;
                 }
 
-                out.owned_text(serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string()))?;
+                out.string(&key)?;
                 out.text(if indent > 0 { ": " } else { ":" })?;
 
                 *expect_value = true;
@@ -311,7 +321,7 @@ fn format_events(
                     }
                 }
 
-                out.owned_text(stringify_primitive(&value))?;
+                write_primitive(&value, out)?;
 
                 if let Some(parent) = stack.last_mut() {
                     match parent {
@@ -330,15 +340,14 @@ fn format_events(
     validator.finish()
 }
 
-fn stringify_primitive(value: &crate::JsonPrimitive) -> String {
+fn write_primitive(value: &crate::JsonPrimitive, output: &mut impl JsonOutput) -> Result<()> {
     match value {
-        crate::StringOrNumberOrBoolOrNull::Null => "null".to_string(),
-        crate::StringOrNumberOrBoolOrNull::Bool(value) => value.to_string(),
+        crate::StringOrNumberOrBoolOrNull::Null => output.text("null"),
+        crate::StringOrNumberOrBoolOrNull::Bool(true) => output.text("true"),
+        crate::StringOrNumberOrBoolOrNull::Bool(false) => output.text("false"),
         crate::StringOrNumberOrBoolOrNull::Number(value) => {
-            crate::encode::primitives::format_json_number(*value)
+            output.owned_text(crate::encode::primitives::format_json_number(*value))
         }
-        crate::StringOrNumberOrBoolOrNull::String(value) => {
-            serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-        }
+        crate::StringOrNumberOrBoolOrNull::String(value) => output.string(value),
     }
 }
