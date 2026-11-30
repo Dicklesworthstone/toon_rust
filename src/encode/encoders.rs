@@ -612,7 +612,10 @@ mod tests {
                 ..Default::default()
             }),
         );
-        assert_eq!(lines.next().as_deref(), Some("data.items[2]{payload}:"));
+        // The braces are literal TOON field-list syntax.
+        #[allow(clippy::literal_string_with_formatting_args)]
+        let expected_header = "data.items[2]{payload}:";
+        assert_eq!(lines.next().as_deref(), Some(expected_header));
         let Some(EncodeFrame::Tabular { rows, .. }) = lines.stack.last() else {
             panic!("expected deferred tabular rows");
         };

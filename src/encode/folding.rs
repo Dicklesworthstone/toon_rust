@@ -129,16 +129,14 @@ mod tests {
                 ("right".into(), JsonValue::from(false)),
             ]),
         ] {
-            let has_remainder =
-                matches!(&leaf, JsonValue::Object(entries) if !entries.is_empty());
+            let has_remainder = matches!(&leaf, JsonValue::Object(entries) if !entries.is_empty());
             let value = JsonValue::Object(vec![("branch".into(), leaf)]);
             let JsonValue::Object(entries) = &value else {
                 unreachable!();
             };
             let expected_leaf = &entries[0].1;
             let folded =
-                try_fold_key_chain("root", &value, &[], &options, None, None, usize::MAX)
-                    .unwrap();
+                try_fold_key_chain("root", &value, &[], &options, None, None, usize::MAX).unwrap();
             assert_eq!(folded.folded_key, "root.branch");
             assert_eq!(folded.segment_count, 2);
             assert!(std::ptr::eq(folded.leaf_value, expected_leaf));
@@ -157,26 +155,15 @@ mod tests {
             JsonValue::Object(vec![("c".into(), JsonValue::from(true))]),
         )]);
         for limit in 0..=1 {
-            assert!(
-                try_fold_key_chain("a", &value, &[], &options, None, None, limit).is_none()
-            );
+            assert!(try_fold_key_chain("a", &value, &[], &options, None, None, limit).is_none());
         }
-        let partial =
-            try_fold_key_chain("a", &value, &[], &options, None, None, 2).unwrap();
+        let partial = try_fold_key_chain("a", &value, &[], &options, None, None, 2).unwrap();
         assert_eq!(partial.folded_key, "a.b");
         assert_eq!(partial.segment_count, 2);
         assert!(partial.remainder.is_some());
         assert!(
-            try_fold_key_chain(
-                "a",
-                &value,
-                &["a.b.c"],
-                &options,
-                None,
-                None,
-                usize::MAX,
-            )
-            .is_none()
+            try_fold_key_chain("a", &value, &["a.b.c"], &options, None, None, usize::MAX,)
+                .is_none()
         );
         let root_keys = HashSet::from(["parent.a.b.c".to_string()]);
         assert!(
@@ -191,21 +178,14 @@ mod tests {
             )
             .is_none()
         );
-        assert!(
-            try_fold_key_chain("a.b", &value, &[], &options, None, None, usize::MAX)
-                .is_none()
-        );
+        assert!(try_fold_key_chain("a.b", &value, &[], &options, None, None, usize::MAX).is_none());
         let invalid = JsonValue::Object(vec![(
             "b".into(),
             JsonValue::Object(vec![("needs quotes".into(), JsonValue::from(true))]),
         )]);
-        assert!(
-            try_fold_key_chain("a", &invalid, &[], &options, None, None, usize::MAX)
-                .is_none()
-        );
+        assert!(try_fold_key_chain("a", &invalid, &[], &options, None, None, usize::MAX).is_none());
         // A segment beyond the flattening limit must not prevent the permitted prefix.
-        let partial =
-            try_fold_key_chain("a", &invalid, &[], &options, None, None, 2).unwrap();
+        let partial = try_fold_key_chain("a", &invalid, &[], &options, None, None, 2).unwrap();
         assert_eq!(partial.folded_key, "a.b");
     }
 }

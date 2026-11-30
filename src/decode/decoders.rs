@@ -171,9 +171,7 @@ impl IncrementalDecoder {
     pub(crate) fn push_line(&mut self, raw: &str) -> Result<()> {
         let tabular_row_depth = match self.stack.last() {
             Some(Frame::Array {
-                header,
-                item_depth,
-                ..
+                header, item_depth, ..
             }) if header.delimiter == '\t' && header.fields.is_some() => Some(*item_depth),
             _ => None,
         };
@@ -1203,9 +1201,8 @@ mod tests {
         );
         for indent in [1, 2, 4] {
             let padding = " ".repeat(indent);
-            let input = format!(
-                "[3\t]{{left\tright}}:\n{padding}\tAda\n{padding}\t\n{padding}Bob\t"
-            );
+            let input =
+                format!("[3\t]{{left\tright}}:\n{padding}\tAda\n{padding}\t\n{padding}Bob\t");
             for strict in [true, false] {
                 assert_eq!(
                     crate::try_decode(
@@ -1228,7 +1225,8 @@ mod tests {
     fn empty_tab_cells_follow_list_item_tabular_row_depth() {
         use crate::JsonValue;
 
-        let input = "items[1]:\n  - rows[2\t]{left\tright}:\n      \tfirst\n      last\t\n    done: true";
+        let input =
+            "items[1]:\n  - rows[2\t]{left\tright}:\n      \tfirst\n      last\t\n    done: true";
         let expected = JsonValue::Object(vec![(
             "items".into(),
             JsonValue::Array(vec![JsonValue::Object(vec![

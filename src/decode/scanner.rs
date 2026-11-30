@@ -74,8 +74,7 @@ pub(crate) fn parse_line_with_tabular_context(
     let content_slice = &raw[indent..];
     let depth = compute_depth_from_indent(indent, indent_size);
     let has_tab_delimiters = tabular_row_depth.is_some_and(|row_depth| {
-        depth == row_depth
-            && (!strict || indent_size.checked_mul(row_depth) == Some(indent))
+        depth == row_depth && (!strict || indent_size.checked_mul(row_depth) == Some(indent))
     }) && content_slice.contains(TAB);
 
     // Space-only lines stay blank, but a row of tabs contains empty data cells.
