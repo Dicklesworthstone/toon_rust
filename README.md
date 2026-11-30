@@ -514,8 +514,9 @@ finishes before any events from that line are exposed, so malformed rows stay at
 Completed array items, duplicate-object merges, and disposal of replaced values yield before
 the next input event is read. Array items release their private indexes promptly. After input
 ends, retained-index finalization, safe path expansion, object-fragment merges within expansion,
-obsolete-value disposal, and final JSON conversion continue yielding in batches of 64 traversal
-steps.
+obsolete-value disposal, and final JSON conversion continue yielding. The materializer shares
+a budget of 64 traversal steps across input events and finalization phases, so many immediately
+ready events also hand control back to the scheduler.
 
 Dropping the future stops input polling and traversal. Individual source polls, headers,
 cells, keys, allocation operations, and destruction of retained state after cancellation

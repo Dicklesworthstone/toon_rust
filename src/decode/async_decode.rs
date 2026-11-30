@@ -237,9 +237,10 @@ pub async fn decode_stream_async(
 /// Try to decode a TOON string asynchronously.
 ///
 /// Array-item attachment, duplicate-object merging, and obsolete-value disposal yield during
-/// input. Private-index finalization, safe path expansion, and JSON conversion keep yielding
-/// after input ends. Wide rows also yield during validation and event delivery. Individual
-/// source polls, headers, cells, keys, and allocation operations run to completion.
+/// input. After input ends, private-index finalization, safe path expansion, and JSON conversion
+/// continue yielding. The materializer shares its traversal budget across events and phases.
+/// Wide rows also yield during validation and event delivery. Individual source polls, headers,
+/// cells, keys, and allocation operations run to completion.
 /// Cancelling stops traversal and input polling; destruction of retained state is synchronous.
 ///
 /// # Errors
@@ -267,8 +268,9 @@ pub async fn try_decode_async(
 /// Processes each input line and event as it becomes available, retaining only the resulting
 /// value and open containers rather than collecting an intermediate event vector. Duplicate
 /// keys and optional safe path expansion follow [`try_decode_async`]'s materialization rules.
-/// Sources need not implement [`Unpin`]. Finalization and JSON conversion keep yielding after
-/// source EOF, so cancellation can interrupt these traversals without polling input again.
+/// Sources need not implement [`Unpin`]. Large event attachments and duplicate merges yield before
+/// reading another event; finalization and JSON conversion keep yielding after source EOF.
+/// Cancellation stops these traversals without polling input again.
 ///
 /// # Errors
 ///
@@ -296,33 +298,39 @@ async fn build_value_from_async_events(
     use crate::decode::event_builder::{NodeBuilder, TreeConverter};
 
     let mut builder = NodeBuilder::with_options(options);
+    // Carry the budget across events and phases: individually small operations must not
+    // accumulate into an unbounded poll when the event source is immediately ready.
+    let mut steps = 0;
     while let Some(event) = stream.next().await {
         builder.begin_push(event?)?;
-        // Finish each attachment, merge, and obsolete-value disposal before polling
-        // the next event, yielding during wide operations and releasing row indexes promptly.
-        complete_cooperatively(|| builder.step_pending()).await?;
+        complete_cooperatively(&mut steps, || builder.step_pending()).await?;
     }
     let mut finalizer = builder.into_finalizer()?;
-    let node = complete_cooperatively(|| Ok(finalizer.step())).await?;
+    let node = complete_cooperatively(&mut steps, || Ok(finalizer.step())).await?;
     let node = if options.expand_paths == crate::options::ExpandPathsMode::Safe {
         let mut expansion = crate::decode::expand::PathExpansion::new(node, options.strict);
-        complete_cooperatively(|| expansion.step()).await?
+        complete_cooperatively(&mut steps, || expansion.step()).await?
     } else {
         node
     };
     let mut converter = TreeConverter::new(node);
-    complete_cooperatively(|| Ok(converter.step())).await
+    complete_cooperatively(&mut steps, || Ok(converter.step())).await
 }
 
-async fn complete_cooperatively<T>(mut step: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+async fn complete_cooperatively<T>(
+    steps: &mut usize,
+    mut step: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
     std::future::poll_fn(|cx| {
-        for _ in 0..STEPS_PER_YIELD {
+        while *steps < STEPS_PER_YIELD {
+            *steps += 1;
             match step() {
                 Ok(Some(value)) => return Poll::Ready(Ok(value)),
                 Ok(None) => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
+        *steps = 0;
         cx.waker().wake_by_ref();
         Poll::Pending
     })
@@ -674,12 +682,16 @@ mod tests {
                 let waker = Waker::from(Arc::clone(&counter));
                 let mut context = Context::from_waker(&waker);
 
-                // This source is always ready. These handoffs must come from finalizing
-                // the completed row, before the following EndArray or EOF is requested.
+                // Reach the wide row through the shared input-processing budget. Once
+                // its last event arrives, conversion must yield without reading EndArray.
+                while probe.polls.get() < row_events {
+                    assert!(future.as_mut().poll(&mut context).is_pending());
+                }
+                let wakes = counter.0.load(Ordering::Relaxed);
                 for handoff in 1..=2 {
                     assert!(future.as_mut().poll(&mut context).is_pending());
                     assert_eq!(probe.polls.get(), row_events);
-                    assert_eq!(counter.0.load(Ordering::Relaxed), handoff);
+                    assert_eq!(counter.0.load(Ordering::Relaxed), wakes + handoff);
                 }
                 if cancel {
                     drop(future);
@@ -691,6 +703,278 @@ mod tests {
                 assert!(probe.dropped.get());
             }
         }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum InputOperation {
+        ArrayItem,
+        MergeObject,
+        MergeConflict,
+        ReplaceArray,
+    }
+
+    struct InputFixture {
+        events: Vec<JsonStreamEvent>,
+        gate_at: usize,
+        options: crate::options::ResolvedDecodeOptions,
+        expected: std::result::Result<JsonValue, String>,
+    }
+
+    fn input_key(key: impl Into<String>) -> JsonStreamEvent {
+        JsonStreamEvent::Key {
+            key: key.into(),
+            was_quoted: false,
+        }
+    }
+
+    const fn input_bool(value: bool) -> JsonStreamEvent {
+        JsonStreamEvent::Primitive {
+            value: crate::JsonPrimitive::Bool(value),
+        }
+    }
+
+    fn input_fixture(kind: InputOperation, safe: bool) -> InputFixture {
+        const WIDTH: usize = STEPS_PER_YIELD * 8;
+        let mut events = Vec::new();
+        let mut options = crate::options::resolve_decode_options(None);
+        if safe {
+            options.expand_paths = crate::options::ExpandPathsMode::Safe;
+        }
+        let fields = || {
+            (0..WIDTH)
+                .map(|index| (format!("field{index}"), JsonValue::from(true)))
+                .collect::<Vec<_>>()
+        };
+        let (gate_at, expected) = match kind {
+            InputOperation::ArrayItem => {
+                events.push(JsonStreamEvent::StartArray { length: 1 });
+                events.push(JsonStreamEvent::StartObject);
+                for index in 0..WIDTH {
+                    events.extend([input_key(format!("field{index}")), input_bool(true)]);
+                }
+                let gate_at = events.len();
+                events.extend([JsonStreamEvent::EndObject, JsonStreamEvent::EndArray]);
+                (
+                    gate_at,
+                    Ok(JsonValue::Array(vec![JsonValue::Object(fields())])),
+                )
+            }
+            InputOperation::MergeObject | InputOperation::MergeConflict => {
+                events.extend([
+                    JsonStreamEvent::StartObject,
+                    input_key("record"),
+                    JsonStreamEvent::StartObject,
+                    input_key("kept"),
+                    input_bool(false),
+                    JsonStreamEvent::EndObject,
+                    input_key("record"),
+                    JsonStreamEvent::StartObject,
+                ]);
+                for index in 0..WIDTH {
+                    events.extend([input_key(format!("field{index}")), input_bool(true)]);
+                }
+                let conflict = matches!(kind, InputOperation::MergeConflict);
+                if conflict {
+                    events.extend([input_key("kept"), input_bool(true)]);
+                }
+                let gate_at = events.len();
+                events.extend([
+                    JsonStreamEvent::EndObject,
+                    input_key("tail"),
+                    input_bool(true),
+                    JsonStreamEvent::EndObject,
+                ]);
+                let expected = if conflict {
+                    Err("Duplicate sibling key \"kept\"".to_string())
+                } else {
+                    let mut entries = vec![("kept".to_string(), JsonValue::from(false))];
+                    entries.extend(fields());
+                    Ok(JsonValue::Object(vec![
+                        ("record".to_string(), JsonValue::Object(entries)),
+                        ("tail".to_string(), JsonValue::from(true)),
+                    ]))
+                };
+                (gate_at, expected)
+            }
+            InputOperation::ReplaceArray => {
+                options.strict = false;
+                events.extend([
+                    JsonStreamEvent::StartObject,
+                    input_key("record"),
+                    JsonStreamEvent::StartArray { length: WIDTH },
+                ]);
+                for _ in 0..WIDTH {
+                    events.extend([
+                        JsonStreamEvent::StartObject,
+                        input_key("payload"),
+                        input_bool(false),
+                        JsonStreamEvent::EndObject,
+                    ]);
+                }
+                events.extend([JsonStreamEvent::EndArray, input_key("record")]);
+                let gate_at = events.len();
+                events.extend([
+                    input_bool(true),
+                    input_key("tail"),
+                    input_bool(false),
+                    JsonStreamEvent::EndObject,
+                ]);
+                (
+                    gate_at,
+                    Ok(JsonValue::Object(vec![
+                        ("record".to_string(), JsonValue::from(true)),
+                        ("tail".to_string(), JsonValue::from(false)),
+                    ])),
+                )
+            }
+        };
+        InputFixture {
+            events,
+            gate_at,
+            options,
+            expected,
+        }
+    }
+
+    #[derive(Default)]
+    struct EventProbe {
+        delivered: Cell<usize>,
+        paused: Cell<bool>,
+        ended: Cell<bool>,
+        dropped: Cell<bool>,
+    }
+
+    /// Stop immediately before a wide input operation. This isolates it from the decoder's
+    /// normal event batching and from the already cooperative post-EOF traversals.
+    struct GatedEvents {
+        events: std::vec::IntoIter<JsonStreamEvent>,
+        gate_at: usize,
+        probe: Rc<EventProbe>,
+    }
+
+    impl Stream for GatedEvents {
+        type Item = Result<JsonStreamEvent>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            assert!(!self.probe.ended.get(), "event source repolled after EOF");
+            if self.probe.delivered.get() == self.gate_at && !self.probe.paused.replace(true) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some(event) = self.events.next() {
+                self.probe.delivered.set(self.probe.delivered.get() + 1);
+                Poll::Ready(Some(Ok(event)))
+            } else {
+                self.probe.ended.set(true);
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    impl Drop for GatedEvents {
+        fn drop(&mut self) {
+            self.probe.dropped.set(true);
+        }
+    }
+
+    #[test]
+    fn wide_input_operations_yield_before_consuming_trailing_events() {
+        for (kind, safe) in [
+            (InputOperation::ArrayItem, false),
+            (InputOperation::ArrayItem, true),
+            (InputOperation::MergeObject, false),
+            (InputOperation::MergeConflict, false),
+            (InputOperation::ReplaceArray, false),
+        ] {
+            for cancel in [false, true] {
+                let InputFixture {
+                    events,
+                    gate_at,
+                    options,
+                    expected,
+                } = input_fixture(kind, safe);
+                let probe = Rc::new(EventProbe::default());
+                let source = GatedEvents {
+                    events: events.into_iter(),
+                    gate_at,
+                    probe: Rc::clone(&probe),
+                };
+                let mut future = Box::pin(build_value_from_async_events(source, &options));
+                let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+                let waker = Waker::from(Arc::clone(&counter));
+                let mut context = Context::from_waker(&waker);
+                while !probe.paused.get() {
+                    assert!(future.as_mut().poll(&mut context).is_pending());
+                }
+                assert_eq!(probe.delivered.get(), gate_at);
+                // Two polls distinguish resumable work from an exhausted budget left over
+                // by an earlier event. Neither poll may consume any trailing input.
+                for _ in 0..2 {
+                    let wakes = counter.0.load(Ordering::Relaxed);
+                    assert!(
+                        future.as_mut().poll(&mut context).is_pending(),
+                        "wide {kind:?} must yield before completing"
+                    );
+                    assert!(counter.0.load(Ordering::Relaxed) > wakes);
+                    assert_eq!(
+                        probe.delivered.get(),
+                        gate_at + 1,
+                        "trailing events must wait for {kind:?}"
+                    );
+                    assert!(!probe.ended.get());
+                }
+                if cancel {
+                    drop(future);
+                    assert!(probe.dropped.get());
+                    assert_eq!(probe.delivered.get(), gate_at + 1);
+                    assert!(!probe.ended.get());
+                } else {
+                    let actual = run(future).map_err(|error| error.to_string());
+                    assert_eq!(actual, expected, "{kind:?}, safe={safe}");
+                    assert!(probe.dropped.get());
+                    if matches!(kind, InputOperation::MergeConflict) {
+                        assert_eq!(probe.delivered.get(), gate_at + 1);
+                        assert!(!probe.ended.get());
+                    } else {
+                        assert!(probe.ended.get());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn immediately_ready_events_share_the_materialization_budget() {
+        let count = STEPS_PER_YIELD * 8;
+        let mut events = vec![JsonStreamEvent::StartArray { length: count }];
+        events.extend((0..count).map(|_| input_bool(true)));
+        events.push(JsonStreamEvent::EndArray);
+        let probe = Rc::new(EventProbe::default());
+        let source = GatedEvents {
+            events: events.into_iter(),
+            gate_at: usize::MAX,
+            probe: Rc::clone(&probe),
+        };
+        let options = crate::options::resolve_decode_options(None);
+        let mut future = Box::pin(build_value_from_async_events(source, &options));
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        for _ in 0..3 {
+            let delivered = probe.delivered.get();
+            let wakes = counter.0.load(Ordering::Relaxed);
+            assert!(future.as_mut().poll(&mut context).is_pending());
+            assert!(counter.0.load(Ordering::Relaxed) > wakes);
+            let advanced = probe.delivered.get() - delivered;
+            assert!((1..=STEPS_PER_YIELD + 1).contains(&advanced));
+            assert!(!probe.paused.get(), "the event source never yields");
+            assert!(!probe.ended.get(), "yield must precede EOF finalization");
+        }
+        let delivered = probe.delivered.get();
+        drop(future);
+        assert!(probe.dropped.get());
+        assert_eq!(probe.delivered.get(), delivered);
+        assert!(!probe.ended.get());
     }
 
     #[test]
