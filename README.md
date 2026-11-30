@@ -506,19 +506,23 @@ async fn consume(lines: impl Stream<Item = Result<String>>) -> Result<()> {
 `toon::decode::try_decode_from_async_lines(lines, options).await` builds a complete
 `JsonValue` directly from the same asynchronous source, including duplicate-object merging
 and optional safe path expansion. It retains the resulting value, without a separate event
-vector. Both async input APIs accept one UTF-8 line per item, without its newline; they
-yield cooperatively between batches, while each individual line is parsed to completion.
+vector. Both async input APIs accept one UTF-8 line per item, without its newline. Wide
+inline arrays and tabular rows yield during cell validation and event delivery, retaining
+the input line and at most one decoded cell instead of a complete row of events. Validation
+finishes before any events from that line are exposed, so malformed rows stay atomic.
 
 After input ends, retained-index finalization, safe path expansion, object-fragment merges
 within expansion, obsolete-value disposal, and final JSON conversion continue yielding in
 batches of 64 traversal steps. Dropping the future stops these traversals without polling the
 input again. Completed array items also finalize cooperatively before the next event is read,
-releasing each row's private indexes promptly. Individual keys and lines, duplicate-fragment
-merges during input, and destruction of retained state after cancellation still run to completion.
+releasing each row's private indexes promptly. Individual source polls, headers, cells, and
+keys, duplicate-fragment merges during input, and destruction of retained state after
+cancellation still run to completion.
 
 Encoding retains the normalized input value and checks array eligibility before emitting
-its header. Decoding retains open container state and the current line's events, including
-for nested objects, list arrays, and tabular arrays. A single large inline array is one line.
+its header. Decoding retains open container state, bounded structural events, and the current
+line, including for nested objects, list arrays, and tabular arrays. A single large inline
+array is one line and must still fit in memory.
 
 ---
 

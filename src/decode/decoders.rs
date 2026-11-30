@@ -1,7 +1,7 @@
 use crate::JsonStreamEvent;
 use crate::decode::parser::{
-    is_array_header_content, is_key_value_content, parse_array_header_line,
-    parse_delimited_values_iter, parse_key_token, parse_primitive_token,
+    DelimitedValuesCursor, is_array_header_content, is_key_value_content, parse_array_header_line,
+    parse_key_token, parse_primitive_token,
 };
 use crate::decode::scanner::{Depth, ParsedLine, create_scan_state};
 use crate::decode::validation::{
@@ -16,7 +16,7 @@ use std::iter::FusedIterator;
 
 /// A lazy, fallible stream of TOON decoding events.
 ///
-/// Only the current line, its events, and the open containers are retained. Input errors and
+/// Only the current line, one decoded cell, and the open containers are retained. Input errors and
 /// malformed documents are returned once, after which the iterator is exhausted. Drain the
 /// iterator to validate the complete document, including array counts and trailing input.
 pub struct DecodeStream<I: Iterator<Item = Result<String>>> {
@@ -32,6 +32,12 @@ pub(crate) enum DecodeStep {
     Finished,
 }
 
+pub(crate) enum DecodeAdvance {
+    Event(JsonStreamEvent),
+    Continue,
+    NeedsInput,
+}
+
 pub(crate) type ResultLines<I> = std::iter::Map<I, fn(String) -> Result<String>>;
 
 impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
@@ -45,13 +51,17 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
         }
     }
 
-    /// Process at most one source line, so async adapters can yield during long blank runs.
+    /// Process one source line, cell-validation step, or event. Line scanning and individual
+    /// token parsing run to completion; wide rows yield between their cells.
     pub(crate) fn step(&mut self) -> DecodeStep {
         if self.failed {
             return DecodeStep::Finished;
         }
-        if let Some(event) = self.decoder.next_event() {
-            return DecodeStep::Event(Ok(event));
+        match self.decoder.advance() {
+            Ok(DecodeAdvance::Event(event)) => return DecodeStep::Event(Ok(event)),
+            Ok(DecodeAdvance::Continue) => return DecodeStep::Continue,
+            Ok(DecodeAdvance::NeedsInput) => {}
+            Err(error) => return self.fail(error),
         }
         if self.input_finished {
             return DecodeStep::Finished;
@@ -65,13 +75,15 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
             }
         };
         if let Err(error) = result {
-            self.failed = true;
-            self.decoder.clear_events();
-            return DecodeStep::Event(Err(error));
+            return self.fail(error);
         }
-        self.decoder
-            .next_event()
-            .map_or(DecodeStep::Continue, |event| DecodeStep::Event(Ok(event)))
+        DecodeStep::Continue
+    }
+
+    fn fail(&mut self, error: ToonError) -> DecodeStep {
+        self.failed = true;
+        self.decoder.clear_events();
+        DecodeStep::Event(Err(error))
     }
 }
 
@@ -139,6 +151,75 @@ enum Frame {
     },
 }
 
+#[derive(Clone, Copy)]
+enum RowKind {
+    Inline,
+    Tabular,
+}
+
+/// Validate the whole row before exposing any events from its line, then replay its borrowed
+/// tokens one at a time. This keeps malformed-row atomicity without retaining all values.
+struct PendingRow {
+    source: String,
+    delimiter: char,
+    cursor: DelimitedValuesCursor,
+    kind: RowKind,
+    expected: usize,
+    count: usize,
+    literal_error: Option<ToonError>,
+    validated: bool,
+    field_index: usize,
+    pending_value: Option<crate::JsonPrimitive>,
+}
+
+impl PendingRow {
+    fn new(source: String, delimiter: char, kind: RowKind, expected: usize) -> Self {
+        let cursor = DelimitedValuesCursor::new(&source, delimiter);
+        Self {
+            source,
+            delimiter,
+            cursor,
+            kind,
+            expected,
+            count: 0,
+            literal_error: None,
+            validated: false,
+            field_index: 0,
+            pending_value: None,
+        }
+    }
+
+    fn validate_step(&mut self, strict: bool) -> Result<()> {
+        if let Some(token) = self.cursor.next(&self.source) {
+            self.count += 1;
+            if self.literal_error.is_none()
+                && let Err(error) = parse_primitive_token(token)
+            {
+                // Strict tables report width before malformed cells. Continue counting after
+                // the first literal error without allocating or parsing the remaining cells.
+                if strict && matches!(self.kind, RowKind::Tabular) {
+                    self.literal_error = Some(error);
+                } else {
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+
+        let item_type = match self.kind {
+            RowKind::Inline => "inline array items",
+            RowKind::Tabular => "tabular row values",
+        };
+        assert_expected_count(self.count, self.expected, item_type, strict)?;
+        if let Some(error) = self.literal_error.take() {
+            return Err(error);
+        }
+        self.cursor = DelimitedValuesCursor::new(&self.source, self.delimiter);
+        self.validated = true;
+        Ok(())
+    }
+}
+
 pub(crate) struct IncrementalDecoder {
     indent: usize,
     strict: bool,
@@ -146,6 +227,7 @@ pub(crate) struct IncrementalDecoder {
     root: RootState,
     stack: Vec<Frame>,
     events: VecDeque<JsonStreamEvent>,
+    pending_row: Option<PendingRow>,
 }
 
 impl IncrementalDecoder {
@@ -157,15 +239,67 @@ impl IncrementalDecoder {
             root: RootState::Initial,
             stack: Vec::new(),
             events: VecDeque::new(),
+            pending_row: None,
         }
     }
 
-    pub(crate) fn next_event(&mut self) -> Option<JsonStreamEvent> {
-        self.events.pop_front()
+    pub(crate) fn advance(&mut self) -> Result<DecodeAdvance> {
+        if let Some(row) = self.pending_row.as_mut()
+            && !row.validated
+        {
+            row.validate_step(self.strict)?;
+            return Ok(DecodeAdvance::Continue);
+        }
+        if let Some(event) = self.events.pop_front() {
+            return Ok(DecodeAdvance::Event(event));
+        }
+        let Some(mut row) = self.pending_row.take() else {
+            return Ok(DecodeAdvance::NeedsInput);
+        };
+        let event = match row.kind {
+            RowKind::Inline => {
+                let Some(token) = row.cursor.next(&row.source) else {
+                    return Ok(DecodeAdvance::Event(JsonStreamEvent::EndArray));
+                };
+                JsonStreamEvent::Primitive {
+                    value: parse_primitive_token(token)?,
+                }
+            }
+            RowKind::Tabular => {
+                if let Some(value) = row.pending_value.take() {
+                    JsonStreamEvent::Primitive { value }
+                } else {
+                    let Some(Frame::Array { header, .. }) = self.stack.last() else {
+                        return Err(ToonError::event_stream("Tabular row outside of array"));
+                    };
+                    let fields = header.fields.as_ref().ok_or_else(|| {
+                        ToonError::event_stream("Tabular array is missing fields")
+                    })?;
+                    let Some(field) = fields.get(row.field_index) else {
+                        return Ok(DecodeAdvance::Event(JsonStreamEvent::EndObject));
+                    };
+                    row.pending_value = Some(
+                        row.cursor
+                            .next(&row.source)
+                            .map(parse_primitive_token)
+                            .transpose()?
+                            .unwrap_or(crate::StringOrNumberOrBoolOrNull::Null),
+                    );
+                    row.field_index += 1;
+                    JsonStreamEvent::Key {
+                        key: field.name.clone(),
+                        was_quoted: field.was_quoted,
+                    }
+                }
+            }
+        };
+        self.pending_row = Some(row);
+        Ok(DecodeAdvance::Event(event))
     }
 
     pub(crate) fn clear_events(&mut self) {
         self.events.clear();
+        self.pending_row = None;
     }
 
     pub(crate) fn push_line(&mut self, raw: &str) -> Result<()> {
@@ -270,15 +404,12 @@ impl IncrementalDecoder {
             length: header.length,
         });
         if let Some(values) = parsed.inline_values {
-            let mut count = 0;
-            for token in parse_delimited_values_iter(values, header.delimiter) {
-                self.events.push_back(JsonStreamEvent::Primitive {
-                    value: parse_primitive_token(token)?,
-                });
-                count += 1;
-            }
-            assert_expected_count(count, header.length, "inline array items", self.strict)?;
-            self.events.push_back(JsonStreamEvent::EndArray);
+            self.pending_row = Some(PendingRow::new(
+                values.to_owned(),
+                header.delimiter,
+                RowKind::Inline,
+                header.length,
+            ));
             if self.stack.is_empty() {
                 self.root = RootState::Complete;
             }
@@ -415,35 +546,13 @@ impl IncrementalDecoder {
             .fields
             .as_ref()
             .ok_or_else(|| ToonError::event_stream("Tabular array is missing fields"))?;
-        let mut tokens = parse_delimited_values_iter(&line.content, header.delimiter);
-        if self.strict {
-            // Tabular count errors precede malformed literals. Count borrowed tokens without
-            // allocating strings, then parse each cell directly into its final event.
-            assert_expected_count(
-                tokens.clone().count(),
-                fields.len(),
-                "tabular row values",
-                true,
-            )?;
-        }
         self.events.push_back(JsonStreamEvent::StartObject);
-        for field in fields {
-            let value = tokens
-                .next()
-                .map(parse_primitive_token)
-                .transpose()?
-                .unwrap_or(crate::StringOrNumberOrBoolOrNull::Null);
-            self.events.push_back(JsonStreamEvent::Key {
-                key: field.name.clone(),
-                was_quoted: field.was_quoted,
-            });
-            self.events.push_back(JsonStreamEvent::Primitive { value });
-        }
-        // Lenient mode discards surplus cells, but still rejects malformed literals in them.
-        for token in tokens {
-            parse_primitive_token(token)?;
-        }
-        self.events.push_back(JsonStreamEvent::EndObject);
+        self.pending_row = Some(PendingRow::new(
+            line.content.clone(),
+            header.delimiter,
+            RowKind::Tabular,
+            fields.len(),
+        ));
         Ok(())
     }
 
@@ -662,6 +771,300 @@ mod tests {
         assert_eq!(events.next().unwrap().unwrap(), JsonStreamEvent::EndObject);
         assert_eq!(events.next().unwrap().unwrap(), JsonStreamEvent::EndArray);
         assert!(events.next().is_none());
+    }
+
+    #[test]
+    fn wide_rows_validate_cooperatively_and_deliver_without_prefetching() {
+        const CELLS: u32 = 512;
+        let values = (0..CELLS)
+            .map(|position| position.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let fields = (0..CELLS)
+            .map(|position| format!("f{position}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for tabular in [false, true] {
+            let input = if tabular {
+                format!("[1]{{{fields}}}:\n  {values}")
+            } else {
+                format!("[{CELLS}]: {values}")
+            };
+            let reads = Cell::new(0);
+            let lines = input
+                .lines()
+                .map(|line| {
+                    reads.set(reads.get() + 1);
+                    line.to_string()
+                })
+                .chain(std::iter::from_fn(|| {
+                    panic!("row delivery must not read the following source item")
+                }));
+            let mut events = decode_stream_iter(lines, None);
+            if tabular {
+                assert_eq!(
+                    events.next().unwrap().unwrap(),
+                    JsonStreamEvent::StartArray { length: 1 }
+                );
+            }
+
+            let mut validation_steps = 0;
+            let first = loop {
+                let step = events.step();
+                assert!(
+                    events.decoder.events.len() <= 1,
+                    "a wide row must not queue its decoded cells"
+                );
+                match step {
+                    DecodeStep::Continue => validation_steps += 1,
+                    DecodeStep::Event(event) => break event.unwrap(),
+                    DecodeStep::Finished => panic!("row ended without events"),
+                }
+            };
+            assert!(validation_steps >= usize::try_from(CELLS).unwrap());
+            assert_eq!(
+                first,
+                if tabular {
+                    JsonStreamEvent::StartObject
+                } else {
+                    JsonStreamEvent::StartArray {
+                        length: usize::try_from(CELLS).unwrap(),
+                    }
+                }
+            );
+            let expected_reads = if tabular { 2 } else { 1 };
+            assert_eq!(reads.get(), expected_reads);
+            for position in 0..CELLS {
+                if tabular {
+                    assert_eq!(
+                        events.next().unwrap().unwrap(),
+                        JsonStreamEvent::Key {
+                            key: format!("f{position}"),
+                            was_quoted: false,
+                        }
+                    );
+                }
+                assert_eq!(
+                    events.next().unwrap().unwrap(),
+                    JsonStreamEvent::Primitive {
+                        value: StringOrNumberOrBoolOrNull::Number(f64::from(position)),
+                    }
+                );
+                assert!(events.decoder.events.is_empty());
+                assert_eq!(reads.get(), expected_reads);
+            }
+            assert_eq!(
+                events.next().unwrap().unwrap(),
+                if tabular {
+                    JsonStreamEvent::EndObject
+                } else {
+                    JsonStreamEvent::EndArray
+                }
+            );
+            drop(events);
+            assert_eq!(reads.get(), expected_reads);
+        }
+    }
+
+    #[test]
+    fn deferred_row_errors_preserve_atomicity_and_error_precedence() {
+        const CELLS: usize = 512;
+        let values = format!("{}\"\\q\"", "0,".repeat(CELLS));
+        let fields = (0..=CELLS)
+            .map(|position| format!("f{position}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for (input, strict, prefix_count, expected) in [
+            (
+                format!("[1]: {values}"),
+                true,
+                0,
+                "Invalid escape sequence: \\q",
+            ),
+            (
+                format!("items[1]: {values}"),
+                false,
+                0,
+                "Invalid escape sequence: \\q",
+            ),
+            (
+                format!("[1]:\n  - items[1]: {values}"),
+                true,
+                1,
+                "Invalid escape sequence: \\q",
+            ),
+            (
+                format!("root:\n  a: 1\nitems[1]: {values}"),
+                true,
+                5,
+                "Invalid escape sequence: \\q",
+            ),
+            (
+                format!("[1]{{id}}:\n  {values}"),
+                true,
+                1,
+                "Expected 1 tabular row values, but got 513",
+            ),
+            (
+                format!("[1]{{{fields}}}:\n  {values}"),
+                true,
+                1,
+                "Invalid escape sequence: \\q",
+            ),
+            (
+                format!("[1]{{id}}:\n  {values}"),
+                false,
+                1,
+                "Invalid escape sequence: \\q",
+            ),
+        ] {
+            let reads = Cell::new(0);
+            let lines = input
+                .lines()
+                .map(|line| {
+                    reads.set(reads.get() + 1);
+                    line.to_string()
+                })
+                .chain(std::iter::from_fn(|| {
+                    panic!("malformed row consumed its source tail")
+                }));
+            let mut events = decode_stream_iter(
+                lines,
+                Some(DecodeStreamOptions {
+                    strict: Some(strict),
+                    ..Default::default()
+                }),
+            );
+            let mut delivered = 0;
+            let mut validation_steps = 0;
+            let error = loop {
+                match events.step() {
+                    DecodeStep::Continue => validation_steps += 1,
+                    DecodeStep::Event(Ok(_)) => delivered += 1,
+                    DecodeStep::Event(Err(error)) => break error,
+                    DecodeStep::Finished => panic!("invalid row was accepted"),
+                }
+            };
+            assert_eq!(error.to_string(), expected, "{input:?}, strict={strict}");
+            assert_eq!(delivered, prefix_count, "partial row events escaped");
+            assert!(validation_steps >= CELLS);
+            assert_eq!(reads.get(), input.lines().count());
+            assert!(events.next().is_none());
+            assert!(events.next().is_none());
+        }
+    }
+
+    #[test]
+    fn deferred_rows_preserve_quoted_delimiters_and_lenient_cell_rules() {
+        for delimiter in [',', '|', '\t'] {
+            let suffix = if delimiter == ',' {
+                String::new()
+            } else {
+                delimiter.to_string()
+            };
+            let text = format!("α{delimiter}β");
+            let header = format!("[1{suffix}]{{\"literal.key\"{delimiter}text{delimiter}tail}}:");
+            for (payload, strict, tail) in [
+                (
+                    format!("{delimiter}\"{text}\"{delimiter}"),
+                    true,
+                    StringOrNumberOrBoolOrNull::String(String::new()),
+                ),
+                (
+                    format!("{delimiter}\"{text}\""),
+                    false,
+                    StringOrNumberOrBoolOrNull::Null,
+                ),
+                (
+                    format!("{delimiter}\"{text}\"{delimiter}{delimiter}ignored"),
+                    false,
+                    StringOrNumberOrBoolOrNull::String(String::new()),
+                ),
+            ] {
+                let input = format!("{header}\n  {payload}");
+                assert_eq!(
+                    decode_stream_sync(
+                        input.lines().map(str::to_owned),
+                        Some(DecodeStreamOptions {
+                            strict: Some(strict),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap(),
+                    [
+                        JsonStreamEvent::StartArray { length: 1 },
+                        JsonStreamEvent::StartObject,
+                        JsonStreamEvent::Key {
+                            key: "literal.key".to_string(),
+                            was_quoted: true,
+                        },
+                        JsonStreamEvent::Primitive {
+                            value: StringOrNumberOrBoolOrNull::String(String::new()),
+                        },
+                        JsonStreamEvent::Key {
+                            key: "text".to_string(),
+                            was_quoted: false,
+                        },
+                        JsonStreamEvent::Primitive {
+                            value: StringOrNumberOrBoolOrNull::String(text.clone()),
+                        },
+                        JsonStreamEvent::Key {
+                            key: "tail".to_string(),
+                            was_quoted: false,
+                        },
+                        JsonStreamEvent::Primitive { value: tail },
+                        JsonStreamEvent::EndObject,
+                        JsonStreamEvent::EndArray,
+                    ],
+                    "{input:?}, strict={strict}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_rows_finish_before_reader_errors_and_do_not_repoll_eof() {
+        for input in ["[2]: 1,2", "[1]{a,b}:\n  1,2"] {
+            for fail_at_end in [false, true] {
+                let mut lines = input.lines();
+                let ended = Cell::new(false);
+                let polls = Cell::new(0);
+                let source = std::iter::from_fn(|| {
+                    assert!(!ended.get(), "source polled after its terminal result");
+                    polls.set(polls.get() + 1);
+                    if let Some(line) = lines.next() {
+                        Some(Ok(line.to_string()))
+                    } else {
+                        ended.set(true);
+                        fail_at_end.then(|| {
+                            Err(ToonError::stdin_read(std::io::Error::other("reader tail")))
+                        })
+                    }
+                });
+                let mut events = decode_stream_from_lines(source, None);
+                let mut delivered = Vec::new();
+                let error = loop {
+                    match events.next() {
+                        Some(Ok(event)) => delivered.push(event),
+                        Some(Err(error)) => break Some(error),
+                        None => break None,
+                    }
+                };
+                let mut expected = decode(input);
+                if fail_at_end && input.contains('\n') {
+                    // Closing a block array requires EOF; a source error must not invent it.
+                    assert_eq!(expected.pop(), Some(JsonStreamEvent::EndArray));
+                }
+                assert_eq!(delivered, expected);
+                assert_eq!(
+                    error.map(|error| error.to_string()),
+                    fail_at_end.then(|| "Failed to read stdin: reader tail".to_string())
+                );
+                assert_eq!(polls.get(), input.lines().count() + 1);
+                assert!(events.next().is_none());
+                assert!(events.next().is_none());
+            }
+        }
     }
 
     #[test]

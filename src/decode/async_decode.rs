@@ -23,14 +23,16 @@
 //! ```
 
 use crate::JsonStreamEvent;
-use crate::decode::decoders::{DecodeStep, DecodeStream, IncrementalDecoder, ResultLines};
+use crate::decode::decoders::{
+    DecodeAdvance, DecodeStep, DecodeStream, IncrementalDecoder, ResultLines,
+};
 use crate::error::Result;
 use crate::options::DecodeStreamOptions;
 use asupersync::stream::{Stream, StreamExt};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// Bound both event delivery and blank-line scans between scheduler handoffs.
+/// Bound event delivery, row validation, and blank-line scans between scheduler handoffs.
 const STEPS_PER_YIELD: usize = 64;
 
 /// Async stream that yields `JsonStreamEvent` items from TOON input lines.
@@ -103,9 +105,9 @@ impl<I: Iterator<Item = String>> Stream for AsyncDecodeStream<I> {
 /// yielded once, then the stream stays exhausted. Drain the stream to validate counts and
 /// trailing input; dropping it stops polling the source immediately.
 ///
-/// Input processing and event delivery yield cooperatively between bounded batches. A single
-/// source poll or line parse still runs to completion, so the source must be nonblocking and
-/// each input line must fit in memory.
+/// Row validation and event delivery yield cooperatively between bounded batches of cells.
+/// A source poll, header scan, or individual cell parse still runs to completion, so the
+/// source must be nonblocking and each input line must fit in memory.
 ///
 /// ```
 /// use asupersync::stream::{Stream, StreamExt};
@@ -161,8 +163,15 @@ impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeLineStream<S> {
                 return Poll::Pending;
             }
             this.steps += 1;
-            if let Some(event) = this.decoder.next_event() {
-                return Poll::Ready(Some(Ok(event)));
+            match this.decoder.advance() {
+                Ok(DecodeAdvance::Event(event)) => return Poll::Ready(Some(Ok(event))),
+                Ok(DecodeAdvance::Continue) => continue,
+                Ok(DecodeAdvance::NeedsInput) => {}
+                Err(error) => {
+                    this.finished = true;
+                    this.decoder.clear_events();
+                    return Poll::Ready(Some(Err(error)));
+                }
             }
             if this.input_finished {
                 this.finished = true;
@@ -228,8 +237,9 @@ pub async fn decode_stream_async(
 /// Try to decode a TOON string asynchronously.
 ///
 /// Completed array items, private-index finalization, safe path expansion, and JSON
-/// conversion yield between bounded batches of tree entries. Individual input lines and
-/// keys, and duplicate-fragment merges during input, still run to completion.
+/// conversion yield between bounded batches of tree entries. Wide rows also yield during
+/// validation and event delivery. Individual headers, cells, keys, and duplicate-fragment
+/// merges during input still run to completion.
 /// Cancelling stops traversal and input polling; destruction of retained state is synchronous.
 ///
 /// # Errors
@@ -420,6 +430,177 @@ mod tests {
     impl Wake for WakeCounter {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn assert_wide_validation<S: Stream<Item = Result<JsonStreamEvent>> + Unpin>(
+        mut stream: S,
+        input_reads: impl Fn() -> usize,
+        tabular: bool,
+        cancel: bool,
+    ) {
+        let count = STEPS_PER_YIELD * 8;
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        if tabular {
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut context),
+                Poll::Ready(Some(Ok(JsonStreamEvent::StartArray { length: 1 })))
+            ));
+        }
+        let row_reads = if tabular { 2 } else { 1 };
+        for handoff in 1..=3 {
+            assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+            assert_eq!(input_reads(), row_reads);
+            assert_eq!(counter.0.load(Ordering::Relaxed), handoff);
+        }
+        if cancel {
+            drop(stream);
+            assert_eq!(input_reads(), row_reads);
+            return;
+        }
+
+        let mut expected = vec![if tabular {
+            JsonStreamEvent::StartObject
+        } else {
+            JsonStreamEvent::StartArray { length: count }
+        }];
+        for position in 0..count {
+            if tabular {
+                expected.push(JsonStreamEvent::Key {
+                    key: format!("field{position}"),
+                    was_quoted: false,
+                });
+            }
+            expected.push(JsonStreamEvent::Primitive {
+                value: crate::JsonPrimitive::Number(1.0),
+            });
+        }
+        if tabular {
+            expected.push(JsonStreamEvent::EndObject);
+        }
+        expected.push(JsonStreamEvent::EndArray);
+        assert_eq!(collect_stream(stream).unwrap(), expected);
+        assert_eq!(input_reads(), row_reads + 1);
+    }
+
+    #[test]
+    fn wide_rows_yield_during_validation_without_reading_ahead() {
+        let count = STEPS_PER_YIELD * 8;
+        let cells = std::iter::repeat_n("1", count).collect::<Vec<_>>().join(",");
+        let fields = (0..count)
+            .map(|position| format!("field{position}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for tabular in [false, true] {
+            let input = if tabular {
+                format!("[1]{{{fields}}}:\n  {cells}")
+            } else {
+                format!("[{count}]: {cells}")
+            };
+            for cancel in [false, true] {
+                let reads = Cell::new(0);
+                let mut lines = input.lines();
+                let lines = std::iter::from_fn(|| {
+                    reads.set(reads.get() + 1);
+                    lines.next().map(str::to_owned)
+                });
+                assert_wide_validation(
+                    AsyncDecodeStream::new(lines, None),
+                    || reads.get(),
+                    tabular,
+                    cancel,
+                );
+
+                let (source, probe) =
+                    TestLineSource::new(input.lines().map(|line| Ok(line.to_string())), false);
+                assert_wide_validation(
+                    AsyncDecodeLineStream::new(source, None),
+                    || probe.advances.get(),
+                    tabular,
+                    cancel,
+                );
+                assert!(probe.dropped.get());
+            }
+        }
+    }
+
+    fn assert_atomic_wide_row_failure<S: Stream<Item = Result<JsonStreamEvent>> + Unpin>(
+        mut stream: S,
+        input_reads: impl Fn() -> usize,
+        tabular: bool,
+    ) {
+        let mut context = Context::from_waker(Waker::noop());
+        if tabular {
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut context),
+                Poll::Ready(Some(Ok(JsonStreamEvent::StartArray { length: 1 })))
+            ));
+        }
+        let mut handoffs = 0;
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Pending => handoffs += 1,
+                Poll::Ready(Some(Err(error))) => {
+                    assert_eq!(
+                        error.to_string(),
+                        "Unterminated string: missing closing quote"
+                    );
+                    break;
+                }
+                event => panic!("malformed row emitted a partial event: {event:?}"),
+            }
+        }
+        assert!(handoffs > 0, "validation must yield before the late error");
+        for _ in 0..STEPS_PER_YIELD * 2 {
+            assert!(matches!(
+                Pin::new(&mut stream).poll_next(&mut context),
+                Poll::Ready(None)
+            ));
+        }
+        assert_eq!(input_reads(), if tabular { 2 } else { 1 });
+    }
+
+    #[test]
+    fn wide_row_errors_remain_atomic_and_fused_in_both_async_adapters() {
+        let count = STEPS_PER_YIELD * 4;
+        let cells = format!("{}\"unterminated", "1,".repeat(count));
+        let fields = (0..=count)
+            .map(|position| format!("field{position}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for tabular in [false, true] {
+            let input = if tabular {
+                format!("[1]{{{fields}}}:\n  {cells}")
+            } else {
+                format!("[{}]: {cells}", count + 1)
+            };
+            let reads = Cell::new(0);
+            let lines = input
+                .lines()
+                .map(|line| {
+                    reads.set(reads.get() + 1);
+                    line.to_string()
+                })
+                .chain(std::iter::from_fn(|| panic!("read after a malformed row")));
+            assert_atomic_wide_row_failure(
+                AsyncDecodeStream::new(lines, None),
+                || reads.get(),
+                tabular,
+            );
+
+            let lines = input
+                .lines()
+                .map(|line| Ok(line.to_string()))
+                .chain(std::iter::from_fn(|| panic!("read after a malformed row")));
+            let (source, probe) = TestLineSource::new(lines, false);
+            assert_atomic_wide_row_failure(
+                AsyncDecodeLineStream::new(source, None),
+                || probe.advances.get(),
+                tabular,
+            );
+            assert!(probe.dropped.get());
         }
     }
 
@@ -911,18 +1092,38 @@ mod tests {
         let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&counter));
         let mut context = Context::from_waker(&waker);
+        let mut validation_handoffs = 0;
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Pending => validation_handoffs += 1,
+                Poll::Ready(Some(Ok(JsonStreamEvent::StartArray { length }))) => {
+                    assert_eq!(length, STEPS_PER_YIELD * 4);
+                    break;
+                }
+                event => panic!("unexpected event before row validation: {event:?}"),
+            }
+            assert_eq!(probe.advances.get(), 1);
+        }
+        assert!(validation_handoffs > 0);
+        assert_eq!(counter.0.load(Ordering::Relaxed), validation_handoffs);
         let mut emitted = 0;
-        while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut stream).poll_next(&mut context) {
-            emitted += 1;
-            assert!(emitted < STEPS_PER_YIELD);
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Ready(Some(Ok(JsonStreamEvent::Primitive { .. }))) => {
+                    emitted += 1;
+                    assert!(emitted < STEPS_PER_YIELD);
+                }
+                Poll::Pending => break,
+                event => panic!("unexpected event during row delivery: {event:?}"),
+            }
         }
         assert!(emitted > 0);
         assert_eq!(
             probe.advances.get(),
             1,
-            "queued events cannot pull more input"
+            "pending row events cannot pull more input"
         );
-        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(counter.0.load(Ordering::Relaxed), validation_handoffs + 1);
     }
 
     #[test]

@@ -249,15 +249,29 @@ fn skip_whitespace(content: &str, from: usize) -> usize {
 /// quotes are skipped without allocating a token buffer or reserving space for false fields.
 #[derive(Debug, Clone)]
 pub struct DelimitedValues<'a> {
-    remaining: Option<&'a str>,
+    input: &'a str,
+    cursor: DelimitedValuesCursor,
+}
+
+/// Input-independent cursor shared by borrowed tokens and owned, resumable decoder rows.
+/// Every call must use the same input string used to construct the cursor.
+#[derive(Debug, Clone)]
+pub(crate) struct DelimitedValuesCursor {
+    remaining: Option<usize>,
     delimiter: char,
 }
 
-impl<'a> Iterator for DelimitedValues<'a> {
-    type Item = &'a str;
+impl DelimitedValuesCursor {
+    pub(crate) const fn new(input: &str, delimiter: char) -> Self {
+        Self {
+            remaining: if input.is_empty() { None } else { Some(0) },
+            delimiter,
+        }
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let input = self.remaining.take()?;
+    pub(crate) fn next<'a>(&mut self, source: &'a str) -> Option<&'a str> {
+        let start = self.remaining.take()?;
+        let input = &source[start..];
         let mut in_quotes = false;
         let mut chars = input.char_indices();
         while let Some((index, ch)) = chars.next() {
@@ -267,19 +281,31 @@ impl<'a> Iterator for DelimitedValues<'a> {
                 in_quotes = !in_quotes;
             } else if ch == self.delimiter && !in_quotes {
                 // Keep even an empty remainder so a trailing delimiter yields an empty token.
-                self.remaining = Some(&input[index + ch.len_utf8()..]);
+                self.remaining = Some(start + index + ch.len_utf8());
                 return Some(input[..index].trim());
             }
         }
         Some(input.trim())
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
+    const fn size_hint(&self) -> (usize, Option<usize>) {
         if self.remaining.is_some() {
             (1, None)
         } else {
             (0, Some(0))
         }
+    }
+}
+
+impl<'a> Iterator for DelimitedValues<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.cursor.next(self.input)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.cursor.size_hint()
     }
 }
 
@@ -292,8 +318,8 @@ impl FusedIterator for DelimitedValues<'_> {}
 #[must_use]
 pub const fn parse_delimited_values_iter(input: &str, delimiter: char) -> DelimitedValues<'_> {
     DelimitedValues {
-        remaining: if input.is_empty() { None } else { Some(input) },
-        delimiter,
+        input,
+        cursor: DelimitedValuesCursor::new(input, delimiter),
     }
 }
 
@@ -505,6 +531,25 @@ mod tests {
             parse_primitive_token(tokens[1]).unwrap_err().to_string(),
             "Unterminated string: missing closing quote"
         );
+    }
+
+    #[test]
+    fn cloned_token_iterators_resume_independently_and_stay_fused() {
+        for delimiter in [',', '|', '\t', '💠'] {
+            let quoted = format!(r#""β{delimiter}\"γ""#);
+            let input = format!("α{delimiter}{quoted}{delimiter}{delimiter}");
+            let mut original = parse_delimited_values_iter(&input, delimiter);
+            assert_eq!(original.next(), Some("α"));
+            let mut cloned = original.clone();
+            assert_eq!(original.next(), Some(quoted.as_str()));
+            assert_eq!(cloned.by_ref().collect::<Vec<_>>(), [quoted.as_str(), "", ""]);
+            assert_eq!(original.by_ref().collect::<Vec<_>>(), ["", ""]);
+            for mut tokens in [original, cloned] {
+                assert_eq!(tokens.size_hint(), (0, Some(0)));
+                assert_eq!(tokens.next(), None);
+                assert_eq!(tokens.clone().next(), None);
+            }
+        }
     }
 
     #[test]
