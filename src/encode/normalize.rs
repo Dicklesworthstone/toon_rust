@@ -52,7 +52,7 @@ pub(crate) fn validate_nesting_depth(value: &JsonValue, ancestor_depth: usize) -
 
 /// Dispose of an invalid owned tree without recursively dropping its descendants.
 /// Returning an error alone would still overflow the stack for deeply nested inputs.
-fn discard_value(value: JsonValue) {
+pub(crate) fn discard_value(value: JsonValue) {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         match value {

@@ -88,7 +88,7 @@ pub fn try_resolve_encode_options(options: Option<EncodeOptions>) -> Result<Reso
 }
 
 impl ResolvedEncodeOptions {
-    /// Check options before converting input or invoking a replacer.
+    /// Check structural encoding options before normalization or invoking a replacer.
     ///
     /// # Errors
     ///

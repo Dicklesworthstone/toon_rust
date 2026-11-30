@@ -405,13 +405,17 @@ let options = EncodeOptions {
 
 When encoding options come from a caller or configuration, use `try_encode`,
 `try_encode_lines`, or `try_encode_lines_iter`. They return an error for zero indentation
-or a delimiter other than comma, tab, or pipe, before converting input or running a replacer.
+or a delimiter other than comma, tab, or pipe, before normalization or running a replacer.
 `try_encode_stream_events` provides the same validation for structural events. The matching
 functions without `try_` panic on invalid options, just like the non-fallible decode helpers;
 valid options produce the same output through either API.
 
 Checked encoders also reject input and replacer-generated trees deeper than the decoder's
-127-container nesting limit. Rejected owned trees are discarded without recursive teardown.
+127-container nesting limit. Input conversion runs immediately, even when options are invalid,
+so owned `JsonValue` and `serde_json::Value` inputs can be discarded without recursive teardown.
+Option errors take precedence over excessive input nesting, and invalid options never invoke
+the replacer. Custom `Into<JsonValue>` implementations are responsible for their own conversion
+behavior.
 Safe path expansion checks that same limit before constructing expanded objects, including
 depth accumulated across several nested dotted keys.
 
@@ -472,6 +476,13 @@ collect their results. With `--features async-stream`, `AsyncEncodeStream` and
 `AsyncDecodeStream` expose incremental streams with cooperative scheduler handoffs, using the
 same encoding and decoding engines as the synchronous APIs. Their inputs are synchronous
 values or line iterators; they do not turn blocking input reads into asynchronous I/O.
+
+Async encoding convenience functions convert input to `JsonValue` when called. Option and
+depth checks, normalization, any replacer, and output generation run when the returned future
+is polled, with cooperative scheduler handoffs during collection. Dropping it before its
+first poll safely discards converted input, including trees beyond the supported depth.
+Checked futures return preparation errors; the matching functions without `try_` panic on
+those errors when polled.
 
 For a nonblocking source implementing `asupersync::stream::Stream<Item = Result<String>>`,
 use `toon::decode::AsyncDecodeLineStream`. It waits for input readiness, emits each line's

@@ -15,10 +15,10 @@ pub use async_encode::{
     encode_lines_async,
 };
 
-use crate::encode::normalize::try_normalize_json_value;
+use crate::encode::normalize::{discard_value, try_normalize_json_value};
 use crate::encode::replacer::try_apply_replacer;
 use crate::error::Result;
-use crate::options::{EncodeOptions, try_resolve_encode_options};
+use crate::options::{EncodeOptions, ResolvedEncodeOptions, try_resolve_encode_options};
 use crate::shared::validation::is_valid_unquoted_key;
 use crate::{JsonStreamEvent, JsonValue};
 use std::iter::FusedIterator;
@@ -35,11 +35,14 @@ pub fn encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> St
 
 /// Encode a JSON value to TOON, rejecting options that would corrupt its structure.
 ///
+/// Input conversion runs even when options are invalid, so rejected owned trees can
+/// be discarded without recursive teardown. See [`try_encode_lines_iter`].
+///
 /// # Errors
 ///
-/// Returns an error for zero indentation or an unsupported delimiter, before converting
-/// input or calling the optional replacer. Also rejects input or replacement values that
-/// exceed the decoder's supported nesting depth.
+/// Returns an error for zero indentation or an unsupported delimiter before normalization
+/// or calling the optional replacer. Option errors take precedence over excessive input
+/// nesting. Also rejects input or replacement values beyond the decoder's nesting limit.
 pub fn try_encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<String> {
     let mut output = String::new();
     for (index, line) in try_encode_lines_iter(input, options)?.enumerate() {
@@ -62,6 +65,8 @@ pub fn encode_lines(input: impl Into<JsonValue>, options: Option<EncodeOptions>)
 }
 
 /// Encode a JSON value to TOON lines with validated options.
+///
+/// Converts input before validating options, as described by [`try_encode_lines_iter`].
 ///
 /// # Errors
 ///
@@ -93,8 +98,11 @@ pub fn encode_lines_iter(
 
 /// Validate options and prepare an incremental TOON line encoder.
 ///
-/// Options are checked before input conversion, normalization, or replacer calls. Once
-/// constructed, the iterator formats each output line on demand without buffering the document.
+/// Input conversion runs first, including for invalid options. Built-in owned input types
+/// can then be discarded without recursive teardown if options or nesting are rejected.
+/// Options are checked before normalization or replacer calls, and option errors take
+/// precedence over excessive input nesting. Once constructed, the iterator formats each
+/// output line on demand without buffering the document.
 ///
 /// # Errors
 ///
@@ -104,14 +112,8 @@ pub fn try_encode_lines_iter(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<EncodeLines> {
-    let resolved = try_resolve_encode_options(options)?;
-    let normalized = try_normalize_json_value(input.into(), 0)?;
-    let replaced = if let Some(replacer) = &resolved.replacer {
-        try_apply_replacer(&normalized, replacer)?
-    } else {
-        normalized
-    };
-    Ok(EncodeLines::new(replaced, resolved))
+    let (value, resolved) = prepare_input(input, options)?;
+    Ok(EncodeLines::new(value, resolved))
 }
 
 /// Encode the normalized, replaced JSON input into structural events.
@@ -135,9 +137,11 @@ pub fn encode_stream_events(
 
 /// Encode normalized JSON into structural events with validated options.
 ///
+/// Converts input before validating options, as described by [`try_encode_lines_iter`].
+///
 /// # Errors
 ///
-/// Returns an error for zero indentation or an unsupported delimiter, before input conversion
+/// Returns an error for zero indentation or an unsupported delimiter before normalization
 /// or replacer calls. Also rejects input or replacement values that exceed the decoder's
 /// supported nesting depth. Event order and semantics match [`encode_stream_events`].
 pub fn try_encode_stream_events(
@@ -184,23 +188,43 @@ pub fn encode_stream_events_iter(
 ///
 /// Validation, normalization, and replacement finish before returning. Event generation
 /// then retains only the unconsumed input and a traversal stack proportional to nesting.
+/// Input conversion precedes option validation, as described by [`try_encode_lines_iter`].
 ///
 /// # Errors
 ///
-/// Returns an error for invalid options before converting input or invoking a replacer.
+/// Returns an error for invalid options before normalization or invoking a replacer.
 /// Also rejects input or replacement values beyond the decoder's nesting limit.
 pub fn try_encode_stream_events_iter(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
 ) -> Result<EncodeEvents> {
-    let resolved = try_resolve_encode_options(options)?;
-    let normalized = try_normalize_json_value(input.into(), 0)?;
+    let (value, _) = prepare_input(input, options)?;
+    Ok(EncodeEvents::new(value))
+}
+
+/// Own the core model before any fallible step, so rejecting options cannot recursively
+/// drop a raw deeply nested input before the nesting guard runs. Built-in conversions and
+/// rejected-tree disposal are iterative; custom `Into` implementations remain responsible
+/// for their own behavior.
+fn prepare_input(
+    input: impl Into<JsonValue>,
+    options: Option<EncodeOptions>,
+) -> Result<(JsonValue, ResolvedEncodeOptions)> {
+    let input = input.into();
+    let resolved = match try_resolve_encode_options(options) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            discard_value(input);
+            return Err(error);
+        }
+    };
+    let normalized = try_normalize_json_value(input, 0)?;
     let replaced = if let Some(replacer) = &resolved.replacer {
         try_apply_replacer(&normalized, replacer)?
     } else {
         normalized
     };
-    Ok(EncodeEvents::new(replaced))
+    Ok((replaced, resolved))
 }
 
 /// An owned iterator that emits one structural JSON event at a time.
@@ -337,6 +361,116 @@ mod tests {
         value
     }
 
+    // Keep stack-overflow regressions in subprocesses: an accidental recursive drop aborts
+    // the process instead of unwinding, and must not terminate the rest of the test suite.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn assert_in_subprocess(test_name: &str, check: impl FnOnce() + Send + 'static) {
+        const CHILD_TEST: &str = "TOON_ENCODER_DEEP_INPUT_TEST";
+        let completed = format!("deep-input subprocess completed: {test_name}");
+        if std::env::var(CHILD_TEST).ok().as_deref() == Some(test_name) {
+            std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(check)
+                .unwrap()
+                .join()
+                .unwrap();
+            println!("{completed}");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test_name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{test_name} failed with {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&completed));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn deep_json_input() -> JsonValue {
+        JsonValue::Object(vec![
+            ("arrays".into(), nested_value(20_000, NestedShape::Arrays)),
+            ("objects".into(), nested_value(20_000, NestedShape::Objects)),
+        ])
+    }
+
+    #[cfg(all(feature = "serde", not(target_family = "wasm")))]
+    pub(super) fn deep_serde_input() -> serde_json::Value {
+        let mut arrays = serde_json::Value::Bool(true);
+        let mut objects = serde_json::Value::Bool(false);
+        for _ in 0..20_000 {
+            arrays = serde_json::Value::Array(vec![arrays]);
+            let mut entries = serde_json::Map::new();
+            entries.insert("child".into(), objects);
+            objects = serde_json::Value::Object(entries);
+        }
+        let mut entries = serde_json::Map::new();
+        entries.insert("arrays".into(), arrays);
+        entries.insert("objects".into(), objects);
+        serde_json::Value::Object(entries)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn assert_deep_invalid_option_errors<T: Into<JsonValue>>(make_input: impl Fn() -> T) {
+        for (mut options, expected) in [
+            (
+                EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                },
+                "Indentation size must be at least 1 when encoding TOON",
+            ),
+            (
+                EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                },
+                "Invalid delimiter ';'. Valid delimiters are: comma (,), tab (\\t), pipe (|)",
+            ),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = Arc::clone(&calls);
+            options.replacer = Some(Arc::new(move |_, value, _| {
+                called.fetch_add(1, Ordering::Relaxed);
+                Some(value.clone())
+            }));
+            for result in [
+                try_encode(make_input(), Some(options.clone())).map(|_| ()),
+                try_encode_lines(make_input(), Some(options.clone())).map(|_| ()),
+                try_encode_lines_iter(make_input(), Some(options.clone())).map(|_| ()),
+                try_encode_stream_events(make_input(), Some(options.clone())).map(|_| ()),
+                try_encode_stream_events_iter(make_input(), Some(options.clone())).map(|_| ()),
+            ] {
+                assert_eq!(result.unwrap_err().to_string(), expected);
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn deep_json_values_with_invalid_options_do_not_abort() {
+        assert_in_subprocess(
+            "encode::tests::deep_json_values_with_invalid_options_do_not_abort",
+            || assert_deep_invalid_option_errors(deep_json_input),
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "serde", not(target_family = "wasm")))]
+    fn deep_serde_values_with_invalid_options_do_not_abort() {
+        assert_in_subprocess(
+            "encode::tests::deep_serde_values_with_invalid_options_do_not_abort",
+            || assert_deep_invalid_option_errors(deep_serde_input),
+        );
+    }
+
     #[test]
     fn checked_encoders_share_the_decoder_nesting_limit() {
         for shape in [
@@ -432,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_options_are_rejected_before_conversion_or_replacer() {
+    fn invalid_options_convert_input_once_without_calling_replacer() {
         struct CountedInput(Arc<AtomicUsize>);
 
         impl From<CountedInput> for JsonValue {
@@ -489,7 +623,7 @@ mod tests {
             .is_err()
         );
         assert!(try_encode(JsonValue::from("value"), Some(options)).is_err());
-        assert_eq!(conversions.load(Ordering::Relaxed), 0);
+        assert_eq!(conversions.load(Ordering::Relaxed), 5);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 

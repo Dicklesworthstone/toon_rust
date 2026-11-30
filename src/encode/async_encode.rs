@@ -5,6 +5,12 @@
 //! - Cancellation by dropping the stream
 //! - Stream-based API for encoding large JSON values
 //!
+//! Stream constructors convert and prepare input immediately. Convenience functions convert
+//! input when called, then defer option and nesting checks, normalization, and the optional
+//! replacer until the returned future is polled. An unpolled future guards its converted
+//! input with iterative teardown, so cancellation is safe even for deeply nested built-in
+//! owned input types. Output generation and collection also begin only when polled.
+//!
 //! # Example
 //!
 //! ```ignore
@@ -19,6 +25,7 @@
 //! }
 //! ```
 
+use crate::encode::normalize::discard_value;
 use crate::encode::{
     EncodeEvents, EncodeLines, try_encode_lines_iter, try_encode_stream_events_iter,
 };
@@ -26,10 +33,34 @@ use crate::error::Result;
 use crate::options::EncodeOptions;
 use crate::{JsonStreamEvent, JsonValue};
 use asupersync::stream::{Stream, StreamExt};
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 const ITEMS_PER_YIELD: usize = 64;
+
+/// Own unchecked input until the first poll without allowing recursive teardown.
+/// Only the consuming transfer method removes the value; it hands ownership directly
+/// to checked stream preparation, with no allocation on the successful transfer path.
+struct PendingInput(Option<JsonValue>);
+
+impl PendingInput {
+    fn new(input: impl Into<JsonValue>) -> Self {
+        Self(Some(input.into()))
+    }
+
+    fn into_value(mut self) -> JsonValue {
+        self.0.take().expect("pending input has not been consumed")
+    }
+}
+
+impl Drop for PendingInput {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            discard_value(value);
+        }
+    }
+}
 
 /// Async stream that yields TOON output lines from a JSON value.
 ///
@@ -61,9 +92,9 @@ impl AsyncEncodeStream {
     ///
     /// # Errors
     ///
-    /// Returns an error for zero indentation or an unsupported delimiter, before input
-    /// conversion or replacer calls. Also rejects input or replacement values that exceed
-    /// the decoder's supported nesting depth.
+    /// Converts input immediately, then rejects zero indentation or an unsupported delimiter
+    /// before normalization or replacer calls. Also rejects input or replacement values that
+    /// exceed the decoder's supported nesting depth. See [`try_encode_lines_iter`].
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
         Ok(Self {
             lines: try_encode_lines_iter(input, options)?,
@@ -136,9 +167,9 @@ impl AsyncEncodeEventStream {
     ///
     /// # Errors
     ///
-    /// Returns an error for zero indentation or an unsupported delimiter, before input
-    /// conversion or replacer calls. Also rejects input or replacement values that exceed
-    /// the decoder's supported nesting depth.
+    /// Converts input immediately, then rejects zero indentation or an unsupported delimiter
+    /// before normalization or replacer calls. Also rejects input or replacement values that
+    /// exceed the decoder's supported nesting depth. See [`try_encode_stream_events_iter`].
     pub fn try_new(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<Self> {
         Ok(Self {
             events: try_encode_stream_events_iter(input, options)?,
@@ -166,111 +197,132 @@ impl Stream for AsyncEncodeEventStream {
 
 /// Encode a JSON value to TOON lines asynchronously.
 ///
-/// This function creates an async stream and collects all lines. The async
-/// wrapper provides yield points for cooperative scheduling.
+/// Converts input immediately and returns a future that prepares it, including the optional
+/// replacer, and collects all lines when polled. Collection yields cooperatively.
 ///
 /// # Panics
 ///
-/// Panics if the underlying encoder pipeline fails. Use
+/// The returned future panics when polled if preparation fails. Use
 /// [`try_encode_lines_async`] to surface errors as a `Result`.
-pub async fn encode_lines_async(
+pub fn encode_lines_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
-) -> Vec<String> {
-    try_encode_lines_async(input, options)
-        .await
-        .expect("encode_lines_async failed")
+) -> impl Future<Output = Vec<String>> {
+    let future = try_encode_lines_async(input, options);
+    async move { future.await.expect("encode_lines_async failed") }
 }
 
 /// Fallible counterpart to [`encode_lines_async`].
 ///
+/// Converts input before returning the future. Validation, normalization, replacement, and
+/// collection begin when polled. Invalid options skip normalization and replacement.
+///
 /// # Errors
 ///
-/// Returns an error for invalid options or an input or replacement value that exceeds
-/// the decoder's supported nesting depth.
-pub async fn try_encode_lines_async(
+/// The future returns an error for invalid options or an input or replacement value that
+/// exceeds the decoder's supported nesting depth. Option errors take precedence.
+pub fn try_encode_lines_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
-) -> Result<Vec<String>> {
-    let mut stream = AsyncEncodeStream::try_new(input, options)?;
-    let mut lines = Vec::new();
-    while let Some(line) = stream.next().await {
-        lines.push(line);
+) -> impl Future<Output = Result<Vec<String>>> {
+    let input = PendingInput::new(input);
+    async move {
+        let mut stream = AsyncEncodeStream::try_new(input.into_value(), options)?;
+        let mut lines = Vec::new();
+        while let Some(line) = stream.next().await {
+            lines.push(line);
+        }
+        Ok(lines)
     }
-    Ok(lines)
 }
 
 /// Encode a JSON value to a TOON string asynchronously.
 ///
+/// Converts input immediately. The returned future prepares it, including the optional
+/// replacer, then formats and collects output when polled, yielding between batches.
+///
 /// # Panics
 ///
-/// Panics if the underlying encoder pipeline fails. Use [`try_encode_async`]
+/// The returned future panics when polled if preparation fails. Use [`try_encode_async`]
 /// to surface errors as a `Result`.
-pub async fn encode_async(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> String {
-    try_encode_async(input, options)
-        .await
-        .expect("encode_async failed")
+pub fn encode_async(
+    input: impl Into<JsonValue>,
+    options: Option<EncodeOptions>,
+) -> impl Future<Output = String> {
+    let future = try_encode_async(input, options);
+    async move { future.await.expect("encode_async failed") }
 }
 
 /// Fallible counterpart to [`encode_async`].
 ///
+/// Converts input before returning the future. Validation, normalization, replacement, and
+/// formatting begin when polled. Invalid options skip normalization and replacement.
+///
 /// # Errors
 ///
-/// Returns an error for invalid options or an input or replacement value that exceeds
-/// the decoder's supported nesting depth.
-pub async fn try_encode_async(
+/// The future returns an error for invalid options or an input or replacement value that
+/// exceeds the decoder's supported nesting depth. Option errors take precedence.
+pub fn try_encode_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
-) -> Result<String> {
-    let mut stream = AsyncEncodeStream::try_new(input, options)?;
-    let mut output = String::new();
-    let mut first_line = true;
-    while let Some(line) = stream.next().await {
-        if !first_line {
-            output.push('\n');
+) -> impl Future<Output = Result<String>> {
+    let input = PendingInput::new(input);
+    async move {
+        let mut stream = AsyncEncodeStream::try_new(input.into_value(), options)?;
+        let mut output = String::new();
+        let mut first_line = true;
+        while let Some(line) = stream.next().await {
+            if !first_line {
+                output.push('\n');
+            }
+            first_line = false;
+            output.push_str(&line);
         }
-        first_line = false;
-        output.push_str(&line);
+        Ok(output)
     }
-    Ok(output)
 }
 
 /// Encode a JSON value to events asynchronously.
 ///
 /// Returns the normalized, replaced input structure in its original key order,
 /// as described by [`AsyncEncodeEventStream`]. Collection yields cooperatively.
+/// Input conversion runs before returning the future. Preparation, including the optional
+/// replacer, event generation, and collection start when polled.
 ///
 /// # Panics
 ///
-/// Panics if the underlying pipeline fails. Use [`try_encode_events_async`]
+/// The returned future panics when polled if preparation fails. Use [`try_encode_events_async`]
 /// to surface errors as a `Result`.
-pub async fn encode_events_async(
+pub fn encode_events_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
-) -> Vec<JsonStreamEvent> {
-    try_encode_events_async(input, options)
-        .await
-        .expect("encode_events_async failed")
+) -> impl Future<Output = Vec<JsonStreamEvent>> {
+    let future = try_encode_events_async(input, options);
+    async move { future.await.expect("encode_events_async failed") }
 }
 
 /// Fallible counterpart to [`encode_events_async`].
 ///
+/// Converts input before returning the future. Validation, normalization, replacement, and
+/// event generation begin when polled. Invalid options skip normalization and replacement.
+///
 /// # Errors
 ///
-/// Returns an error for invalid options or an input or replacement value that exceeds
-/// the decoder's supported nesting depth.
-pub async fn try_encode_events_async(
+/// The future returns an error for invalid options or an input or replacement value that
+/// exceeds the decoder's supported nesting depth. Option errors take precedence.
+pub fn try_encode_events_async(
     input: impl Into<JsonValue>,
     options: Option<EncodeOptions>,
-) -> Result<Vec<JsonStreamEvent>> {
-    let mut stream = AsyncEncodeEventStream::try_new(input, options)?;
-
-    let mut events = Vec::new();
-    while let Some(event) = stream.next().await {
-        events.push(event);
+) -> impl Future<Output = Result<Vec<JsonStreamEvent>>> {
+    let input = PendingInput::new(input);
+    async move {
+        let mut stream = AsyncEncodeEventStream::try_new(input.into_value(), options)?;
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event);
+        }
+        Ok(events)
     }
-
-    Ok(events)
 }
 
 #[cfg(test)]
@@ -333,9 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn async_encoders_reject_invalid_options_before_conversion_or_replacement() {
-        use std::future::Future;
-
+    fn async_encoders_convert_before_returning_without_replacing_invalid_input() {
         struct CountedInput(Arc<AtomicUsize>);
 
         impl From<CountedInput> for JsonValue {
@@ -386,21 +436,176 @@ mod tests {
                 )
                 .is_err()
             );
-            assert_immediate_error(try_encode_lines_async(
+            let lines = try_encode_lines_async(
                 CountedInput(Arc::clone(&conversions)),
                 Some(options.clone()),
-            ));
-            assert_immediate_error(try_encode_async(
+            );
+            assert_eq!(conversions.load(Ordering::Relaxed), 3);
+            let text = try_encode_async(
                 CountedInput(Arc::clone(&conversions)),
                 Some(options.clone()),
-            ));
-            assert_immediate_error(try_encode_events_async(
-                CountedInput(Arc::clone(&conversions)),
-                Some(options),
-            ));
-            assert_eq!(conversions.load(Ordering::Relaxed), 0);
+            );
+            assert_eq!(conversions.load(Ordering::Relaxed), 4);
+            let events =
+                try_encode_events_async(CountedInput(Arc::clone(&conversions)), Some(options));
+            assert_eq!(conversions.load(Ordering::Relaxed), 5);
+            assert_eq!(replacements.load(Ordering::Relaxed), 0);
+            assert_immediate_error(lines);
+            assert_immediate_error(text);
+            assert_immediate_error(events);
+            assert_eq!(conversions.load(Ordering::Relaxed), 5);
             assert_eq!(replacements.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn assert_deep_async_preparation<T: Into<JsonValue>>(make_input: impl Fn() -> T) {
+        fn assert_error<T>(future: impl Future<Output = Result<T>>, expected: &str) {
+            let mut future = std::pin::pin!(future);
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Err(error)) = future.as_mut().poll(&mut context) else {
+                panic!("preparation error must be ready on the first poll");
+            };
+            assert_eq!(error.to_string(), expected);
+        }
+
+        for (mut options, expected) in [
+            (
+                EncodeOptions::default(),
+                "Nesting depth exceeds 127 levels during encoding",
+            ),
+            (
+                EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                },
+                "Indentation size must be at least 1 when encoding TOON",
+            ),
+            (
+                EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                },
+                "Invalid delimiter ';'. Valid delimiters are: comma (,), tab (\\t), pipe (|)",
+            ),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = Arc::clone(&calls);
+            options.replacer = Some(Arc::new(move |_, value, _| {
+                called.fetch_add(1, Ordering::Relaxed);
+                Some(value.clone())
+            }));
+
+            // None of these futures is polled. Even panic-on-error wrappers must safely
+            // discard rejected input without raising their deferred preparation error.
+            drop(try_encode_async(make_input(), Some(options.clone())));
+            drop(encode_async(make_input(), Some(options.clone())));
+            drop(try_encode_lines_async(make_input(), Some(options.clone())));
+            drop(encode_lines_async(make_input(), Some(options.clone())));
+            drop(try_encode_events_async(make_input(), Some(options.clone())));
+            drop(encode_events_async(make_input(), Some(options.clone())));
+
+            for result in [
+                AsyncEncodeStream::try_new(make_input(), Some(options.clone())).map(|_| ()),
+                AsyncEncodeEventStream::try_new(make_input(), Some(options.clone())).map(|_| ()),
+            ] {
+                assert_eq!(result.unwrap_err().to_string(), expected);
+            }
+            assert_error(
+                try_encode_async(make_input(), Some(options.clone())),
+                expected,
+            );
+            assert_error(
+                try_encode_lines_async(make_input(), Some(options.clone())),
+                expected,
+            );
+            assert_error(
+                try_encode_events_async(make_input(), Some(options)),
+                expected,
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn deep_json_async_inputs_are_safe_before_and_after_first_poll() {
+        crate::encode::tests::assert_in_subprocess(
+            "encode::async_encode::tests::deep_json_async_inputs_are_safe_before_and_after_first_poll",
+            || assert_deep_async_preparation(crate::encode::tests::deep_json_input),
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "serde", not(target_family = "wasm")))]
+    fn deep_serde_async_inputs_are_safe_before_and_after_first_poll() {
+        crate::encode::tests::assert_in_subprocess(
+            "encode::async_encode::tests::deep_serde_async_inputs_are_safe_before_and_after_first_poll",
+            || assert_deep_async_preparation(crate::encode::tests::deep_serde_input),
+        );
+    }
+
+    #[test]
+    fn async_convenience_functions_defer_replacers_until_first_poll() {
+        fn ready<T>(future: impl Future<Output = T>) -> T {
+            let mut future = std::pin::pin!(future);
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(value) = future.as_mut().poll(&mut context) else {
+                panic!("scalar encoding must complete on its first poll");
+            };
+            value
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&calls);
+        let options = EncodeOptions {
+            replacer: Some(Arc::new(move |_, value, _| {
+                called.fetch_add(1, Ordering::Relaxed);
+                Some(value.clone())
+            })),
+            ..Default::default()
+        };
+        let text = encode_async(JsonValue::from(true), Some(options.clone()));
+        let checked_text = try_encode_async(JsonValue::from(true), Some(options.clone()));
+        let lines = encode_lines_async(JsonValue::from(true), Some(options.clone()));
+        let checked_lines = try_encode_lines_async(JsonValue::from(true), Some(options.clone()));
+        let events = encode_events_async(JsonValue::from(true), Some(options.clone()));
+        let checked_events = try_encode_events_async(JsonValue::from(true), Some(options));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        assert_eq!(ready(text), "true");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ready(checked_text).unwrap(), "true");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(ready(lines), ["true"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(ready(checked_lines).unwrap(), ["true"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        let expected_events = [JsonStreamEvent::Primitive {
+            value: StringOrNumberOrBoolOrNull::Bool(true),
+        }];
+        assert_eq!(ready(events), expected_events);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(ready(checked_events).unwrap(), expected_events);
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn async_convenience_functions_defer_output_formatting() {
+        // Formatting this nested object would try to allocate an impossible indentation.
+        // Constructing and dropping an unpolled future must only convert and guard input.
+        let value = JsonValue::Object(vec![(
+            "parent".into(),
+            JsonValue::Object(vec![("child".into(), JsonValue::from(true))]),
+        )]);
+        let options = EncodeOptions {
+            indent: Some(usize::MAX),
+            ..Default::default()
+        };
+        drop(encode_async(value.clone(), Some(options.clone())));
+        drop(try_encode_async(value.clone(), Some(options.clone())));
+        drop(encode_lines_async(value.clone(), Some(options.clone())));
+        drop(try_encode_lines_async(value, Some(options)));
     }
 
     #[test]
