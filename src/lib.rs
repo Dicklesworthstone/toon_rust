@@ -134,10 +134,32 @@ impl From<f64> for JsonValue {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+impl JsonValue {
+    /// Convert an exact Rust integer using TOON's `BigInt` normalization rule.
+    ///
+    /// All signed and unsigned primitive integer widths are supported. The inclusive
+    /// range `-(2^53 - 1)..=(2^53 - 1)` becomes a JSON number. Other integers become
+    /// decimal strings so their digits survive encoding. JSON number tokens and
+    /// explicit `f64` inputs keep their binary64 semantics.
+    #[must_use]
+    pub fn from_integer<T: Copy + TryInto<i64> + std::fmt::Display>(value: T) -> Self {
+        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+        if let Ok(number) = value.try_into()
+            && number.unsigned_abs() <= MAX_SAFE_INTEGER
+        {
+            // Every integer in this range has an exact binary64 representation.
+            #[allow(clippy::cast_precision_loss)]
+            let number = number as f64;
+            return Self::from(number);
+        }
+        Self::from(value.to_string())
+    }
+}
+
+/// Convert a native signed integer using [`JsonValue::from_integer`].
 impl From<i64> for JsonValue {
     fn from(value: i64) -> Self {
-        Self::Primitive(StringOrNumberOrBoolOrNull::Number(value as f64))
+        Self::from_integer(value)
     }
 }
 
@@ -390,6 +412,43 @@ mod tests {
             write_json(&value, 0, writer).unwrap();
             assert_eq!(output, expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn native_integer_normalization_preserves_the_safe_boundary_and_extrema() {
+        const SAFE: i64 = (1 << 53) - 1;
+        assert_eq!(encode(SAFE, None), "9007199254740991");
+        assert_eq!(encode(-SAFE, None), "-9007199254740991");
+        for value in [SAFE + 1, SAFE + 2, -SAFE - 1, -SAFE - 2, i64::MIN, i64::MAX] {
+            assert_eq!(JsonValue::from(value), JsonValue::from(value.to_string()));
+        }
+
+        let numbers = JsonValue::Array(vec![
+            JsonValue::from_integer(u64::MAX),
+            JsonValue::from_integer(i128::MIN),
+            JsonValue::from_integer(i128::MAX),
+            JsonValue::from_integer(u128::MAX),
+            JsonValue::from_integer(0_u8),
+            JsonValue::from_integer(-7_isize),
+        ]);
+        let encoded = encode(numbers.clone(), None);
+        assert_eq!(
+            encoded,
+            concat!(
+                "[6]: \"18446744073709551615\",\"-170141183460469231731687303715884105728\",",
+                "\"170141183460469231731687303715884105727\",",
+                "\"340282366920938463463374607431768211455\",0,-7"
+            )
+        );
+        assert_eq!(try_decode(&encoded, None).unwrap(), numbers);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn exact_integer_inputs_and_json_number_tokens_use_their_respective_models() {
+        assert_eq!(encode(9_007_199_254_740_993, None), "\"9007199254740993\"");
+        assert_eq!(json_to_toon("9007199254740993").unwrap(), "9007199254740992");
+        assert_eq!(encode(9_007_199_254_740_992.0_f64, None), "9007199254740992");
     }
 
     #[test]

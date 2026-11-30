@@ -518,6 +518,11 @@ decoder. Input errors retain their original I/O payload, invalid UTF-8 is report
 input error, and the first observed EOF permanently ends the document. A buffered reader
 may have prefetched bytes, but the pipeline requests no further lines after an error.
 
+Native Rust integers passed through `JsonValue::from_integer` (or `JsonValue::from(i64)`)
+use the reference BigInt rule. Values from −9,007,199,254,740,991 through 9,007,199,254,740,991
+become JSON numbers. Larger magnitudes become quoted decimal strings, preserving every digit.
+JSON text and native `f64` inputs continue to use binary64 number semantics.
+
 With the `serde` feature, `write_toon_from_json(reader, options, writer)` converts in the other
 direction. It validates the complete JSON value before writing and retains that value to choose
 array layouts and lengths. It reads the source through a bounded buffer and writes one formatted
