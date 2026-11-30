@@ -126,11 +126,20 @@ impl EncodeLines {
             context.path_prefix.as_deref(),
             context.flatten_depth,
         ) {
+            let segment_count = folded.segment_count;
             if folded.remainder.is_some() {
-                context.flatten_depth = context.flatten_depth.saturating_sub(folded.segment_count);
+                context.flatten_depth = context.flatten_depth.saturating_sub(segment_count);
             }
             key = folded.folded_key;
-            value = folded.leaf_value;
+            // The borrowed plan has validated each wrapper. Move the owned leaf
+            // into the encoder rather than cloning its potentially large subtree.
+            for _ in 1..segment_count {
+                let JsonValue::Object(mut entries) = value else {
+                    unreachable!("validated single-key folding chain");
+                };
+                let (_, child) = entries.pop().expect("validated single-key folding chain");
+                value = child;
+            }
         }
         let depth = context.depth;
         let encoded_key = encode_key(&key);
@@ -577,6 +586,89 @@ mod tests {
             panic!("expected deferred tabular rows");
         };
         assert_eq!(rows.len(), 9_999);
+    }
+
+    #[test]
+    fn folded_tabular_arrays_retain_owned_row_buffers() {
+        let key = "payload".to_string();
+        let payload = "x".repeat(32_768);
+        let key_buffer = key.as_ptr();
+        let payload_buffer = payload.as_ptr();
+        let expected_row = format!("  {payload}");
+        let value = JsonValue::Object(vec![(
+            "data".into(),
+            JsonValue::Object(vec![(
+                "items".into(),
+                JsonValue::Array(vec![
+                    JsonValue::Object(vec![(key, JsonValue::from(payload))]),
+                    JsonValue::Object(vec![("payload".into(), JsonValue::from("later"))]),
+                ]),
+            )]),
+        )]);
+        let mut lines = encode_lines_iter(
+            value,
+            Some(EncodeOptions {
+                key_folding: Some(KeyFoldingMode::Safe),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(lines.next().as_deref(), Some("data.items[2]{payload}:"));
+        let Some(EncodeFrame::Tabular { rows, .. }) = lines.stack.last() else {
+            panic!("expected deferred tabular rows");
+        };
+        assert_eq!(rows.len(), 2);
+        let JsonValue::Object(first) = &rows.as_slice()[0] else {
+            panic!("expected an object row");
+        };
+        assert_eq!(first[0].0.as_ptr(), key_buffer);
+        let JsonValue::Primitive(crate::JsonPrimitive::String(payload)) = &first[0].1 else {
+            panic!("expected an owned string");
+        };
+        assert_eq!(payload.as_ptr(), payload_buffer);
+        assert_eq!(lines.next(), Some(expected_row));
+        assert_eq!(lines.next().as_deref(), Some("  later"));
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn partially_folded_objects_retain_owned_descendants_and_depth_budget() {
+        let key = "d".to_string();
+        let payload = "x".repeat(32_768);
+        let key_buffer = key.as_ptr();
+        let payload_buffer = payload.as_ptr();
+        let expected_leaf = format!("    d: {payload}");
+        let value = JsonValue::Object(vec![(
+            "a".into(),
+            JsonValue::Object(vec![(
+                "b".into(),
+                JsonValue::Object(vec![(
+                    "c".into(),
+                    JsonValue::Object(vec![(key, JsonValue::from(payload))]),
+                )]),
+            )]),
+        )]);
+        let mut lines = encode_lines_iter(
+            value,
+            Some(EncodeOptions {
+                key_folding: Some(KeyFoldingMode::Safe),
+                flatten_depth: Some(2),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(lines.next().as_deref(), Some("a.b:"));
+        assert_eq!(lines.next().as_deref(), Some("  c:"));
+        let Some(EncodeFrame::Object { entries, .. }) = lines.stack.last() else {
+            panic!("expected deferred object fields");
+        };
+        assert_eq!(entries.len(), 1);
+        let (key, value) = &entries.as_slice()[0];
+        assert_eq!(key.as_ptr(), key_buffer);
+        let JsonValue::Primitive(crate::JsonPrimitive::String(payload)) = value else {
+            panic!("expected an owned string");
+        };
+        assert_eq!(payload.as_ptr(), payload_buffer);
+        assert_eq!(lines.next(), Some(expected_leaf));
+        assert_eq!(lines.next(), None);
     }
 
     #[test]

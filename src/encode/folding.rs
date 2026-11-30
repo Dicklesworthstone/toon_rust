@@ -2,30 +2,30 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::JsonValue;
-use crate::encode::normalize::{is_empty_object, is_json_object};
 use crate::options::{KeyFoldingMode, ResolvedEncodeOptions};
 use crate::shared::constants::DOT;
 use crate::shared::validation::is_identifier_segment;
 
+/// A folded path and its borrowed leaf, without copying the remaining subtree.
 #[derive(Debug, Clone)]
-pub struct FoldResult {
+pub struct FoldResult<'a> {
     pub folded_key: String,
-    pub remainder: Option<JsonValue>,
-    pub leaf_value: JsonValue,
+    pub remainder: Option<&'a JsonValue>,
+    pub leaf_value: &'a JsonValue,
     pub segment_count: usize,
 }
 
 #[must_use]
 #[allow(clippy::implicit_hasher)]
-pub fn try_fold_key_chain(
+pub fn try_fold_key_chain<'a>(
     key: &str,
-    value: &JsonValue,
+    value: &'a JsonValue,
     siblings: &[&str],
     options: &ResolvedEncodeOptions,
     root_literal_keys: Option<&HashSet<String>>,
     path_prefix: Option<&str>,
     flatten_depth: usize,
-) -> Option<FoldResult> {
+) -> Option<FoldResult<'a>> {
     try_fold_key_chain_with_siblings(
         key,
         value,
@@ -37,45 +37,45 @@ pub fn try_fold_key_chain(
     )
 }
 
-pub(crate) fn try_fold_key_chain_with_siblings(
+pub(crate) fn try_fold_key_chain_with_siblings<'a>(
     key: &str,
-    value: &JsonValue,
+    value: &'a JsonValue,
     sibling_contains: impl Fn(&str) -> bool,
     options: &ResolvedEncodeOptions,
     root_literal_keys: Option<&HashSet<String>>,
     path_prefix: Option<&str>,
     flatten_depth: usize,
-) -> Option<FoldResult> {
-    if options.key_folding != KeyFoldingMode::Safe {
+) -> Option<FoldResult<'a>> {
+    if options.key_folding != KeyFoldingMode::Safe
+        || flatten_depth < 2
+        || !is_identifier_segment(key)
+    {
         return None;
     }
 
-    if !is_json_object(value) {
+    if !matches!(value, JsonValue::Object(entries) if entries.len() == 1) {
         return None;
     }
 
-    let effective_depth = flatten_depth;
-    if effective_depth < 2 {
-        return None;
-    }
-
-    let (segments, tail, leaf_value) = collect_single_key_chain(key, value, effective_depth);
-
-    if segments.len() < 2 {
-        return None;
-    }
-
-    if !segments.iter().all(|seg| is_identifier_segment(seg)) {
-        return None;
-    }
-
-    let mut folded_key =
-        String::with_capacity(segments.iter().map(String::len).sum::<usize>() + segments.len());
-    for (i, seg) in segments.iter().enumerate() {
-        if i > 0 {
-            folded_key.push(DOT);
+    // Inspect the chain by reference. Rejected folds must not copy their leaf,
+    // and accepted folds leave ownership with the caller until all checks pass.
+    let mut folded_key = key.to_string();
+    let mut leaf_value = value;
+    let mut segment_count = 1;
+    while segment_count < flatten_depth {
+        let JsonValue::Object(entries) = leaf_value else {
+            break;
+        };
+        let [(next_key, next_value)] = entries.as_slice() else {
+            break;
+        };
+        if !is_identifier_segment(next_key) {
+            return None;
         }
-        folded_key.push_str(seg);
+        folded_key.push(DOT);
+        folded_key.push_str(next_key);
+        leaf_value = next_value;
+        segment_count += 1;
     }
 
     if sibling_contains(&folded_key) {
@@ -95,43 +95,117 @@ pub(crate) fn try_fold_key_chain_with_siblings(
 
     Some(FoldResult {
         folded_key,
-        remainder: tail,
+        remainder: matches!(leaf_value, JsonValue::Object(entries) if !entries.is_empty())
+            .then_some(leaf_value),
         leaf_value,
-        segment_count: segments.len(),
+        segment_count,
     })
 }
 
-fn collect_single_key_chain(
-    start_key: &str,
-    start_value: &JsonValue,
-    max_depth: usize,
-) -> (Vec<String>, Option<JsonValue>, JsonValue) {
-    let mut segments = vec![start_key.to_string()];
-    let mut current_value = start_value;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{EncodeOptions, resolve_encode_options};
 
-    while segments.len() < max_depth {
-        let JsonValue::Object(obj) = current_value else {
-            break;
-        };
-
-        if obj.len() != 1 {
-            break;
-        }
-
-        let (next_key, next_value) = &obj[0];
-        segments.push(next_key.clone());
-        current_value = next_value;
+    fn folding_options() -> ResolvedEncodeOptions {
+        resolve_encode_options(Some(EncodeOptions {
+            key_folding: Some(KeyFoldingMode::Safe),
+            ..Default::default()
+        }))
     }
 
-    match current_value {
-        JsonValue::Object(entries) if is_empty_object(entries) => {
-            let obj = JsonValue::Object(entries.clone());
-            (segments, None, obj)
+    #[test]
+    fn folded_results_borrow_the_original_leaf_and_remainder() {
+        let options = folding_options();
+        for leaf in [
+            JsonValue::from("large payload ".repeat(1_024)),
+            JsonValue::Array(vec![JsonValue::Object(vec![(
+                "entry".into(),
+                JsonValue::from(true),
+            )])]),
+            JsonValue::Object(vec![]),
+            JsonValue::Object(vec![
+                ("left".into(), JsonValue::from(true)),
+                ("right".into(), JsonValue::from(false)),
+            ]),
+        ] {
+            let has_remainder =
+                matches!(&leaf, JsonValue::Object(entries) if !entries.is_empty());
+            let value = JsonValue::Object(vec![("branch".into(), leaf)]);
+            let JsonValue::Object(entries) = &value else {
+                unreachable!();
+            };
+            let expected_leaf = &entries[0].1;
+            let folded =
+                try_fold_key_chain("root", &value, &[], &options, None, None, usize::MAX)
+                    .unwrap();
+            assert_eq!(folded.folded_key, "root.branch");
+            assert_eq!(folded.segment_count, 2);
+            assert!(std::ptr::eq(folded.leaf_value, expected_leaf));
+            assert_eq!(folded.remainder.is_some(), has_remainder);
+            if let Some(remainder) = folded.remainder {
+                assert!(std::ptr::eq(remainder, expected_leaf));
+            }
         }
-        JsonValue::Object(entries) => {
-            let remainder = JsonValue::Object(entries.clone());
-            (segments, Some(remainder.clone()), remainder)
+    }
+
+    #[test]
+    fn borrowed_folding_preserves_limits_and_collision_rejection() {
+        let options = folding_options();
+        let value = JsonValue::Object(vec![(
+            "b".into(),
+            JsonValue::Object(vec![("c".into(), JsonValue::from(true))]),
+        )]);
+        for limit in 0..=1 {
+            assert!(
+                try_fold_key_chain("a", &value, &[], &options, None, None, limit).is_none()
+            );
         }
-        other => (segments, None, other.clone()),
+        let partial =
+            try_fold_key_chain("a", &value, &[], &options, None, None, 2).unwrap();
+        assert_eq!(partial.folded_key, "a.b");
+        assert_eq!(partial.segment_count, 2);
+        assert!(partial.remainder.is_some());
+        assert!(
+            try_fold_key_chain(
+                "a",
+                &value,
+                &["a.b.c"],
+                &options,
+                None,
+                None,
+                usize::MAX,
+            )
+            .is_none()
+        );
+        let root_keys = HashSet::from(["parent.a.b.c".to_string()]);
+        assert!(
+            try_fold_key_chain(
+                "a",
+                &value,
+                &[],
+                &options,
+                Some(&root_keys),
+                Some("parent"),
+                usize::MAX,
+            )
+            .is_none()
+        );
+        assert!(
+            try_fold_key_chain("a.b", &value, &[], &options, None, None, usize::MAX)
+                .is_none()
+        );
+        let invalid = JsonValue::Object(vec![(
+            "b".into(),
+            JsonValue::Object(vec![("needs quotes".into(), JsonValue::from(true))]),
+        )]);
+        assert!(
+            try_fold_key_chain("a", &invalid, &[], &options, None, None, usize::MAX)
+                .is_none()
+        );
+        // A segment beyond the flattening limit must not prevent the permitted prefix.
+        let partial =
+            try_fold_key_chain("a", &invalid, &[], &options, None, None, 2).unwrap();
+        assert_eq!(partial.folded_key, "a.b");
     }
 }
