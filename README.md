@@ -518,6 +518,12 @@ decoder. Input errors retain their original I/O payload, invalid UTF-8 is report
 input error, and the first observed EOF permanently ends the document. A buffered reader
 may have prefetched bytes, but the pipeline requests no further lines after an error.
 
+With the `serde` feature, `write_toon_from_json(reader, options, writer)` converts in the other
+direction. It validates the complete JSON value before writing and retains that value to choose
+array layouts and lengths. It reads the source through a bounded buffer and writes one formatted
+TOON line at a time. Use `encode_json_reader` to consume those lines as an iterator. Both APIs
+accept one leading UTF-8 BOM. The writer leaves flushing and any final newline to the caller.
+
 If you already have structural events, connect them directly to a JSON output writer:
 
 ```rust

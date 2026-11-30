@@ -4,6 +4,7 @@ pub use crate::json as json_stringify;
 pub use crate::json_stream;
 
 use crate::error::{Result, ToonError};
+use crate::json_input::write_encoded_lines;
 use crate::options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode,
 };
@@ -100,19 +101,6 @@ fn run_encode(args: &Args) -> Result<()> {
         ));
     }
 
-    Ok(())
-}
-
-fn write_encoded_lines(
-    lines: impl Iterator<Item = String>,
-    writer: &mut (impl Write + ?Sized),
-) -> io::Result<()> {
-    for (index, line) in lines.enumerate() {
-        if index > 0 {
-            writer.write_all(b"\n")?;
-        }
-        writer.write_all(line.as_bytes())?;
-    }
     Ok(())
 }
 
