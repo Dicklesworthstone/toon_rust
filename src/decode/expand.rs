@@ -42,7 +42,7 @@ impl ExpandedObject {
                 .map(|(key, value)| (key, value.into_node()))
                 .collect(),
             // Quoted keys were already resolved while expanding each source object.
-            quoted_keys: HashSet::new(),
+            quoted_entries: HashSet::new(),
         }
     }
 }
@@ -137,11 +137,11 @@ fn expand_object(
     if depth >= MAX_EXPAND_DEPTH {
         return Err(depth_error());
     }
-    let quoted_keys = obj.quoted_keys;
+    let quoted_entries = obj.quoted_entries;
     let mut expanded = ExpandedObject::new();
 
-    for (key, value) in obj.entries {
-        let is_quoted = quoted_keys.contains(&key);
+    for (position, (key, value)) in obj.entries.into_iter().enumerate() {
+        let is_quoted = quoted_entries.contains(&position);
 
         if key.contains(DOT) && !is_quoted {
             let segments: Vec<&str> = key.split(DOT).collect();

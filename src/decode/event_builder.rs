@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Result, ToonError};
+use crate::options::{ExpandPathsMode, ResolvedDecodeOptions};
 use crate::{JsonPrimitive, JsonStreamEvent, JsonValue};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13,7 +14,9 @@ pub enum NodeValue {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectNode {
     pub entries: Vec<(String, NodeValue)>,
-    pub quoted_keys: HashSet<String>,
+    /// Positions of entries whose keys were quoted in the source. Quotation belongs to each
+    /// occurrence: `"a.b"` and `a.b` have different meanings during safe path expansion.
+    pub quoted_entries: HashSet<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,7 +27,7 @@ enum BuildContext {
         index: HashMap<String, usize>,
         /// The pending key and whether it was quoted in the source.
         current_key: Option<(String, bool)>,
-        quoted_keys: HashSet<String>,
+        quoted_entries: HashSet<usize>,
     },
     Array {
         items: Vec<NodeValue>,
@@ -36,6 +39,7 @@ struct BuildState {
     stack: Vec<BuildContext>,
     root: Option<NodeValue>,
     strict: bool,
+    expand_paths: ExpandPathsMode,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -163,9 +167,16 @@ impl NodeBuilder {
                 stack: Vec::new(),
                 root: None,
                 strict,
+                expand_paths: ExpandPathsMode::Off,
             },
             validator: EventValidator::default(),
         }
+    }
+
+    pub(crate) fn with_options(options: &ResolvedDecodeOptions) -> Self {
+        let mut builder = Self::new(options.strict);
+        builder.state.expand_paths = options.expand_paths;
+        builder
     }
 
     pub(crate) fn push(&mut self, event: JsonStreamEvent) -> Result<()> {
@@ -175,7 +186,14 @@ impl NodeBuilder {
 
     pub(crate) fn finish(self) -> Result<NodeValue> {
         self.validator.finish()?;
-        finalize_state(self.state)
+        let strict = self.state.strict;
+        let expand_paths = self.state.expand_paths;
+        let node = finalize_state(self.state)?;
+        if expand_paths == ExpandPathsMode::Safe {
+            crate::decode::expand::expand_paths_safe(node, strict)
+        } else {
+            Ok(node)
+        }
     }
 }
 
@@ -211,6 +229,18 @@ pub fn build_node_from_fallible_events(
     builder.finish()
 }
 
+/// Materialize with the same duplicate-key and path-expansion policy in every decoder.
+pub(crate) fn build_value_from_fallible_events(
+    events: impl IntoIterator<Item = Result<JsonStreamEvent>>,
+    options: &ResolvedDecodeOptions,
+) -> Result<JsonValue> {
+    let mut builder = NodeBuilder::with_options(options);
+    for event in events {
+        builder.push(event?)?;
+    }
+    builder.finish().map(node_to_json)
+}
+
 pub fn node_to_json(value: NodeValue) -> JsonValue {
     match value {
         NodeValue::Primitive(value) => JsonValue::Primitive(value),
@@ -231,7 +261,7 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
                 entries: Vec::new(),
                 index: HashMap::new(),
                 current_key: None,
-                quoted_keys: HashSet::new(),
+                quoted_entries: HashSet::new(),
             });
         }
         JsonStreamEvent::EndObject => {
@@ -240,7 +270,7 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
             };
             let BuildContext::Object {
                 entries,
-                quoted_keys,
+                quoted_entries,
                 ..
             } = context
             else {
@@ -248,7 +278,7 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
             };
             let node = NodeValue::Object(ObjectNode {
                 entries,
-                quoted_keys,
+                quoted_entries,
             });
             attach(state, node, "Object endObject event without preceding key")?;
         }
@@ -292,6 +322,7 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
 /// Attach a finished value to the innermost open container, or make it the root.
 fn attach(state: &mut BuildState, node: NodeValue, missing_key: &str) -> Result<()> {
     let strict = state.strict;
+    let preserve_entries = state.expand_paths == ExpandPathsMode::Safe;
     match state.stack.last_mut() {
         None => state.root = Some(node),
         Some(BuildContext::Array { items }) => items.push(node),
@@ -299,26 +330,35 @@ fn attach(state: &mut BuildState, node: NodeValue, missing_key: &str) -> Result<
             entries,
             index,
             current_key,
-            quoted_keys,
+            quoted_entries,
         }) => {
             let Some((key, was_quoted)) = current_key.take() else {
                 return Err(ToonError::message(missing_key));
             };
-            if let Some(&position) = index.get(&key) {
+            let position = if preserve_entries {
+                // Resolve keys only after expansion. Collapsing raw duplicates here would
+                // erase quoted/unquoted distinctions and reorder interleaved dotted paths.
+                let position = entries.len();
+                entries.push((key, node));
+                position
+            } else if let Some(&position) = index.get(&key) {
                 // A repeated sibling key: plain `--decode` used to write both, a JSON text with
                 // duplicate member names, while `--expand-paths safe` merged or rejected the same
                 // document. Both modes now follow the expansion rule (spec §13.4).
                 let existing = std::mem::replace(&mut entries[position].1, placeholder());
                 entries[position].1 = merge_duplicate(&key, existing, node, strict)?;
+                position
             } else {
-                index.insert(key.clone(), entries.len());
-                entries.push((key.clone(), node));
-            }
+                let position = entries.len();
+                index.insert(key.clone(), position);
+                entries.push((key, node));
+                position
+            };
             // Quoting belongs to the entry that holds the key; it decides path expansion.
             if was_quoted {
-                quoted_keys.insert(key);
+                quoted_entries.insert(position);
             } else {
-                quoted_keys.remove(&key);
+                quoted_entries.remove(&position);
             }
         }
     }
@@ -351,18 +391,21 @@ fn merge_duplicate(
 }
 
 fn merge_object_into(target: &mut ObjectNode, source: ObjectNode, strict: bool) -> Result<()> {
-    for (key, value) in source.entries {
-        let was_quoted = source.quoted_keys.contains(&key);
-        if let Some(position) = target.entries.iter().position(|(k, _)| *k == key) {
+    for (source_position, (key, value)) in source.entries.into_iter().enumerate() {
+        let was_quoted = source.quoted_entries.contains(&source_position);
+        let position = if let Some(position) = target.entries.iter().position(|(k, _)| *k == key) {
             let existing = std::mem::replace(&mut target.entries[position].1, placeholder());
             target.entries[position].1 = merge_duplicate(&key, existing, value, strict)?;
+            position
         } else {
-            target.entries.push((key.clone(), value));
-        }
+            let position = target.entries.len();
+            target.entries.push((key, value));
+            position
+        };
         if was_quoted {
-            target.quoted_keys.insert(key);
+            target.quoted_entries.insert(position);
         } else {
-            target.quoted_keys.remove(&key);
+            target.quoted_entries.remove(&position);
         }
     }
     Ok(())
@@ -469,7 +512,7 @@ mod tests {
         let NodeValue::Object(obj) = root else {
             unreachable!("an object was built")
         };
-        assert!(!obj.quoted_keys.contains("a.b"));
+        assert!(!obj.quoted_entries.contains(&0));
     }
 
     fn prim(v: &str) -> JsonStreamEvent {
@@ -541,14 +584,14 @@ mod tests {
         if let NodeValue::Object(obj) = root {
             assert_eq!(obj.entries.len(), 1);
             assert_eq!(obj.entries[0].0, "name");
-            assert!(!obj.quoted_keys.contains("name"));
+            assert!(!obj.quoted_entries.contains(&0));
         } else {
             panic!("expected object");
         }
     }
 
     #[test]
-    fn quoted_keys_are_tracked() {
+    fn quoted_entries_are_tracked() {
         let root = build_node_from_events([
             JsonStreamEvent::StartObject,
             quoted_key("weird key"),
@@ -557,7 +600,7 @@ mod tests {
         ])
         .unwrap();
         if let NodeValue::Object(obj) = root {
-            assert!(obj.quoted_keys.contains("weird key"));
+            assert!(obj.quoted_entries.contains(&0));
         } else {
             panic!("expected object");
         }
@@ -757,7 +800,7 @@ mod tests {
                     StringOrNumberOrBoolOrNull::Number(1.0),
                 )]),
             )],
-            quoted_keys: HashSet::new(),
+            quoted_entries: HashSet::new(),
         });
         let json = node_to_json(root);
         if let JsonValue::Object(entries) = json {
@@ -766,6 +809,170 @@ mod tests {
             assert!(matches!(v, JsonValue::Array(items) if items.len() == 1));
         } else {
             panic!("expected object");
+        }
+    }
+
+    fn assert_safe_decode(input: &str, strict: bool, expected: &JsonValue) {
+        let options = crate::DecodeOptions {
+            strict: Some(strict),
+            expand_paths: Some(ExpandPathsMode::Safe),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::try_decode(input, Some(options.clone())).unwrap(),
+            *expected,
+            "string input: {input:?}, strict={strict}"
+        );
+        assert_eq!(
+            crate::try_decode_from_lines(
+                input.lines().map(str::to_owned),
+                Some(options.clone()),
+            )
+            .unwrap(),
+            *expected,
+            "line input: {input:?}, strict={strict}"
+        );
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            crate::cli::conversion::decode_toon_lines(
+                input.lines().map(|line| Ok(line.to_string())),
+                Some(options),
+            )
+            .unwrap(),
+            *expected,
+            "CLI reader input: {input:?}, strict={strict}"
+        );
+    }
+
+    fn object(entries: &[(&str, JsonValue)]) -> JsonValue {
+        JsonValue::Object(
+            entries
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn safe_expansion_keeps_quoted_and_unquoted_occurrences_distinct() {
+        for strict in [true, false] {
+            for reverse in [true, false] {
+                let mut fields = ["\"a.b\": 1", "a.b: 2"];
+                let mut entries = [
+                    ("a.b", JsonValue::from(1.0)),
+                    ("a", object(&[("b", JsonValue::from(2.0))])),
+                ];
+                if reverse {
+                    fields.reverse();
+                    entries.reverse();
+                }
+                let expected = object(&entries);
+                assert_safe_decode(&fields.join("\n"), strict, &expected);
+                assert_safe_decode(
+                    &format!("parent:\n  {}", fields.join("\n  ")),
+                    strict,
+                    &object(&[("parent", expected.clone())]),
+                );
+                assert_safe_decode(
+                    &format!("items[1]:\n  - {}", fields.join("\n    ")),
+                    strict,
+                    &object(&[("items", JsonValue::Array(vec![expected.clone()]))]),
+                );
+                assert_safe_decode(
+                    &format!("parent:\n  {}\nparent:\n  {}", fields[0], fields[1]),
+                    strict,
+                    &object(&[("parent", expected)]),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn safe_expansion_keeps_quotation_on_array_headers_and_tabular_fields() {
+        for strict in [true, false] {
+            for reverse in [true, false] {
+                let mut array_lines = ["\"a.b\"[1]: 1", "a.b[1]: 2"];
+                let mut array_entries = [
+                    ("a.b", JsonValue::Array(vec![JsonValue::from(1.0)])),
+                    (
+                        "a",
+                        object(&[("b", JsonValue::Array(vec![JsonValue::from(2.0)]))]),
+                    ),
+                ];
+                let mut row_entries = [
+                    ("a.b", JsonValue::from(1.0)),
+                    ("a", object(&[("b", JsonValue::from(2.0))])),
+                ];
+                let row_input = if reverse {
+                    array_lines.reverse();
+                    array_entries.reverse();
+                    row_entries.reverse();
+                    "items[1]{a.b,\"a.b\"}:\n  2,1"
+                } else {
+                    "items[1]{\"a.b\",a.b}:\n  1,2"
+                };
+                assert_safe_decode(&array_lines.join("\n"), strict, &object(&array_entries));
+                assert_safe_decode(
+                    row_input,
+                    strict,
+                    &object(&[("items", JsonValue::Array(vec![object(&row_entries)]))]),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn safe_expansion_resolves_interleaved_duplicates_in_source_order() {
+        for (input, expected) in [
+            (
+                "a: 1\na.b: 2\na: 3",
+                object(&[("a", JsonValue::from(3.0))]),
+            ),
+            (
+                "a.b: 1\na: 2\na.b: 3",
+                object(&[("a", object(&[("b", JsonValue::from(3.0))]))]),
+            ),
+            (
+                "a:\n  b: 1\na.c: 2\na:\n  c: 3",
+                object(&[(
+                    "a",
+                    object(&[("b", JsonValue::from(1.0)), ("c", JsonValue::from(3.0))]),
+                )]),
+            ),
+        ] {
+            assert_safe_decode(input, false, &expected);
+            assert!(
+                crate::try_decode(
+                    input,
+                    Some(crate::DecodeOptions {
+                        strict: Some(true),
+                        expand_paths: Some(ExpandPathsMode::Safe),
+                        ..Default::default()
+                    })
+                )
+                .is_err(),
+                "strict mode must reject actual path conflicts: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_expansion_preserves_order_across_interleaved_object_merges() {
+        let input = "a:\n  first: 1\nmiddle: true\na.second: 2\na:\n  third: 3\nlast: false";
+        let expected = object(&[
+            (
+                "a",
+                object(&[
+                    ("first", JsonValue::from(1.0)),
+                    ("second", JsonValue::from(2.0)),
+                    ("third", JsonValue::from(3.0)),
+                ]),
+            ),
+            ("middle", JsonValue::from(true)),
+            ("last", JsonValue::from(false)),
+        ]);
+        for strict in [true, false] {
+            assert_safe_decode(input, strict, &expected);
         }
     }
 }

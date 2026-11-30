@@ -278,20 +278,12 @@ async fn build_value_from_async_events(
     options: &crate::options::ResolvedDecodeOptions,
 ) -> Result<crate::JsonValue> {
     use crate::decode::event_builder::{NodeBuilder, node_to_json};
-    use crate::decode::expand::expand_paths_safe;
-    use crate::options::ExpandPathsMode;
 
-    let mut builder = NodeBuilder::new(options.strict);
+    let mut builder = NodeBuilder::with_options(options);
     while let Some(event) = stream.next().await {
         builder.push(event?)?;
     }
-    let mut node = builder.finish()?;
-
-    if options.expand_paths == ExpandPathsMode::Safe {
-        node = expand_paths_safe(node, options.strict)?;
-    }
-
-    Ok(node_to_json(node))
+    builder.finish().map(node_to_json)
 }
 
 #[cfg(test)]
@@ -859,5 +851,73 @@ mod tests {
         assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
         assert_eq!(read.get(), STEPS_PER_YIELD);
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    }
+
+    fn assert_safe_async_decode(input: &str, strict: bool, expected: &JsonValue) {
+        let options = crate::DecodeOptions {
+            strict: Some(strict),
+            expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+            ..Default::default()
+        };
+        assert_eq!(
+            run(try_decode_async(input, Some(options.clone()))).unwrap(),
+            *expected,
+            "async string input: {input:?}, strict={strict}"
+        );
+        let (source, probe) =
+            TestLineSource::new(input.split('\n').map(|line| Ok(line.to_string())), true);
+        assert_eq!(
+            run(try_decode_from_async_lines(source, Some(options))).unwrap(),
+            *expected,
+            "async line input: {input:?}, strict={strict}"
+        );
+        assert_eq!(probe.advances.get(), input.split('\n').count() + 1);
+        assert!(probe.dropped.get());
+    }
+
+    #[test]
+    fn async_materialization_preserves_each_quoted_path_occurrence() {
+        for strict in [true, false] {
+            for reverse in [true, false] {
+                let mut fields = ["\"a.b\": 1", "a.b: 2"];
+                let mut entries = vec![
+                    ("a.b".to_string(), JsonValue::from(1.0)),
+                    (
+                        "a".to_string(),
+                        JsonValue::Object(vec![("b".to_string(), JsonValue::from(2.0))]),
+                    ),
+                ];
+                if reverse {
+                    fields.reverse();
+                    entries.reverse();
+                }
+                assert_safe_async_decode(
+                    &fields.join("\n"),
+                    strict,
+                    &JsonValue::Object(entries),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn async_materialization_expands_interleaved_entries_in_document_order() {
+        assert_safe_async_decode(
+            "a: 1\na.b: 2\na: 3",
+            false,
+            &JsonValue::Object(vec![("a".to_string(), JsonValue::from(3.0))]),
+        );
+        let input = "a:\n  first: 1\na.second: 2\na:\n  third: 3";
+        let expected = JsonValue::Object(vec![(
+            "a".to_string(),
+            JsonValue::Object(vec![
+                ("first".to_string(), JsonValue::from(1.0)),
+                ("second".to_string(), JsonValue::from(2.0)),
+                ("third".to_string(), JsonValue::from(3.0)),
+            ]),
+        )]);
+        for strict in [true, false] {
+            assert_safe_async_decode(input, strict, &expected);
+        }
     }
 }

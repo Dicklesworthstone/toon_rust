@@ -1,11 +1,8 @@
 use crate::cli::json_stringify::json_stringify_lines;
 use crate::decode::decoders as decoder_impl;
-use crate::decode::event_builder::{build_node_from_fallible_events, node_to_json};
-use crate::decode::expand::expand_paths_safe;
+use crate::decode::event_builder::build_value_from_fallible_events;
 use crate::error::{Result, ToonError};
-use crate::options::{
-    DecodeOptions, DecodeStreamOptions, EncodeOptions, ExpandPathsMode, resolve_decode_options,
-};
+use crate::options::{DecodeOptions, DecodeStreamOptions, EncodeOptions, resolve_decode_options};
 use crate::{JsonValue, StringOrNumberOrBoolOrNull};
 
 /// Encode JSON input to TOON lines.
@@ -77,13 +74,7 @@ fn decode_to_value(
             strict: Some(options.strict),
         }),
     );
-    let mut node = build_node_from_fallible_events(events, options.strict)?;
-
-    if options.expand_paths == ExpandPathsMode::Safe {
-        node = expand_paths_safe(node, options.strict)?;
-    }
-
-    Ok(node_to_json(node))
+    build_value_from_fallible_events(events, options)
 }
 
 #[must_use]

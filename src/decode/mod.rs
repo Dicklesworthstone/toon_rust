@@ -9,10 +9,9 @@ pub mod validation;
 mod async_decode;
 
 use crate::decode::decoders as decoder_impl;
-use crate::decode::event_builder::{build_node_from_fallible_events, node_to_json};
-use crate::decode::expand::expand_paths_safe;
+use crate::decode::event_builder::build_value_from_fallible_events;
 use crate::error::Result;
-use crate::options::{DecodeOptions, DecodeStreamOptions, ExpandPathsMode, resolve_decode_options};
+use crate::options::{DecodeOptions, DecodeStreamOptions, resolve_decode_options};
 use crate::{JsonStreamEvent, JsonValue};
 
 pub use decoders::{DecodeStream, decode_stream_from_lines, decode_stream_iter};
@@ -68,13 +67,7 @@ pub fn try_decode_from_lines(
         }),
     );
 
-    let mut node = build_node_from_fallible_events(events, resolved.strict)?;
-
-    if resolved.expand_paths == ExpandPathsMode::Safe {
-        node = expand_paths_safe(node, resolved.strict)?;
-    }
-
-    Ok(node_to_json(node))
+    build_value_from_fallible_events(events, &resolved)
 }
 
 #[must_use]
