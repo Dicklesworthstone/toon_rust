@@ -1,239 +1,155 @@
-//! Conformance tests that verify the Rust implementation matches the spec fixtures.
+//! Run the spec fixtures through the public buffered I/O APIs.
 //!
-//! Run with: cargo test --features conformance
+//! Run with `cargo test --features conformance --test conformance -- --nocapture`.
 
 #![cfg(feature = "conformance")]
 
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
-
-use serde::Deserialize;
-
-use toon::cli::json_stringify::json_stringify_lines;
-use toon::decode::decode;
-use toon::encode::encode;
+use std::path::PathBuf;
 use toon::options::{DecodeOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode};
+use toon::{try_decode_from_reader, write_json, write_toon_from_json};
 
-#[derive(Debug, Deserialize)]
-struct FixtureFile {
-    #[allow(dead_code)]
-    version: Option<String>,
+#[derive(Deserialize)]
+struct FixtureFile<O> {
     category: String,
-    #[allow(dead_code)]
-    description: String,
-    tests: Vec<FixtureCase>,
+    tests: Vec<FixtureCase<O>>,
 }
 
-#[derive(Debug, Deserialize)]
-struct FixtureCase {
+#[derive(Deserialize)]
+struct FixtureCase<O> {
     name: String,
-    input: serde_json::Value,
-    expected: Option<String>,
-    #[serde(rename = "expectedJson")]
-    expected_json: Option<serde_json::Value>,
-    options: Option<serde_json::Value>,
-    #[serde(rename = "shouldError")]
-    should_error: Option<bool>,
-    #[allow(dead_code)]
-    note: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "specSection")]
-    spec_section: Option<String>,
+    input: Value,
+    #[serde(default, alias = "expectedJson", deserialize_with = "present_value")]
+    expected: Option<Value>,
+    options: Option<O>,
+    #[serde(rename = "shouldError", default)]
+    should_error: bool,
+}
+
+// An explicitly expected JSON null is a value. Only an absent field means no expectation.
+fn present_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PathMode {
+    Off,
+    Safe,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EncodeSettings {
+    indent: Option<usize>,
+    delimiter: Option<char>,
+    key_folding: Option<PathMode>,
+    flatten_depth: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DecodeSettings {
+    indent: Option<usize>,
+    strict: Option<bool>,
+    expand_paths: Option<PathMode>,
 }
 
 #[test]
 fn conformance_encode_fixtures() {
-    let root = fixture_root();
-    let encode_dir = root.join("encode");
-    let files = load_fixture_files(&encode_dir);
-
-    assert!(!files.is_empty(), "no encode fixtures found");
-
-    let mut passed = 0;
-    let mut failed = 0;
-
-    for file in &files {
-        for case in &file.tests {
-            let options = parse_encode_options(case.options.as_ref());
-            let result = encode(case.input.clone(), options);
-
-            if case.should_error.unwrap_or(false) {
-                // We don't have error handling in encode currently
-                // Just skip error cases for now
-                continue;
-            }
-
-            if let Some(expected) = &case.expected {
-                if result == *expected {
-                    passed += 1;
-                } else {
-                    failed += 1;
-                    eprintln!(
-                        "FAIL [{}/{}]: expected:\n{}\ngot:\n{}",
-                        file.category, case.name, expected, result
-                    );
-                }
-            }
+    run_fixtures("encode", |case: FixtureCase<EncodeSettings>, label| {
+        let options = case.options.map(|settings| EncodeOptions {
+            indent: settings.indent,
+            delimiter: settings.delimiter,
+            key_folding: settings.key_folding.map(|mode| match mode {
+                PathMode::Off => KeyFoldingMode::Off,
+                PathMode::Safe => KeyFoldingMode::Safe,
+            }),
+            flatten_depth: settings.flatten_depth,
+            replacer: None,
+        });
+        let input = serde_json::to_vec(&case.input).unwrap();
+        let mut bytes = Vec::new();
+        let result = write_toon_from_json(input.as_slice(), options, &mut bytes);
+        if case.should_error {
+            assert!(result.is_err(), "{label}: expected encode error");
+            return;
         }
-    }
-
-    eprintln!("Encode conformance: {passed} passed, {failed} failed");
-    assert_eq!(failed, 0, "{failed} encode conformance tests failed");
+        result.unwrap_or_else(|error| panic!("{label}: {error}"));
+        let Some(Value::String(expected)) = case.expected else {
+            panic!("{label}: successful encode fixture requires expected TOON text");
+        };
+        assert_eq!(String::from_utf8(bytes).unwrap(), expected, "{label}");
+    });
 }
 
 #[test]
 fn conformance_decode_fixtures() {
-    let root = fixture_root();
-    let decode_dir = root.join("decode");
-    let files = load_fixture_files(&decode_dir);
-
-    assert!(!files.is_empty(), "no decode fixtures found");
-
-    let mut passed = 0;
-    let mut failed = 0;
-    let mut skipped = 0;
-
-    for file in &files {
-        for case in &file.tests {
-            // Skip error cases for now
-            if case.should_error.unwrap_or(false) {
-                skipped += 1;
-                continue;
-            }
-
-            let Some(expected_json) = &case.expected_json else {
-                skipped += 1;
-                continue;
-            };
-
-            // Input for decode is the TOON string
-            let serde_json::Value::String(toon_input) = &case.input else {
-                skipped += 1;
-                continue;
-            };
-            let toon_input = toon_input.clone();
-
-            let options = parse_decode_options(case.options.as_ref());
-            let decoded = decode(&toon_input, options);
-
-            // Convert decoded JsonValue to serde_json::Value for comparison
-            let json_str = json_stringify_lines(&decoded, 0).join("");
-            let decoded_json: serde_json::Value =
-                serde_json::from_str(&json_str).unwrap_or(serde_json::Value::Null);
-
-            if decoded_json == *expected_json {
-                passed += 1;
-            } else {
-                failed += 1;
-                eprintln!(
-                    "FAIL [{}/{}]: expected:\n{}\ngot:\n{}",
-                    file.category,
-                    case.name,
-                    serde_json::to_string_pretty(expected_json).unwrap(),
-                    serde_json::to_string_pretty(&decoded_json).unwrap()
-                );
-            }
-        }
-    }
-
-    eprintln!("Decode conformance: {passed} passed, {failed} failed, {skipped} skipped");
-    assert_eq!(failed, 0, "{failed} decode conformance tests failed");
-}
-
-fn parse_encode_options(options: Option<&serde_json::Value>) -> Option<EncodeOptions> {
-    let options = options?;
-
-    let indent = options
-        .get("indent")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok());
-
-    let delimiter = options
-        .get("delimiter")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| value.chars().next());
-
-    let key_folding = options
-        .get("keyFolding")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| match value {
-            "safe" => Some(KeyFoldingMode::Safe),
-            "off" => Some(KeyFoldingMode::Off),
-            _ => None,
-        });
-
-    let flatten_depth = options
-        .get("flattenDepth")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok());
-
-    Some(EncodeOptions {
-        indent,
-        delimiter,
-        key_folding,
-        flatten_depth,
-        replacer: None,
-    })
-}
-
-fn parse_decode_options(options: Option<&serde_json::Value>) -> Option<DecodeOptions> {
-    let options = options?;
-
-    let strict = options.get("strict").and_then(serde_json::Value::as_bool);
-
-    let expand_paths = options
-        .get("expandPaths")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| match value {
-            "safe" => Some(ExpandPathsMode::Safe),
-            "off" => Some(ExpandPathsMode::Off),
-            _ => None,
-        });
-
-    Some(DecodeOptions {
-        indent: None,
-        strict,
-        expand_paths,
-    })
-}
-
-fn fixture_root() -> PathBuf {
-    if let Ok(path) = std::env::var("TOON_SPEC_FIXTURES") {
-        return PathBuf::from(path);
-    }
-
-    PathBuf::from("tests/fixtures/spec")
-}
-
-fn load_fixture_files(dir: &Path) -> Vec<FixtureFile> {
-    if !dir.exists() {
-        return Vec::new();
-    }
-
-    let mut fixtures = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return fixtures;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-
-        let Ok(contents) = fs::read_to_string(&path) else {
-            continue;
+    run_fixtures("decode", |case: FixtureCase<DecodeSettings>, label| {
+        let Value::String(input) = case.input else {
+            panic!("{label}: decode fixture requires TOON input text");
         };
+        let options = case.options.map(|settings| DecodeOptions {
+            indent: settings.indent,
+            strict: settings.strict,
+            expand_paths: settings.expand_paths.map(|mode| match mode {
+                PathMode::Off => ExpandPathsMode::Off,
+                PathMode::Safe => ExpandPathsMode::Safe,
+            }),
+        });
+        let result = try_decode_from_reader(input.as_bytes(), options);
+        if case.should_error {
+            assert!(result.is_err(), "{label}: expected decode error");
+            return;
+        }
+        let value = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+        let expected = case
+            .expected
+            .unwrap_or_else(|| panic!("{label}: missing expected JSON"));
+        let mut bytes = Vec::new();
+        write_json(&value, 0, &mut bytes).unwrap();
+        let actual: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| panic!("{label}: invalid JSON output: {error}"));
+        assert_eq!(actual, expected, "{label}");
+    });
+}
 
-        let Ok(parsed) = serde_json::from_str::<FixtureFile>(&contents) else {
-            continue;
-        };
-
-        fixtures.push(parsed);
+fn run_fixtures<O: DeserializeOwned>(category: &str, run: impl Fn(FixtureCase<O>, &str)) {
+    let root = std::env::var_os("TOON_SPEC_FIXTURES").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spec"),
+        PathBuf::from,
+    );
+    let dir = root.join(category);
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display())) {
+        let path = entry
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+            .path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
     }
+    assert!(!paths.is_empty(), "no JSON fixtures in {}", dir.display());
+    paths.sort();
 
-    fixtures
+    let mut cases = 0;
+    let mut errors = 0;
+    for path in paths {
+        let file = path.display();
+        let contents = fs::read(&path).unwrap_or_else(|error| panic!("{file}: {error}"));
+        let fixture: FixtureFile<O> =
+            serde_json::from_slice(&contents).unwrap_or_else(|error| panic!("{file}: {error}"));
+        assert_eq!(fixture.category, category, "{file}: wrong fixture category");
+        assert!(!fixture.tests.is_empty(), "{file}: missing test cases");
+        for case in fixture.tests {
+            let label = format!("{file}: {}", case.name);
+            cases += 1;
+            errors += usize::from(case.should_error);
+            run(case, &label);
+        }
+    }
+    eprintln!("{category} conformance: {cases} passed (including {errors} expected errors)");
 }
