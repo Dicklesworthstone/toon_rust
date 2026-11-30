@@ -184,14 +184,69 @@ fn reader_encoding_preserves_original_io_errors_even_after_a_complete_value() {
 }
 
 #[test]
+fn reader_encoding_stops_at_the_first_observed_eof() {
+    struct OneEofReader<'a> {
+        bytes: &'a [u8],
+        ended: bool,
+        chunk_size: usize,
+    }
+    impl Read for OneEofReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            if self.ended {
+                return Err(io::Error::other("reader was polled after EOF"));
+            }
+            let count = self.bytes.len().min(output.len()).min(self.chunk_size);
+            output[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            self.ended = count == 0;
+            Ok(count)
+        }
+    }
+
+    for input in [
+        "0",
+        "[]",
+        "{}",
+        "1234",
+        "true",
+        "null",
+        "\"text\"",
+        "{\"a\":1}",
+    ] {
+        let expected = encode_to_toon_lines(input, None).unwrap();
+        for bom in ["", "\u{feff}"] {
+            for suffix in ["", " \r\n\t"] {
+                let text = format!("{bom}{input}{suffix}");
+                for chunk_size in [1, 7] {
+                    let mut reader = OneEofReader {
+                        bytes: text.as_bytes(),
+                        ended: false,
+                        chunk_size,
+                    };
+                    let lines = encode_json_reader(&mut reader, None)
+                        .unwrap_or_else(|error| panic!("input={text:?}: {error}"));
+                    assert!(reader.ended, "the complete document must reach EOF");
+                    assert_eq!(lines.collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn reader_encoding_validates_generated_trailing_input_before_returning_lines() {
     struct EofProbe<R> {
         reader: R,
         eof: bool,
         bytes: usize,
+        reads: usize,
     }
     impl<R: Read> Read for EofProbe<R> {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
             let count = self.reader.read(buffer)?;
             self.eof |= count == 0 && !buffer.is_empty();
             self.bytes += count;
@@ -208,10 +263,15 @@ fn reader_encoding_validates_generated_trailing_input_before_returning_lines() {
             .chain(io::repeat(b' ').take(padding)),
         eof: false,
         bytes: 0,
+        reads: 0,
     };
     let lines = encode_json_reader(&mut input, None).unwrap();
     assert!(input.eof);
     assert_eq!(input.bytes, 11 + usize::try_from(padding).unwrap());
+    assert!(
+        input.reads < 1_024,
+        "JSON byte parsing must use buffered input reads"
+    );
     assert_eq!(lines.collect::<Vec<_>>(), ["first: 1"]);
 }
 
