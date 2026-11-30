@@ -147,29 +147,95 @@ impl From<JsonObject> for JsonValue {
 #[cfg(feature = "serde")]
 impl From<serde_json::Value> for JsonValue {
     fn from(value: serde_json::Value) -> Self {
-        match value {
-            serde_json::Value::Null => Self::Primitive(StringOrNumberOrBoolOrNull::Null),
-            serde_json::Value::Bool(value) => {
-                Self::Primitive(StringOrNumberOrBoolOrNull::Bool(value))
-            }
-            serde_json::Value::Number(value) => {
-                let number = value
-                    .as_f64()
-                    .unwrap_or_else(|| value.to_string().parse::<f64>().unwrap_or(f64::NAN));
-                Self::Primitive(StringOrNumberOrBoolOrNull::from_f64(number))
-            }
-            serde_json::Value::String(value) => {
-                Self::Primitive(StringOrNumberOrBoolOrNull::String(value))
-            }
-            serde_json::Value::Array(values) => {
-                Self::Array(values.into_iter().map(Self::from).collect())
-            }
-            serde_json::Value::Object(map) => {
-                let mut entries = Vec::with_capacity(map.len());
-                for (key, value) in map {
-                    entries.push((key, Self::from(value)));
+        enum Frame {
+            Array {
+                remaining: std::vec::IntoIter<serde_json::Value>,
+                values: JsonArray,
+            },
+            Object {
+                remaining: serde_json::map::IntoIter,
+                entries: JsonObject,
+                key: String,
+            },
+        }
+
+        // This conversion precedes the encoder's nesting check. Walk owned values with
+        // an explicit stack so a deeply nested serde value reaches that check safely.
+        let mut stack = Vec::new();
+        let mut next = value;
+        loop {
+            let mut completed = match next {
+                serde_json::Value::Null => Self::Primitive(JsonPrimitive::Null),
+                serde_json::Value::Bool(value) => Self::from(value),
+                serde_json::Value::Number(value) => {
+                    let number = value
+                        .as_f64()
+                        .unwrap_or_else(|| value.to_string().parse::<f64>().unwrap_or(f64::NAN));
+                    Self::from(number)
                 }
-                Self::Object(entries)
+                serde_json::Value::String(value) => Self::from(value),
+                serde_json::Value::Array(values) => {
+                    let capacity = values.len();
+                    let mut remaining = values.into_iter();
+                    if let Some(value) = remaining.next() {
+                        stack.push(Frame::Array {
+                            remaining,
+                            values: Vec::with_capacity(capacity),
+                        });
+                        next = value;
+                        continue;
+                    }
+                    Self::Array(Vec::new())
+                }
+                serde_json::Value::Object(map) => {
+                    let capacity = map.len();
+                    let mut remaining = map.into_iter();
+                    if let Some((key, value)) = remaining.next() {
+                        stack.push(Frame::Object {
+                            remaining,
+                            entries: Vec::with_capacity(capacity),
+                            key,
+                        });
+                        next = value;
+                        continue;
+                    }
+                    Self::Object(Vec::new())
+                }
+            };
+
+            loop {
+                match stack.pop() {
+                    Some(Frame::Array {
+                        mut remaining,
+                        mut values,
+                    }) => {
+                        values.push(completed);
+                        if let Some(value) = remaining.next() {
+                            stack.push(Frame::Array { remaining, values });
+                            next = value;
+                            break;
+                        }
+                        completed = Self::Array(values);
+                    }
+                    Some(Frame::Object {
+                        mut remaining,
+                        mut entries,
+                        key,
+                    }) => {
+                        entries.push((key, completed));
+                        if let Some((key, value)) = remaining.next() {
+                            stack.push(Frame::Object {
+                                remaining,
+                                entries,
+                                key,
+                            });
+                            next = value;
+                            break;
+                        }
+                        completed = Self::Object(entries);
+                    }
+                    None => return completed,
+                }
             }
         }
     }
@@ -178,23 +244,112 @@ impl From<serde_json::Value> for JsonValue {
 #[cfg(feature = "serde")]
 impl From<JsonValue> for serde_json::Value {
     fn from(value: JsonValue) -> Self {
-        match value {
-            JsonValue::Primitive(p) => match p {
-                StringOrNumberOrBoolOrNull::String(value) => Self::String(value),
-                StringOrNumberOrBoolOrNull::Number(value) => {
-                    serde_json::Number::from_f64(value).map_or(Self::Null, Self::Number)
-                }
-                StringOrNumberOrBoolOrNull::Bool(value) => Self::Bool(value),
-                StringOrNumberOrBoolOrNull::Null => Self::Null,
+        enum Frame {
+            Array {
+                remaining: std::vec::IntoIter<JsonValue>,
+                values: Vec<serde_json::Value>,
             },
-            JsonValue::Array(arr) => Self::Array(arr.into_iter().map(Self::from).collect()),
-            JsonValue::Object(obj) => {
-                let mut map = serde_json::Map::new();
-                for (key, val) in obj {
-                    map.insert(key, Self::from(val));
+            Object {
+                remaining: std::vec::IntoIter<(String, JsonValue)>,
+                map: serde_json::Map<String, serde_json::Value>,
+                key: String,
+            },
+        }
+
+        let mut stack = Vec::new();
+        let mut next = value;
+        loop {
+            let mut completed = match next {
+                JsonValue::Primitive(primitive) => match primitive {
+                    JsonPrimitive::String(value) => Self::String(value),
+                    JsonPrimitive::Number(value) => {
+                        serde_json::Number::from_f64(value).map_or(Self::Null, Self::Number)
+                    }
+                    JsonPrimitive::Bool(value) => Self::Bool(value),
+                    JsonPrimitive::Null => Self::Null,
+                },
+                JsonValue::Array(values) => {
+                    let capacity = values.len();
+                    let mut remaining = values.into_iter();
+                    if let Some(value) = remaining.next() {
+                        stack.push(Frame::Array {
+                            remaining,
+                            values: Vec::with_capacity(capacity),
+                        });
+                        next = value;
+                        continue;
+                    }
+                    Self::Array(Vec::new())
                 }
-                Self::Object(map)
+                JsonValue::Object(entries) => {
+                    let capacity = entries.len();
+                    let mut remaining = entries.into_iter();
+                    if let Some((key, value)) = remaining.next() {
+                        stack.push(Frame::Object {
+                            remaining,
+                            map: serde_json::Map::with_capacity(capacity),
+                            key,
+                        });
+                        next = value;
+                        continue;
+                    }
+                    Self::Object(serde_json::Map::new())
+                }
+            };
+
+            loop {
+                match stack.pop() {
+                    Some(Frame::Array {
+                        mut remaining,
+                        mut values,
+                    }) => {
+                        values.push(completed);
+                        if let Some(value) = remaining.next() {
+                            stack.push(Frame::Array { remaining, values });
+                            next = value;
+                            break;
+                        }
+                        completed = Self::Array(values);
+                    }
+                    Some(Frame::Object {
+                        mut remaining,
+                        mut map,
+                        key,
+                    }) => {
+                        // Preserve serde's last-value-wins handling of duplicate keys,
+                        // but do not recursively drop a replaced, deeply nested value.
+                        if let Some(replaced) = map.insert(key, completed) {
+                            discard_serde_value(replaced);
+                        }
+                        if let Some((key, value)) = remaining.next() {
+                            stack.push(Frame::Object {
+                                remaining,
+                                map,
+                                key,
+                            });
+                            next = value;
+                            break;
+                        }
+                        completed = Self::Object(map);
+                    }
+                    None => return completed,
+                }
             }
+        }
+    }
+}
+
+/// Drop a replaced serde value without recursive container destruction.
+#[cfg(feature = "serde")]
+fn discard_serde_value(value: serde_json::Value) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Array(values) => pending.extend(values),
+            serde_json::Value::Object(map) => {
+                pending.extend(map.into_iter().map(|(_, value)| value));
+            }
+            _ => {}
         }
     }
 }
@@ -257,5 +412,140 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expanded, value);
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde_conversions {
+        use super::*;
+        use crate::decode::decoders::MAX_NESTING_DEPTH;
+
+        fn nested_serde_value(depth: usize) -> serde_json::Value {
+            let mut value = serde_json::Value::Bool(true);
+            for level in 0..depth {
+                value = if level.is_multiple_of(2) {
+                    serde_json::Value::Array(vec![value])
+                } else {
+                    let mut map = serde_json::Map::new();
+                    map.insert("child".into(), value);
+                    serde_json::Value::Object(map)
+                };
+            }
+            value
+        }
+
+        #[test]
+        fn conversion_preserves_sibling_order_and_empty_containers() {
+            let source = r#"{"z":null,"items":[true,{"z":[],"a":{}},"text",[1.5,2.5]],"a":{"second":false,"first":42.5}}"#;
+            let value: serde_json::Value = serde_json::from_str(source).unwrap();
+            let converted = JsonValue::from(value);
+            assert_eq!(
+                converted,
+                JsonValue::Object(vec![
+                    ("z".into(), JsonValue::Primitive(JsonPrimitive::Null)),
+                    (
+                        "items".into(),
+                        JsonValue::Array(vec![
+                            JsonValue::from(true),
+                            JsonValue::Object(vec![
+                                ("z".into(), JsonValue::Array(vec![])),
+                                ("a".into(), JsonValue::Object(vec![])),
+                            ]),
+                            JsonValue::from("text"),
+                            JsonValue::Array(vec![JsonValue::from(1.5), JsonValue::from(2.5)]),
+                        ]),
+                    ),
+                    (
+                        "a".into(),
+                        JsonValue::Object(vec![
+                            ("second".into(), JsonValue::from(false)),
+                            ("first".into(), JsonValue::from(42.5)),
+                        ]),
+                    ),
+                ])
+            );
+            assert_eq!(serde_json::Value::from(converted).to_string(), source);
+        }
+
+        #[test]
+        fn conversion_preserves_binary64_normalization() {
+            assert_eq!(
+                JsonValue::from(serde_json::Value::from(9_007_199_254_740_993_u64)),
+                JsonValue::from(9_007_199_254_740_992.0)
+            );
+            let JsonValue::Primitive(JsonPrimitive::Number(zero)) =
+                JsonValue::from(serde_json::Value::from(-0.0))
+            else {
+                panic!("expected a normalized number");
+            };
+            assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
+
+            let values = JsonValue::Array(
+                [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0]
+                    .into_iter()
+                    .map(|value| JsonValue::Primitive(JsonPrimitive::Number(value)))
+                    .collect(),
+            );
+            let converted = serde_json::Value::from(values);
+            assert_eq!(converted.to_string(), "[null,null,null,-0.0]");
+        }
+
+        #[test]
+        fn conversions_walk_very_deep_owned_values_without_recursion() {
+            const DEPTH: usize = 20_000;
+            let converted = JsonValue::from(nested_serde_value(DEPTH));
+            let mut roundtrip = serde_json::Value::from(converted);
+            // Consume every container while inspecting it so test cleanup is iterative too.
+            for level in (0..DEPTH).rev() {
+                roundtrip = if level.is_multiple_of(2) {
+                    let serde_json::Value::Array(mut values) = roundtrip else {
+                        panic!("expected an array at level {level}");
+                    };
+                    assert_eq!(values.len(), 1);
+                    values.pop().unwrap()
+                } else {
+                    let serde_json::Value::Object(mut map) = roundtrip else {
+                        panic!("expected an object at level {level}");
+                    };
+                    assert_eq!(map.len(), 1);
+                    map.remove("child").unwrap()
+                };
+            }
+            assert_eq!(roundtrip, serde_json::Value::Bool(true));
+        }
+
+        #[test]
+        fn checked_encoders_reject_deep_serde_values_without_aborting() {
+            let boundary = nested_serde_value(MAX_NESTING_DEPTH);
+            let encoded = try_encode(boundary.clone(), None).unwrap();
+            assert_eq!(
+                try_decode(&encoded, None).unwrap(),
+                JsonValue::from(boundary)
+            );
+
+            for depth in [MAX_NESTING_DEPTH + 1, 20_000] {
+                assert!(try_encode(nested_serde_value(depth), None).is_err());
+                assert!(try_encode_lines(nested_serde_value(depth), None).is_err());
+                assert!(try_encode_lines_iter(nested_serde_value(depth), None).is_err());
+                assert!(try_encode_stream_events(nested_serde_value(depth), None).is_err());
+                assert!(try_encode_stream_events_iter(nested_serde_value(depth), None).is_err());
+            }
+        }
+
+        #[test]
+        fn duplicate_keys_replace_deep_values_without_recursive_destruction() {
+            let mut nested = JsonValue::from(true);
+            for _ in 0..20_000 {
+                nested = JsonValue::Array(vec![nested]);
+            }
+            let value = JsonValue::Object(vec![
+                ("first".into(), nested),
+                ("middle".into(), JsonValue::from("kept")),
+                ("first".into(), JsonValue::from(false)),
+            ]);
+            assert_eq!(
+                serde_json::Value::from(value).to_string(),
+                r#"{"first":false,"middle":"kept"}"#
+            );
+        }
     }
 }
