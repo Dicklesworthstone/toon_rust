@@ -512,8 +512,9 @@ yield cooperatively between batches, while each individual line is parsed to com
 After input ends, retained-index finalization, safe path expansion, object-fragment merges
 within expansion, obsolete-value disposal, and final JSON conversion continue yielding in
 batches of 64 traversal steps. Dropping the future stops these traversals without polling the
-input again. Individual keys and lines, duplicate-fragment merges and array-item attachment
-during input, and destruction of retained state after cancellation still run to completion.
+input again. Completed array items also finalize cooperatively before the next event is read,
+releasing each row's private indexes promptly. Individual keys and lines, duplicate-fragment
+merges during input, and destruction of retained state after cancellation still run to completion.
 
 Encoding retains the normalized input value and checks array eligibility before emitting
 its header. Decoding retains open container state and the current line's events, including

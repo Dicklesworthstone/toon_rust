@@ -227,9 +227,9 @@ pub async fn decode_stream_async(
 
 /// Try to decode a TOON string asynchronously.
 ///
-/// After input ends, private-index finalization, safe path expansion, and JSON conversion
-/// yield between bounded batches of tree entries. Individual input lines and keys, and
-/// duplicate-fragment merges and array-item attachment during input, run to completion.
+/// Completed array items, private-index finalization, safe path expansion, and JSON
+/// conversion yield between bounded batches of tree entries. Individual input lines and
+/// keys, and duplicate-fragment merges during input, still run to completion.
 /// Cancelling stops traversal and input polling; destruction of retained state is synchronous.
 ///
 /// # Errors
@@ -287,7 +287,10 @@ async fn build_value_from_async_events(
 
     let mut builder = NodeBuilder::with_options(options);
     while let Some(event) = stream.next().await {
-        builder.push(event?)?;
+        builder.begin_push(event?)?;
+        // Finish this row before polling the next event, releasing its private indexes
+        // promptly without traversing a wide completed object in a single task poll.
+        complete_cooperatively(|| Ok(builder.step_pending())).await?;
     }
     let mut finalizer = builder.into_finalizer()?;
     let node = complete_cooperatively(|| Ok(finalizer.step())).await?;
@@ -417,6 +420,88 @@ mod tests {
     impl Wake for WakeCounter {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct ReadyEventSource {
+        events: std::vec::IntoIter<JsonStreamEvent>,
+        probe: Rc<SourceProbe>,
+    }
+
+    impl Stream for ReadyEventSource {
+        type Item = Result<JsonStreamEvent>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.probe.polls.set(self.probe.polls.get() + 1);
+            Poll::Ready(self.events.next().map(Ok))
+        }
+    }
+
+    impl Drop for ReadyEventSource {
+        fn drop(&mut self) {
+            self.probe.dropped.set(true);
+        }
+    }
+
+    #[test]
+    fn array_item_finalization_yields_before_reading_the_next_event() {
+        use crate::options::ExpandPathsMode;
+
+        let count = STEPS_PER_YIELD * 16;
+        let mut events = vec![
+            JsonStreamEvent::StartArray { length: 1 },
+            JsonStreamEvent::StartObject,
+        ];
+        for position in 0..count {
+            events.push(JsonStreamEvent::Key {
+                key: format!("field.value{position}"),
+                was_quoted: true,
+            });
+            events.push(JsonStreamEvent::Primitive {
+                value: crate::JsonPrimitive::Bool(position.is_multiple_of(2)),
+            });
+        }
+        events.push(JsonStreamEvent::EndObject);
+        let row_events = events.len();
+        events.push(JsonStreamEvent::EndArray);
+        let expected = JsonValue::Array(vec![JsonValue::Object(
+            (0..count)
+                .map(|position| (format!("field.value{position}"), position.is_multiple_of(2).into()))
+                .collect(),
+        )]);
+
+        for expand_paths in [ExpandPathsMode::Off, ExpandPathsMode::Safe] {
+            for cancel in [false, true] {
+                let probe = Rc::new(SourceProbe::default());
+                let source = ReadyEventSource {
+                    events: events.clone().into_iter(),
+                    probe: Rc::clone(&probe),
+                };
+                let options = crate::options::resolve_decode_options(Some(crate::DecodeOptions {
+                    expand_paths: Some(expand_paths),
+                    ..Default::default()
+                }));
+                let mut future = Box::pin(build_value_from_async_events(source, &options));
+                let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+                let waker = Waker::from(Arc::clone(&counter));
+                let mut context = Context::from_waker(&waker);
+
+                // This source is always ready. These handoffs must come from finalizing
+                // the completed row, before the following EndArray or EOF is requested.
+                for handoff in 1..=2 {
+                    assert!(future.as_mut().poll(&mut context).is_pending());
+                    assert_eq!(probe.polls.get(), row_events);
+                    assert_eq!(counter.0.load(Ordering::Relaxed), handoff);
+                }
+                if cancel {
+                    drop(future);
+                    assert_eq!(probe.polls.get(), row_events);
+                } else {
+                    assert_eq!(run(future).unwrap(), expected);
+                    assert_eq!(probe.polls.get(), events.len() + 1);
+                }
+                assert!(probe.dropped.get());
+            }
         }
     }
 

@@ -219,12 +219,6 @@ enum BuildValue {
     Object(BuildObject),
 }
 
-impl BuildValue {
-    fn into_node(self) -> NodeValue {
-        TreeConverter::new(self).finish()
-    }
-}
-
 impl TreeSource for BuildValue {
     type Output = NodeValue;
     type Items = std::iter::Empty<Self>;
@@ -422,6 +416,7 @@ impl EventValidator {
 pub(crate) struct NodeBuilder {
     state: BuildState,
     validator: EventValidator,
+    pending_array_item: Option<NodeFinalizer>,
 }
 
 /// Strip private indexes without converting every member in one call.
@@ -451,6 +446,7 @@ impl NodeBuilder {
                 expand_paths: ExpandPathsMode::Off,
             },
             validator: EventValidator::default(),
+            pending_array_item: None,
         }
     }
 
@@ -461,8 +457,37 @@ impl NodeBuilder {
     }
 
     pub(crate) fn push(&mut self, event: JsonStreamEvent) -> Result<()> {
+        self.begin_push(event)?;
+        while self.step_pending().is_none() {}
+        Ok(())
+    }
+
+    /// Accept an event without traversing a completed array item's retained indexes.
+    /// Drain `step_pending` before accepting another event or finalizing the document.
+    pub(crate) fn begin_push(&mut self, event: JsonStreamEvent) -> Result<()> {
+        if self.pending_array_item.is_some() {
+            return Err(ToonError::event_stream(
+                "Array-item attachment must finish before accepting another event",
+            ));
+        }
         self.validator.accept(&event)?;
-        apply_event(&mut self.state, event)
+        self.pending_array_item = apply_event(&mut self.state, event)?;
+        Ok(())
+    }
+
+    /// Advance array-item finalization by one tree step, attaching it only when complete.
+    /// `Some(())` also denotes an idle builder, so callers can drain after every event.
+    pub(crate) fn step_pending(&mut self) -> Option<()> {
+        let Some(finalizer) = &mut self.pending_array_item else {
+            return Some(());
+        };
+        let node = finalizer.step()?;
+        self.pending_array_item = None;
+        let Some(BuildContext::Array { items }) = self.state.stack.last_mut() else {
+            unreachable!("pending array item has an open array");
+        };
+        items.push(node);
+        Some(())
     }
 
     pub(crate) fn finish(self) -> Result<NodeValue> {
@@ -478,6 +503,11 @@ impl NodeBuilder {
 
     /// Validate the complete event stream and prepare its unexpanded result for traversal.
     pub(crate) fn into_finalizer(self) -> Result<NodeFinalizer> {
+        if self.pending_array_item.is_some() {
+            return Err(ToonError::event_stream(
+                "Array-item attachment must finish before finalizing the document",
+            ));
+        }
         self.validator.finish()?;
         let root = self
             .state
@@ -536,7 +566,7 @@ pub fn node_to_json(value: NodeValue) -> JsonValue {
     TreeConverter::new(value).finish()
 }
 
-fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
+fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<Option<NodeFinalizer>> {
     match event {
         JsonStreamEvent::StartObject => {
             state.stack.push(BuildContext::Object {
@@ -552,7 +582,7 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
                 return Err(ToonError::mismatched_end("Object", "Array"));
             };
             let node = BuildValue::Object(object);
-            attach(state, node, "Object endObject event without preceding key")?;
+            return attach(state, node, "Object endObject event without preceding key");
         }
         JsonStreamEvent::StartArray { .. } => {
             state.stack.push(BuildContext::Array { items: Vec::new() });
@@ -564,11 +594,11 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
             let BuildContext::Array { items } = context else {
                 return Err(ToonError::mismatched_end("Array", "Object"));
             };
-            attach(
+            return attach(
                 state,
                 BuildValue::Array(items),
                 "Array endArray event without preceding key",
-            )?;
+            );
         }
         JsonStreamEvent::Key { key, was_quoted } => {
             let Some(BuildContext::Object { current_key, .. }) = state.stack.last_mut() else {
@@ -580,24 +610,32 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
             *current_key = Some((key, was_quoted));
         }
         JsonStreamEvent::Primitive { value } => {
-            attach(
+            return attach(
                 state,
                 BuildValue::Primitive(value),
                 "Primitive event without preceding key in object",
-            )?;
+            );
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// Attach a finished value to the innermost open container, or make it the root.
-fn attach(state: &mut BuildState, node: BuildValue, missing_key: &str) -> Result<()> {
+fn attach(
+    state: &mut BuildState,
+    node: BuildValue,
+    missing_key: &str,
+) -> Result<Option<NodeFinalizer>> {
     let strict = state.strict;
     let preserve_entries = state.expand_paths == ExpandPathsMode::Safe;
     match state.stack.last_mut() {
         None => state.root = Some(node),
-        Some(BuildContext::Array { items }) => items.push(node.into_node()),
+        Some(BuildContext::Array { .. }) => {
+            // Array items cannot receive later fragments. Retire their indexes before
+            // reading the next event, but let async consumers yield during that walk.
+            return Ok(Some(NodeFinalizer(TreeConverter::new(node))));
+        }
         Some(BuildContext::Object {
             object,
             current_key,
@@ -614,7 +652,7 @@ fn attach(state: &mut BuildState, node: BuildValue, missing_key: &str) -> Result
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 const fn placeholder() -> BuildValue {
@@ -663,6 +701,217 @@ fn merge_object_into(target: &mut BuildObject, source: BuildObject, strict: bool
 mod tests {
     use super::*;
     use crate::StringOrNumberOrBoolOrNull;
+
+    #[test]
+    fn array_item_attachment_defers_and_bounds_wide_object_finalization() {
+        let count = 1_024;
+        let mut builder = NodeBuilder::new(true);
+        builder
+            .push(JsonStreamEvent::StartArray { length: 1 })
+            .unwrap();
+        builder.push(JsonStreamEvent::StartObject).unwrap();
+        for position in 0_usize..count {
+            builder
+                .push(JsonStreamEvent::Key {
+                    key: format!("field.value{position}"),
+                    was_quoted: position.is_multiple_of(2),
+                })
+                .unwrap();
+            builder.push(prim(&position.to_string())).unwrap();
+        }
+        builder.begin_push(JsonStreamEvent::EndObject).unwrap();
+        assert!(matches!(builder.state.stack.last(), Some(BuildContext::Array { items }) if items.is_empty()));
+        assert!(matches!(
+            &builder.pending_array_item.as_ref().unwrap().0.pending,
+            Some(BuildValue::Object(row)) if row.entries.len() == count && row.index.len() == count
+        ));
+        for _ in 0..count {
+            assert!(
+                builder.step_pending().is_none(),
+                "one step cannot finalize the entire row"
+            );
+        }
+        assert!(matches!(builder.state.stack.last(), Some(BuildContext::Array { items }) if items.is_empty()));
+        let mut finished = false;
+        for _ in 0..count * 3 {
+            if builder.step_pending().is_some() {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "row attachment must make bounded progress");
+        assert!(builder.pending_array_item.is_none());
+        assert_eq!(builder.step_pending(), Some(()));
+        builder.push(JsonStreamEvent::EndArray).unwrap();
+        let NodeValue::Array(items) = builder.finish().unwrap() else {
+            panic!("array expected");
+        };
+        assert_eq!(items.len(), 1);
+        let NodeValue::Object(row) = &items[0] else {
+            panic!("object row expected");
+        };
+        assert_eq!(row.entries.len(), count);
+        assert_eq!(row.quoted_entries.len(), count / 2);
+        for (position, (key, value)) in row.entries.iter().enumerate() {
+            assert_eq!(key, &format!("field.value{position}"));
+            assert_eq!(
+                value,
+                &NodeValue::Primitive(JsonPrimitive::String(position.to_string()))
+            );
+            assert_eq!(
+                row.quoted_entries.contains(&position),
+                position.is_multiple_of(2)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_array_attachment_rejects_later_events_and_finalization() {
+        let pending_builder = || {
+            let mut builder = NodeBuilder::new(true);
+            for event in [
+                JsonStreamEvent::StartArray { length: 1 },
+                JsonStreamEvent::StartObject,
+                key("x"),
+                prim_num(1.0),
+            ] {
+                builder.push(event).unwrap();
+            }
+            builder.begin_push(JsonStreamEvent::EndObject).unwrap();
+            builder
+        };
+        let mut builder = pending_builder();
+        for error in [
+            builder.begin_push(JsonStreamEvent::EndArray).unwrap_err(),
+            builder.push(prim("must not be attached")).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "Event stream error: Array-item attachment must finish before accepting another event"
+            );
+        }
+        assert!(matches!(
+            pending_builder().into_finalizer(),
+            Err(ToonError::EventStream { message })
+                if message == "Array-item attachment must finish before finalizing the document"
+        ));
+        assert_eq!(
+            pending_builder().finish().unwrap_err().to_string(),
+            "Event stream error: Array-item attachment must finish before finalizing the document"
+        );
+        while builder.step_pending().is_none() {}
+        builder.begin_push(JsonStreamEvent::EndArray).unwrap();
+        assert_eq!(builder.step_pending(), Some(()));
+        assert_eq!(builder.step_pending(), Some(()));
+        assert_eq!(
+            node_to_json(builder.finish().unwrap()),
+            JsonValue::Array(vec![object(&[("x", JsonValue::from(1.0))])])
+        );
+    }
+
+    #[test]
+    fn resumable_nested_rows_preserve_duplicate_merges_and_quote_provenance() {
+        let events = [
+            JsonStreamEvent::StartArray { length: 2 },
+            JsonStreamEvent::StartArray { length: 1 },
+            JsonStreamEvent::StartObject,
+            quoted_key("literal.path"),
+            prim_num(1.0),
+            key("record"),
+            JsonStreamEvent::StartObject,
+            quoted_key("x.dot"),
+            prim_num(2.0),
+            JsonStreamEvent::EndObject,
+            key("record"),
+            JsonStreamEvent::StartObject,
+            key("y"),
+            prim_num(3.0),
+            JsonStreamEvent::EndObject,
+            key("literal.path"),
+            prim_num(4.0),
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndArray,
+            JsonStreamEvent::StartObject,
+            key("after"),
+            prim_num(5.0),
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndArray,
+        ];
+        let mut builder = NodeBuilder::new(false);
+        for event in events {
+            builder.begin_push(event).unwrap();
+            while builder.step_pending().is_none() {}
+        }
+        let node = builder.finish().unwrap();
+        let NodeValue::Array(outer) = &node else {
+            panic!("outer array expected");
+        };
+        let NodeValue::Array(inner) = &outer[0] else {
+            panic!("nested array expected");
+        };
+        let NodeValue::Object(row) = &inner[0] else {
+            panic!("nested object row expected");
+        };
+        assert!(row.quoted_entries.is_empty());
+        let NodeValue::Object(record) = &row.entries[1].1 else {
+            panic!("merged record expected");
+        };
+        assert_eq!(record.quoted_entries, HashSet::from([0]));
+        assert_eq!(
+            node_to_json(node),
+            JsonValue::Array(vec![
+                JsonValue::Array(vec![object(&[
+                    ("literal.path", JsonValue::from(4.0)),
+                    (
+                        "record",
+                        object(&[("x.dot", JsonValue::from(2.0)), ("y", JsonValue::from(3.0))])
+                    ),
+                ])]),
+                object(&[("after", JsonValue::from(5.0))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn resumable_safe_array_rows_keep_quoted_and_expandable_occurrences_distinct() {
+        let events = [
+            JsonStreamEvent::StartArray { length: 1 },
+            JsonStreamEvent::StartObject,
+            quoted_key("a.b"),
+            prim_num(1.0),
+            key("a.b"),
+            prim_num(2.0),
+            key("a"),
+            JsonStreamEvent::StartObject,
+            key("c"),
+            prim_num(3.0),
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndArray,
+        ];
+        for strict in [true, false] {
+            let options = crate::options::resolve_decode_options(Some(crate::DecodeOptions {
+                strict: Some(strict),
+                expand_paths: Some(ExpandPathsMode::Safe),
+                ..Default::default()
+            }));
+            let mut builder = NodeBuilder::with_options(&options);
+            for event in events.iter().cloned() {
+                builder.begin_push(event).unwrap();
+                while builder.step_pending().is_none() {}
+            }
+            assert_eq!(
+                node_to_json(builder.finish().unwrap()),
+                JsonValue::Array(vec![object(&[
+                    ("a.b", JsonValue::from(1.0)),
+                    (
+                        "a",
+                        object(&[("b", JsonValue::from(2.0)), ("c", JsonValue::from(3.0))])
+                    ),
+                ])])
+            );
+        }
+    }
 
     #[test]
     fn finalization_yields_between_entries_and_preserves_quotation() {
