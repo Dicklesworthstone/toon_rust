@@ -321,13 +321,12 @@ impl IncrementalDecoder {
     fn process_line(&mut self, line: &ParsedLine) -> Result<()> {
         loop {
             let Some(frame) = self.stack.last_mut() else {
-                if self.strict {
-                    return Err(ToonError::validation(
-                        line.line_number,
-                        "Unexpected content after the document root",
-                    ));
-                }
-                return Ok(());
+                // Lenient counts may extend an array, but content outside its completed
+                // root has no place in the decoded value and must never be discarded.
+                return Err(ToonError::validation(
+                    line.line_number,
+                    "Unexpected content after the document root",
+                ));
             };
             match frame {
                 Frame::Object {
@@ -817,6 +816,54 @@ mod tests {
                 }
             }
             assert!(stream.next().is_none(), "failed streams are fused: {input}");
+        }
+    }
+
+    #[test]
+    fn trailing_root_content_stops_fallible_sources_in_both_modes() {
+        for strict in [true, false] {
+            for input in [
+                "[1]: 1\nother: 2",
+                "[1]:\n  - 1\nother: 2",
+                "[1]{id}:\n  1\nother: 2",
+                "[0]:\nother: 2",
+            ] {
+                let read = Cell::new(0);
+                let lines = input
+                    .lines()
+                    .map(|line| {
+                        read.set(read.get() + 1);
+                        Ok(line.to_string())
+                    })
+                    .chain(std::iter::from_fn(|| {
+                        panic!("the decoder read past trailing root content")
+                    }));
+                let mut stream = decode_stream_from_lines(
+                    lines,
+                    Some(DecodeStreamOptions {
+                        strict: Some(strict),
+                        ..Default::default()
+                    }),
+                );
+                let error = loop {
+                    match stream.next() {
+                        Some(Ok(_)) => {}
+                        Some(Err(error)) => break error,
+                        None => panic!("trailing content was accepted: {input}"),
+                    }
+                };
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Validation error at line {}: Unexpected content after the document root",
+                        input.lines().count()
+                    ),
+                    "strict={strict}, input={input:?}"
+                );
+                assert_eq!(read.get(), input.lines().count());
+                assert!(stream.next().is_none());
+                assert!(stream.next().is_none());
+            }
         }
     }
 

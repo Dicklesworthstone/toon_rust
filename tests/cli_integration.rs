@@ -281,6 +281,62 @@ fn decode_with_no_strict_allows_invalid_indentation() {
         .success();
 }
 
+#[test]
+fn lenient_decode_rejects_trailing_root_content_in_every_output_mode() {
+    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+        for input in [
+            "[1]: 1\nimportant: 2\n",
+            "[1]:\n  - 1\nimportant: 2\n",
+            "[1]{id}:\n  1\nimportant: 2\n",
+            "[0]:\nimportant: 2\n",
+        ] {
+            toon()
+                .args(["--decode", "--no-strict"])
+                .args(flags)
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "Unexpected content after the document root",
+                ))
+                .stderr(predicate::str::contains("Token estimates").not());
+        }
+    }
+}
+
+#[test]
+fn lenient_trailing_content_does_not_replace_input_or_existing_output() {
+    let tmp = TempDir::new().unwrap();
+    let input_path = tmp.path().join("input.toon");
+    let output_path = tmp.path().join("output.json");
+    let input = "[1]:\n  - 1\nimportant: 2\n";
+    fs::write(&input_path, input).unwrap();
+    fs::write(&output_path, "previous document\n").unwrap();
+    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+        for destination in [&input_path, &output_path] {
+            toon()
+                .args(["--decode", "--no-strict"])
+                .args(flags)
+                .arg(&input_path)
+                .arg("-o")
+                .arg(destination)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(
+                    "Unexpected content after the document root",
+                ))
+                .stderr(predicate::str::contains("Decoded").not());
+            assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
+            assert_eq!(
+                fs::read_to_string(&output_path).unwrap(),
+                "previous document\n"
+            );
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        }
+    }
+}
+
 // ============================================================================
 // Mode Auto-Detection Tests
 // ============================================================================

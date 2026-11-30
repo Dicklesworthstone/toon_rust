@@ -524,6 +524,60 @@ mod tests {
     }
 
     #[test]
+    fn async_trailing_root_content_errors_without_polling_more_input() {
+        for strict in [true, false] {
+            for input in [
+                "[1]: 1\nother: 2",
+                "[1]:\n  - 1\nother: 2",
+                "[1]{id}:\n  1\nother: 2",
+                "[0]:\nother: 2",
+            ] {
+                let lines =
+                    input
+                        .lines()
+                        .map(|line| Ok(line.to_string()))
+                        .chain(std::iter::from_fn(|| {
+                            panic!("async decoder read past trailing root content")
+                        }));
+                let (source, probe) = TestLineSource::new(lines, true);
+                let mut stream = AsyncDecodeLineStream::new(
+                    source,
+                    Some(DecodeStreamOptions {
+                        strict: Some(strict),
+                        ..Default::default()
+                    }),
+                );
+                let mut context = Context::from_waker(Waker::noop());
+                let error = loop {
+                    match Pin::new(&mut stream).poll_next(&mut context) {
+                        Poll::Ready(Some(Err(error))) => break error,
+                        Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+                        Poll::Ready(None) => panic!("trailing content was accepted: {input}"),
+                    }
+                };
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Validation error at line {}: Unexpected content after the document root",
+                        input.lines().count()
+                    )
+                );
+                assert_eq!(probe.advances.get(), input.lines().count());
+                let polls = probe.polls.get();
+                for _ in 0..STEPS_PER_YIELD * 2 {
+                    assert!(matches!(
+                        Pin::new(&mut stream).poll_next(&mut context),
+                        Poll::Ready(None)
+                    ));
+                }
+                assert_eq!(probe.polls.get(), polls);
+                drop(stream);
+                assert!(probe.dropped.get());
+            }
+        }
+    }
+
+    #[test]
     fn async_line_sources_validate_eof_once_and_remain_exhausted() {
         for input in ["", "[1]:\n  - 1", "[2]:\n  - 1", "[1]: 1\nother: 2"] {
             let expected =
@@ -659,6 +713,46 @@ mod tests {
                 }
                 assert!(probe.dropped.get());
             }
+        }
+    }
+
+    #[test]
+    fn async_materialization_rejects_lenient_trailing_roots() {
+        for input in [
+            "[1]: 1\nother: 2",
+            "[1]:\n  - 1\nother: 2",
+            "[1]{id}:\n  1\nother: 2",
+            "[0]:\nother: 2",
+        ] {
+            let options = Some(crate::options::DecodeOptions {
+                strict: Some(false),
+                ..Default::default()
+            });
+            let expected = format!(
+                "Validation error at line {}: Unexpected content after the document root",
+                input.lines().count()
+            );
+            assert_eq!(
+                run(try_decode_async(input, options.clone()))
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            let lines = input
+                .lines()
+                .map(|line| Ok(line.to_string()))
+                .chain(std::iter::from_fn(|| {
+                    panic!("async materialization read past trailing root content")
+                }));
+            let (source, probe) = TestLineSource::new(lines, true);
+            assert_eq!(
+                run(try_decode_from_async_lines(source, options))
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(probe.advances.get(), input.lines().count());
+            assert!(probe.dropped.get());
         }
     }
 

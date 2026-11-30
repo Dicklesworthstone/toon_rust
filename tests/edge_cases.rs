@@ -632,10 +632,36 @@ fn indentation_depth_jump_is_an_error() {
 
 #[test]
 fn content_after_a_root_array_is_an_error() {
-    assert_eq!(
-        decode_strict_err("[2]: a,b\nc: 1"),
-        "Validation error at line 2: Unexpected content after the document root"
-    );
+    for strict in [true, false] {
+        for (input, line_number) in [
+            ("[2]: a,b\nc: 1", 2),
+            ("[1]:\n  - a\nc: 1", 3),
+            ("[1]{id}:\n  1\nc: 1", 3),
+            ("[0]:\nc: 1", 2),
+            ("[0]{id}:\nc: 1", 2),
+            ("[1]: a\n\n  \"bad\\x\"", 3),
+        ] {
+            let options = Some(DecodeOptions {
+                strict: Some(strict),
+                ..Default::default()
+            });
+            let expected = format!(
+                "Validation error at line {line_number}: Unexpected content after the document root"
+            );
+            assert_eq!(
+                try_decode(input, options.clone()).unwrap_err().to_string(),
+                expected,
+                "strict={strict}, input={input:?}"
+            );
+            assert_eq!(
+                toon::try_decode_from_lines(input.split('\n').map(str::to_owned), options)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "strict={strict}, input={input:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -648,6 +674,18 @@ fn lenient_declared_length_never_truncates() {
         decode_lenient("t[1]{x}:\n  1\n  2\nz: 1"),
         serde_json::json!({ "t": [{ "x": 1.0 }, { "x": 2.0 }], "z": 1.0 })
     );
+    for input in [
+        "[1]: a,b\n\n",
+        "[1]:\n  - a\n\n  - b\n\n",
+        "[0]:\n  - a\n  - b\n",
+    ] {
+        assert_eq!(decode_lenient(input), serde_json::json!(["a", "b"]));
+    }
+    assert_eq!(
+        decode_lenient("[1]{x}:\n  1\n\n  2\n\n"),
+        serde_json::json!([{ "x": 1.0 }, { "x": 2.0 }])
+    );
+    assert_eq!(decode_lenient("[0]:\n\n"), serde_json::json!([]));
 }
 
 #[test]
