@@ -1,15 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::iter::FusedIterator;
 use std::sync::Arc;
 
 use crate::encode::folding::try_fold_key_chain_with_siblings;
 use crate::encode::normalize::{is_array_of_primitives, is_json_primitive, validate_nesting_depth};
-use crate::encode::primitives::{
-    encode_and_join_primitives, encode_key, encode_primitive, format_header,
-};
+use crate::encode::primitives::{encode_key, encode_primitive, format_header};
 use crate::options::{KeyFoldingMode, ResolvedEncodeOptions};
 use crate::shared::constants::{DOT, LIST_ITEM_MARKER, LIST_ITEM_PREFIX};
-use crate::{JsonArray, JsonObject, JsonPrimitive, JsonValue};
+use crate::{JsonArray, JsonObject, JsonValue};
 
 /// Encode a value using resolved options.
 ///
@@ -287,26 +285,19 @@ impl Iterator for EncodeLines {
                     depth,
                 } => {
                     if let Some(JsonValue::Object(entries)) = rows.next() {
-                        let values: Vec<JsonPrimitive> = header
-                            .iter()
-                            .map(|key| {
-                                let Some(JsonValue::Primitive(value)) = object_get(&entries, key)
-                                else {
-                                    unreachable!("validated tabular row");
-                                };
-                                value.clone()
-                            })
-                            .collect();
+                        let line = encode_tabular_row(
+                            &entries,
+                            &header,
+                            depth,
+                            self.options.indent,
+                            self.options.delimiter,
+                        );
                         self.stack.push(EncodeFrame::Tabular {
                             rows,
                             header,
                             depth,
                         });
-                        return Some(indented_line(
-                            depth,
-                            &encode_and_join_primitives(&values, self.options.delimiter),
-                            self.options.indent,
-                        ));
+                        return Some(line);
                     }
                 }
             }
@@ -335,21 +326,91 @@ fn extract_tabular_header(rows: &JsonArray) -> Option<Vec<String>> {
         return None;
     }
     let header: Vec<String> = first.iter().map(|(key, _)| key.clone()).collect();
+    // A tabular schema has one column per distinct key. JsonObject also permits
+    // duplicate entries; keep those in list form instead of repeating the first
+    // value for a key or silently dropping another column.
+    if header.iter().collect::<HashSet<_>>().len() != header.len() {
+        return None;
+    }
     rows.iter()
         .all(|row| {
             let JsonValue::Object(entries) = row else {
                 return false;
             };
-            entries.len() == header.len()
-                && header
-                    .iter()
-                    .all(|key| object_get(entries, key).is_some_and(is_json_primitive))
+            if entries.len() != header.len() {
+                return false;
+            }
+            if has_header_order(entries, &header) {
+                return entries.iter().all(|(_, value)| is_json_primitive(value));
+            }
+
+            // Reordered rows are eligible too. Index them once rather than
+            // scanning all their entries for every field of a wide schema.
+            let values: HashMap<&str, &JsonValue> = entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect();
+            values.len() == header.len()
+                && header.iter().all(|key| {
+                    values
+                        .get(key.as_str())
+                        .is_some_and(|value| is_json_primitive(value))
+                })
         })
         .then_some(header)
 }
 
-fn object_get<'a>(entries: &'a JsonObject, key: &str) -> Option<&'a JsonValue> {
-    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+fn has_header_order(entries: &JsonObject, header: &[String]) -> bool {
+    entries
+        .iter()
+        .zip(header)
+        .all(|((key, _), expected)| key == expected)
+}
+
+fn encode_tabular_row(
+    entries: &JsonObject,
+    header: &[String],
+    depth: usize,
+    indent_size: usize,
+    delimiter: char,
+) -> String {
+    if has_header_order(entries, header) {
+        return encode_tabular_values(
+            entries.iter().map(|(_, value)| value),
+            depth,
+            indent_size,
+            delimiter,
+        );
+    }
+    let values: HashMap<&str, &JsonValue> = entries
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
+    encode_tabular_values(
+        header.iter().map(|key| values[key.as_str()]),
+        depth,
+        indent_size,
+        delimiter,
+    )
+}
+
+fn encode_tabular_values<'a>(
+    values: impl Iterator<Item = &'a JsonValue>,
+    depth: usize,
+    indent_size: usize,
+    delimiter: char,
+) -> String {
+    let mut line = indented_line(depth, "", indent_size);
+    for (index, value) in values.enumerate() {
+        let JsonValue::Primitive(value) = value else {
+            unreachable!("validated tabular row");
+        };
+        if index > 0 {
+            line.push(delimiter);
+        }
+        line.push_str(&encode_primitive(value, delimiter));
+    }
+    line
 }
 
 fn indented_line(depth: usize, content: &str, indent_size: usize) -> String {
@@ -516,6 +577,137 @@ mod tests {
             panic!("expected deferred tabular rows");
         };
         assert_eq!(rows.len(), 9_999);
+    }
+
+    #[test]
+    fn wide_tabular_rows_follow_the_first_row_order_for_every_delimiter() {
+        const COLUMNS: usize = 4_096;
+        let keys: Vec<String> = (0..COLUMNS).map(|column| format!("c{column}")).collect();
+        let rows: Vec<JsonValue> = (0..3)
+            .map(|row| {
+                let mut entries: JsonObject = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(column, key)| (key.clone(), JsonValue::from(format!("r{row}c{column}"))))
+                    .collect();
+                if row == 1 {
+                    entries.rotate_left(COLUMNS / 3);
+                } else if row == 2 {
+                    entries.reverse();
+                }
+                JsonValue::Object(entries)
+            })
+            .collect();
+
+        for delimiter in [',', '\t', '|'] {
+            let separator = delimiter.to_string();
+            let mut expected = vec![format!(
+                "[3{}]{{{}}}:",
+                if delimiter == ',' { "" } else { &separator },
+                keys.join(&separator)
+            )];
+            for row in 0..3 {
+                expected.push(format!(
+                    "  {}",
+                    (0..COLUMNS)
+                        .map(|column| format!("r{row}c{column}"))
+                        .collect::<Vec<_>>()
+                        .join(&separator)
+                ));
+            }
+            let lines: Vec<String> = encode_lines_iter(
+                JsonValue::Array(rows.clone()),
+                Some(EncodeOptions {
+                    delimiter: Some(delimiter),
+                    ..Default::default()
+                }),
+            )
+            .collect();
+            assert_eq!(lines, expected);
+            let decoded = crate::try_decode(&lines.join("\n"), None).unwrap();
+            let JsonValue::Array(decoded_rows) = decoded else {
+                panic!("expected tabular rows");
+            };
+            for (row, value) in decoded_rows.into_iter().enumerate() {
+                let JsonValue::Object(entries) = value else {
+                    panic!("expected a tabular object");
+                };
+                assert_eq!(entries.len(), COLUMNS);
+                for (column, (key, value)) in entries.into_iter().enumerate() {
+                    assert_eq!(key, keys[column]);
+                    assert_eq!(value, JsonValue::from(format!("r{row}c{column}")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_tabular_keys_fall_back_without_replacing_values() {
+        let duplicate = JsonValue::Object(vec![
+            ("a".into(), JsonValue::from(1_i64)),
+            ("a".into(), JsonValue::from(2_i64)),
+        ]);
+        let distinct = JsonValue::Object(vec![
+            ("a".into(), JsonValue::from(3_i64)),
+            ("b".into(), JsonValue::from(4_i64)),
+        ]);
+        for (rows, expected) in [
+            (
+                vec![duplicate.clone(), distinct.clone()],
+                "[2]:\n  - a: 1\n    a: 2\n  - a: 3\n    b: 4",
+            ),
+            (
+                vec![distinct, duplicate],
+                "[2]:\n  - a: 3\n    b: 4\n  - a: 1\n    a: 2",
+            ),
+        ] {
+            assert_eq!(crate::encode(JsonValue::Array(rows), None), expected);
+        }
+    }
+
+    #[test]
+    fn reordered_tabular_rows_preserve_quoted_keys_and_scalar_values() {
+        let rows = JsonValue::Array(vec![
+            JsonValue::Object(vec![
+                ("comma,key".into(), JsonValue::from("comma,value")),
+                ("pipe|key".into(), JsonValue::from("pipe|value")),
+                ("quote\"key".into(), JsonValue::from("line\nvalue")),
+            ]),
+            JsonValue::Object(vec![
+                ("quote\"key".into(), JsonValue::from(false)),
+                ("comma,key".into(), JsonValue::from("two")),
+                ("pipe|key".into(), JsonValue::from("x,y")),
+            ]),
+        ]);
+        assert_eq!(
+            crate::encode(rows, None),
+            "[2]{\"comma,key\",\"pipe|key\",\"quote\\\"key\"}:\n  \"comma,value\",pipe|value,\"line\\nvalue\"\n  two,\"x,y\",false"
+        );
+    }
+
+    #[test]
+    fn incompatible_tabular_rows_preserve_all_fields_in_list_form() {
+        for last in [
+            JsonValue::Object(vec![
+                ("b".into(), JsonValue::from(3_i64)),
+                ("c".into(), JsonValue::from(4_i64)),
+            ]),
+            JsonValue::Object(vec![
+                ("b".into(), JsonValue::Array(vec![])),
+                ("a".into(), JsonValue::from(4_i64)),
+            ]),
+        ] {
+            let value = JsonValue::Array(vec![
+                JsonValue::Object(vec![
+                    ("a".into(), JsonValue::from(1_i64)),
+                    ("b".into(), JsonValue::from(2_i64)),
+                ]),
+                last,
+            ]);
+            let encoded = crate::encode(value.clone(), None);
+            assert!(encoded.starts_with("[2]:\n"));
+            assert_eq!(crate::try_decode(&encoded, None).unwrap(), value);
+        }
     }
 
     #[test]
