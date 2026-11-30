@@ -19,6 +19,197 @@ pub struct ObjectNode {
     pub quoted_entries: HashSet<usize>,
 }
 
+/// Release one retained index key with each source entry, rather than dropping a wide
+/// object's complete index in a single finalization step.
+pub(crate) struct IndexedEntries<V> {
+    entries: std::vec::IntoIter<(String, V)>,
+    index: std::collections::hash_map::IntoIter<String, usize>,
+}
+
+impl<V> IndexedEntries<V> {
+    pub(crate) fn new(entries: Vec<(String, V)>, index: HashMap<String, usize>) -> Self {
+        Self {
+            entries: entries.into_iter(),
+            index: index.into_iter(),
+        }
+    }
+}
+
+impl<V> Iterator for IndexedEntries<V> {
+    type Item = (String, V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        drop(self.index.next());
+        self.entries.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+pub(crate) trait TreeOutput: Sized {
+    fn array(items: Vec<Self>) -> Self;
+    fn object(entries: Vec<(String, Self)>, quoted_entries: HashSet<usize>) -> Self;
+}
+
+impl TreeOutput for NodeValue {
+    fn array(items: Vec<Self>) -> Self {
+        Self::Array(items)
+    }
+
+    fn object(entries: Vec<(String, Self)>, quoted_entries: HashSet<usize>) -> Self {
+        Self::Object(ObjectNode {
+            entries,
+            quoted_entries,
+        })
+    }
+}
+
+impl TreeOutput for JsonValue {
+    fn array(items: Vec<Self>) -> Self {
+        Self::Array(items)
+    }
+
+    fn object(entries: Vec<(String, Self)>, _quoted_entries: HashSet<usize>) -> Self {
+        Self::Object(entries)
+    }
+}
+
+pub(crate) trait TreeSource: Sized {
+    type Output: TreeOutput;
+    type Items: Iterator<Item = Self>;
+    type Entries: Iterator<Item = (String, Self)>;
+
+    fn into_parts(self) -> TreeParts<Self>;
+}
+
+pub(crate) enum TreeParts<S: TreeSource> {
+    Ready(S::Output),
+    Array(S::Items),
+    Object {
+        entries: S::Entries,
+        quoted_entries: HashSet<usize>,
+    },
+}
+
+enum ConvertFrame<S: TreeSource> {
+    Array {
+        remaining: S::Items,
+        items: Vec<S::Output>,
+    },
+    Object {
+        remaining: S::Entries,
+        entries: Vec<(String, S::Output)>,
+        quoted_entries: HashSet<usize>,
+        key: Option<String>,
+    },
+}
+
+/// An owned, resumable tree walk shared by synchronous and asynchronous materializers.
+/// A step visits one value or attaches one completed child; it never walks all siblings.
+pub(crate) struct TreeConverter<S: TreeSource> {
+    pending: Option<S>,
+    stack: Vec<ConvertFrame<S>>,
+    completed: Option<S::Output>,
+}
+
+impl<S: TreeSource> TreeConverter<S> {
+    pub(crate) fn new(value: S) -> Self {
+        Self {
+            pending: Some(value),
+            stack: Vec::new(),
+            completed: None,
+        }
+    }
+
+    pub(crate) fn step(&mut self) -> Option<S::Output> {
+        if let Some(value) = self.pending.take() {
+            match value.into_parts() {
+                TreeParts::Ready(value) => self.completed = Some(value),
+                TreeParts::Array(remaining) => self.stack.push(ConvertFrame::Array {
+                    items: Vec::with_capacity(remaining.size_hint().0),
+                    remaining,
+                }),
+                TreeParts::Object {
+                    entries: remaining,
+                    quoted_entries,
+                } => self.stack.push(ConvertFrame::Object {
+                    entries: Vec::with_capacity(remaining.size_hint().0),
+                    remaining,
+                    quoted_entries,
+                    key: None,
+                }),
+            }
+            return None;
+        }
+
+        let Some(frame) = self.stack.last_mut() else {
+            return self.completed.take();
+        };
+        match frame {
+            ConvertFrame::Array { remaining, items } => {
+                if let Some(value) = self.completed.take() {
+                    items.push(value);
+                }
+                if let Some(value) = remaining.next() {
+                    self.pending = Some(value);
+                    return None;
+                }
+            }
+            ConvertFrame::Object {
+                remaining,
+                entries,
+                key,
+                ..
+            } => {
+                if let Some(value) = self.completed.take() {
+                    entries.push((key.take().expect("converted object child has a key"), value));
+                }
+                if let Some((next_key, value)) = remaining.next() {
+                    *key = Some(next_key);
+                    self.pending = Some(value);
+                    return None;
+                }
+            }
+        }
+        self.completed = Some(match self.stack.pop().expect("conversion frame exists") {
+            ConvertFrame::Array { items, .. } => S::Output::array(items),
+            ConvertFrame::Object {
+                entries,
+                quoted_entries,
+                ..
+            } => S::Output::object(entries, quoted_entries),
+        });
+        None
+    }
+
+    pub(crate) fn finish(mut self) -> S::Output {
+        loop {
+            if let Some(value) = self.step() {
+                return value;
+            }
+        }
+    }
+}
+
+impl TreeSource for NodeValue {
+    type Output = JsonValue;
+    type Items = std::vec::IntoIter<Self>;
+    type Entries = std::vec::IntoIter<(String, Self)>;
+
+    fn into_parts(self) -> TreeParts<Self> {
+        match self {
+            Self::Primitive(value) => TreeParts::Ready(JsonValue::Primitive(value)),
+            Self::Array(items) => TreeParts::Array(items.into_iter()),
+            Self::Object(object) => TreeParts::Object {
+                entries: object.entries.into_iter(),
+                quoted_entries: object.quoted_entries,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum BuildValue {
     Primitive(JsonPrimitive),
@@ -30,20 +221,24 @@ enum BuildValue {
 
 impl BuildValue {
     fn into_node(self) -> NodeValue {
+        TreeConverter::new(self).finish()
+    }
+}
+
+impl TreeSource for BuildValue {
+    type Output = NodeValue;
+    type Items = std::iter::Empty<Self>;
+    type Entries = IndexedEntries<Self>;
+
+    fn into_parts(self) -> TreeParts<Self> {
         match self {
-            Self::Primitive(value) => NodeValue::Primitive(value),
-            Self::Array(items) => NodeValue::Array(items),
-            Self::Object(BuildObject {
-                entries,
-                quoted_entries,
-                ..
-            }) => NodeValue::Object(ObjectNode {
-                entries: entries
-                    .into_iter()
-                    .map(|(key, value)| (key, value.into_node()))
-                    .collect(),
-                quoted_entries,
-            }),
+            Self::Primitive(value) => TreeParts::Ready(NodeValue::Primitive(value)),
+            // These items were finalized when attached to their array. Move them intact.
+            Self::Array(items) => TreeParts::Ready(NodeValue::Array(items)),
+            Self::Object(object) => TreeParts::Object {
+                entries: IndexedEntries::new(object.entries, object.index),
+                quoted_entries: object.quoted_entries,
+            },
         }
     }
 }
@@ -229,6 +424,23 @@ pub(crate) struct NodeBuilder {
     validator: EventValidator,
 }
 
+/// Strip private indexes without converting every member in one call.
+pub(crate) struct NodeFinalizer(TreeConverter<BuildValue>);
+
+impl NodeFinalizer {
+    pub(crate) fn step(&mut self) -> Option<NodeValue> {
+        self.0.step()
+    }
+
+    fn finish(mut self) -> NodeValue {
+        loop {
+            if let Some(value) = self.step() {
+                return value;
+            }
+        }
+    }
+}
+
 impl NodeBuilder {
     pub(crate) fn new(strict: bool) -> Self {
         Self {
@@ -254,15 +466,24 @@ impl NodeBuilder {
     }
 
     pub(crate) fn finish(self) -> Result<NodeValue> {
-        self.validator.finish()?;
         let strict = self.state.strict;
         let expand_paths = self.state.expand_paths;
-        let node = finalize_state(self.state)?;
+        let node = self.into_finalizer()?.finish();
         if expand_paths == ExpandPathsMode::Safe {
             crate::decode::expand::expand_paths_safe(node, strict)
         } else {
             Ok(node)
         }
+    }
+
+    /// Validate the complete event stream and prepare its unexpanded result for traversal.
+    pub(crate) fn into_finalizer(self) -> Result<NodeFinalizer> {
+        self.validator.finish()?;
+        let root = self
+            .state
+            .root
+            .ok_or_else(|| ToonError::event_stream("No root value built from events"))?;
+        Ok(NodeFinalizer(TreeConverter::new(root)))
     }
 }
 
@@ -311,16 +532,7 @@ pub(crate) fn build_value_from_fallible_events(
 }
 
 pub fn node_to_json(value: NodeValue) -> JsonValue {
-    match value {
-        NodeValue::Primitive(value) => JsonValue::Primitive(value),
-        NodeValue::Array(items) => JsonValue::Array(items.into_iter().map(node_to_json).collect()),
-        NodeValue::Object(obj) => JsonValue::Object(
-            obj.entries
-                .into_iter()
-                .map(|(key, value)| (key, node_to_json(value)))
-                .collect(),
-        ),
-    }
+    TreeConverter::new(value).finish()
 }
 
 fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
@@ -446,23 +658,82 @@ fn merge_object_into(target: &mut BuildObject, source: BuildObject, strict: bool
     Ok(())
 }
 
-fn finalize_state(state: BuildState) -> Result<NodeValue> {
-    if !state.stack.is_empty() {
-        return Err(ToonError::event_stream(
-            "Incomplete event stream: stack not empty at end",
-        ));
-    }
-
-    state
-        .root
-        .map(BuildValue::into_node)
-        .ok_or_else(|| ToonError::event_stream("No root value built from events"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::StringOrNumberOrBoolOrNull;
+
+    #[test]
+    fn finalization_yields_between_entries_and_preserves_quotation() {
+        let mut builder = NodeBuilder::new(true);
+        builder.push(JsonStreamEvent::StartObject).unwrap();
+        for position in 0..1_024 {
+            builder
+                .push(JsonStreamEvent::Key {
+                    key: format!("field.{position}"),
+                    was_quoted: position % 2 == 0,
+                })
+                .unwrap();
+            builder
+                .push(JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::Bool(position % 2 == 0),
+                })
+                .unwrap();
+        }
+        builder.push(JsonStreamEvent::EndObject).unwrap();
+        let mut finalizer = builder.into_finalizer().unwrap();
+        for _ in 0..1_024 {
+            assert!(
+                finalizer.step().is_none(),
+                "one step cannot traverse all entries"
+            );
+        }
+        let NodeValue::Object(object) = finalizer.finish() else {
+            panic!("object expected");
+        };
+        assert_eq!(object.entries.len(), 1_024);
+        assert_eq!(object.quoted_entries.len(), 512);
+        for (position, (key, value)) in object.entries.into_iter().enumerate() {
+            assert_eq!(key, format!("field.{position}"));
+            assert_eq!(
+                value,
+                NodeValue::Primitive(JsonPrimitive::Bool(position % 2 == 0))
+            );
+            assert_eq!(object.quoted_entries.contains(&position), position % 2 == 0);
+        }
+    }
+
+    #[test]
+    fn json_conversion_resumes_through_already_finalized_array_rows() {
+        let input = NodeValue::Array(
+            (0..1_024)
+                .map(|position| {
+                    NodeValue::Object(ObjectNode {
+                        entries: vec![(
+                            "id".into(),
+                            NodeValue::Primitive(JsonPrimitive::String(position.to_string())),
+                        )],
+                        quoted_entries: HashSet::new(),
+                    })
+                })
+                .collect(),
+        );
+        let mut converter = TreeConverter::new(input);
+        for _ in 0..1_024 {
+            assert!(converter.step().is_none());
+        }
+        assert_eq!(
+            converter.finish(),
+            JsonValue::Array(
+                (0..1_024)
+                    .map(|position| JsonValue::Object(vec![(
+                        "id".into(),
+                        position.to_string().into()
+                    )]))
+                    .collect()
+            )
+        );
+    }
 
     /// The builder in strict mode, the default of every decoder.
     fn build_node_from_events(

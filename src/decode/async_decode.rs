@@ -227,6 +227,10 @@ pub async fn decode_stream_async(
 
 /// Try to decode a TOON string asynchronously.
 ///
+/// After input ends, private-index finalization and JSON conversion yield between bounded
+/// batches of tree entries. Individual input lines, duplicate-fragment merges during input,
+/// and safe path expansion are still processed to completion.
+///
 /// # Errors
 ///
 /// Returns an error if decoding fails.
@@ -252,7 +256,8 @@ pub async fn try_decode_async(
 /// Processes each input line and event as it becomes available, retaining only the resulting
 /// value and open containers rather than collecting an intermediate event vector. Duplicate
 /// keys and optional safe path expansion follow [`try_decode_async`]'s materialization rules.
-/// Sources need not implement [`Unpin`].
+/// Sources need not implement [`Unpin`]. Finalization and JSON conversion keep yielding after
+/// source EOF, so cancellation can interrupt these traversals without polling input again.
 ///
 /// # Errors
 ///
@@ -277,13 +282,36 @@ async fn build_value_from_async_events(
     mut stream: impl Stream<Item = Result<JsonStreamEvent>> + Unpin,
     options: &crate::options::ResolvedDecodeOptions,
 ) -> Result<crate::JsonValue> {
-    use crate::decode::event_builder::{NodeBuilder, node_to_json};
+    use crate::decode::event_builder::{NodeBuilder, TreeConverter};
 
     let mut builder = NodeBuilder::with_options(options);
     while let Some(event) = stream.next().await {
         builder.push(event?)?;
     }
-    builder.finish().map(node_to_json)
+    let mut finalizer = builder.into_finalizer()?;
+    let node = complete_cooperatively(|| Ok(finalizer.step())).await?;
+    let node = if options.expand_paths == crate::options::ExpandPathsMode::Safe {
+        crate::decode::expand::expand_paths_safe(node, options.strict)?
+    } else {
+        node
+    };
+    let mut converter = TreeConverter::new(node);
+    complete_cooperatively(|| Ok(converter.step())).await
+}
+
+async fn complete_cooperatively<T>(mut step: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    std::future::poll_fn(|cx| {
+        for _ in 0..STEPS_PER_YIELD {
+            match step() {
+                Ok(Some(value)) => return Poll::Ready(Ok(value)),
+                Ok(None) => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -387,6 +415,79 @@ mod tests {
     impl Wake for WakeCounter {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn async_materialization_keeps_yielding_after_source_eof() {
+        let count = STEPS_PER_YIELD * 16;
+        let object = (0..count)
+            .map(|position| format!("field{position}: {position}\n"))
+            .collect::<String>();
+        let array = format!(
+            "[{count}]{{id}}:\n{}",
+            (0..count)
+                .map(|position| format!("  {position}\n"))
+                .collect::<String>()
+        );
+        for input in [object, array] {
+            let expected = crate::try_decode(&input, None).unwrap();
+            let line_count = input.lines().count();
+            let (source, probe) =
+                TestLineSource::new(input.lines().map(|line| Ok(line.to_string())), false);
+            let mut future = Box::pin(try_decode_from_async_lines(source, None));
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut context = Context::from_waker(&waker);
+            let mut post_eof_handoffs = 0;
+            let actual = loop {
+                let wakes = counter.0.load(Ordering::Relaxed);
+                match future.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => break result.unwrap(),
+                    Poll::Pending => {
+                        assert!(counter.0.load(Ordering::Relaxed) > wakes);
+                        if probe.advances.get() == line_count + 1 {
+                            post_eof_handoffs += 1;
+                        }
+                    }
+                }
+            };
+            assert_eq!(actual, expected);
+            assert!(post_eof_handoffs >= count / STEPS_PER_YIELD);
+            assert_eq!(probe.advances.get(), line_count + 1);
+            drop(future);
+            assert!(probe.dropped.get());
+        }
+    }
+
+    #[test]
+    fn async_materialization_can_be_cancelled_during_post_eof_traversals() {
+        let count = STEPS_PER_YIELD * 16;
+        let input = (0..count)
+            .map(|position| format!("field{position}: {position}\n"))
+            .collect::<String>();
+        // The later cancellation point lies after private-index finalization and in the
+        // separate JSON conversion. Both must hand control back without repolling EOF.
+        for cancel_after in [1, count * 2 / STEPS_PER_YIELD + 3] {
+            let (source, probe) =
+                TestLineSource::new(input.lines().map(|line| Ok(line.to_string())), false);
+            let mut future = Box::pin(try_decode_from_async_lines(source, None));
+            let mut context = Context::from_waker(Waker::noop());
+            let mut post_eof_handoffs = 0;
+            loop {
+                assert!(future.as_mut().poll(&mut context).is_pending());
+                if probe.advances.get() == count + 1 {
+                    post_eof_handoffs += 1;
+                    if post_eof_handoffs == cancel_after {
+                        break;
+                    }
+                }
+            }
+            let polls = probe.polls.get();
+            drop(future);
+            assert!(probe.dropped.get());
+            assert_eq!(probe.polls.get(), polls);
+            assert_eq!(probe.advances.get(), count + 1);
         }
     }
 
