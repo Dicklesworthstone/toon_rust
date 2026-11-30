@@ -780,7 +780,7 @@ mod tests {
                 replacer: Some(Arc::new(move |key, value, path| {
                     called.fetch_add(1, Ordering::Relaxed);
                     if path.is_empty() {
-                        assert!(key.is_empty());
+                        assert_eq!(key, "");
                         return None;
                     }
                     assert_eq!(key.as_ptr() as usize, key_buffer);

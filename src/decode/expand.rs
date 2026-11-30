@@ -144,21 +144,25 @@ fn expand_object(
         let is_quoted = quoted_entries.contains(&position);
 
         if key.contains(DOT) && !is_quoted {
-            let segments: Vec<&str> = key.split(DOT).collect();
-            if segments
-                .iter()
-                .all(|segment| is_identifier_segment(segment))
-            {
+            // Validate before allocating segment metadata: even an invalid literal key
+            // can contain millions of dots. A late invalid segment keeps the whole key
+            // literal, so do not reject an excessive valid prefix before checking it.
+            let segment_count = key.split(DOT).try_fold(0usize, |count, segment| {
+                is_identifier_segment(segment).then_some(count + 1)
+            });
+            if let Some(segment_count) = segment_count {
                 // Preserve the recursion-limit error for an individually excessive path,
                 // without constructing that path just to discover the limit at its end.
-                if depth.saturating_add(segments.len()).saturating_add(1) >= MAX_EXPAND_DEPTH {
+                if depth.saturating_add(segment_count).saturating_add(1) >= MAX_EXPAND_DEPTH {
                     return Err(depth_error());
                 }
                 // The containing object already accounts for the first segment. Every
                 // additional segment adds an object around the value, which itself may
                 // contain further dotted paths, arrays, or empty containers.
-                let child_nesting = nesting.saturating_add(segments.len() - 1);
+                let child_nesting = nesting.saturating_add(segment_count - 1);
                 check_expanded_depth(child_nesting)?;
+                // The nesting bound limits this allocation to at most 127 segments.
+                let segments: Vec<&str> = key.split(DOT).collect();
                 let value = expand_paths_safe_inner(value, strict, depth + 1, child_nesting)?;
                 insert_path_entries(&mut expanded, &segments, value, strict, depth + 1)?;
                 continue;
@@ -278,5 +282,104 @@ const fn node_type_name(value: &ExpandedValue) -> &'static str {
         ExpandedValue::Primitive(_) => "primitive",
         ExpandedValue::Array(_) => "array",
         ExpandedValue::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JsonValue;
+    use crate::options::{DecodeOptions, ExpandPathsMode};
+
+    fn decode(input: &str, strict: bool) -> Result<JsonValue> {
+        crate::try_decode(
+            input,
+            Some(DecodeOptions {
+                strict: Some(strict),
+                expand_paths: Some(ExpandPathsMode::Safe),
+                ..Default::default()
+            }),
+        )
+    }
+
+    #[test]
+    fn huge_invalid_paths_remain_literal_after_excessive_valid_prefixes() {
+        let prefix = "part.".repeat(100_000);
+        for key in [
+            prefix.clone(),
+            format!("{prefix}invalid-segment"),
+            format!("{prefix}0"),
+            format!(".{prefix}tail"),
+        ] {
+            let input = format!("{key}: true");
+            for strict in [true, false] {
+                let JsonValue::Object(entries) = decode(&input, strict).unwrap() else {
+                    panic!("literal dotted key must remain an object field");
+                };
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, key);
+                assert_eq!(entries[0].1, JsonValue::from(true));
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_huge_path_stays_literal_and_unquoted_paths_keep_source_order() {
+        let quoted_key = format!("{}last", "part.".repeat(100_000));
+        let input = format!("\"{quoted_key}\": true\na.first: 1\nmiddle: false\na.last: 2");
+        for strict in [true, false] {
+            assert_eq!(
+                decode(&input, strict).unwrap(),
+                JsonValue::Object(vec![
+                    (quoted_key.clone(), JsonValue::from(true)),
+                    (
+                        "a".into(),
+                        JsonValue::Object(vec![
+                            ("first".into(), JsonValue::from(1.0)),
+                            ("last".into(), JsonValue::from(2.0)),
+                        ]),
+                    ),
+                    ("middle".into(), JsonValue::from(false)),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn path_limits_preserve_boundaries_and_error_precedence() {
+        let maximum_key = format!("{}a", "a.".repeat(MAX_NESTING_DEPTH - 1));
+        let mut expected = JsonValue::from(true);
+        for _ in 0..MAX_NESTING_DEPTH {
+            expected = JsonValue::Object(vec![("a".into(), expected)]);
+        }
+        for strict in [true, false] {
+            assert_eq!(
+                decode(&format!("{maximum_key}: true"), strict).unwrap(),
+                expected
+            );
+            for (segments, message) in [
+                (128, "Nesting depth exceeds 127 levels after path expansion"),
+                (253, "Nesting depth exceeds 127 levels after path expansion"),
+                (254, "Path expansion exceeded maximum depth of 256"),
+                (100_000, "Path expansion exceeded maximum depth of 256"),
+            ] {
+                let key = format!("{}a", "a.".repeat(segments - 1));
+                // The outer key's depth error takes precedence over an existing-prefix
+                // conflict and over failures while expanding its child object.
+                let input = format!("a: 0\n{key}:\n  x: 1\n  x: 2");
+                assert_eq!(decode(&input, strict).unwrap_err().to_string(), message);
+            }
+        }
+        assert_eq!(
+            decode("a: 0\na.b: 1", true).unwrap_err().to_string(),
+            "Path expansion conflict at segment \"a\": expected object but found primitive"
+        );
+        assert_eq!(
+            decode("a: 0\na.b: 1", false).unwrap(),
+            JsonValue::Object(vec![(
+                "a".into(),
+                JsonValue::Object(vec![("b".into(), JsonValue::from(1.0))]),
+            )])
+        );
     }
 }

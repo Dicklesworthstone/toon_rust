@@ -374,7 +374,11 @@ mod tests {
             ("2".into(), vec![key_path("items"), PathSegment::Index(2)]),
             (
                 "generated".into(),
-                vec![key_path("items"), PathSegment::Index(2), key_path("generated")],
+                vec![
+                    key_path("items"),
+                    PathSegment::Index(2),
+                    key_path("generated"),
+                ],
             ),
             (
                 "omit".into(),
@@ -459,7 +463,10 @@ mod tests {
                 };
                 assert!(number.is_nan());
             } else {
-                assert_eq!(value, &JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null));
+                assert_eq!(
+                    value,
+                    &JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null)
+                );
             }
             Some(value.clone())
         });
