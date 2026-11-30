@@ -447,8 +447,14 @@ mod tests {
     #[test]
     fn exact_integer_inputs_and_json_number_tokens_use_their_respective_models() {
         assert_eq!(encode(9_007_199_254_740_993, None), "\"9007199254740993\"");
-        assert_eq!(json_to_toon("9007199254740993").unwrap(), "9007199254740992");
-        assert_eq!(encode(9_007_199_254_740_992.0_f64, None), "9007199254740992");
+        assert_eq!(
+            json_to_toon("9007199254740993").unwrap(),
+            "9007199254740992"
+        );
+        assert_eq!(
+            encode(9_007_199_254_740_992.0_f64, None),
+            "9007199254740992"
+        );
     }
 
     #[test]

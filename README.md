@@ -523,6 +523,10 @@ use the reference BigInt rule. Values from −9,007,199,254,740,991 through 9,00
 become JSON numbers. Larger magnitudes become quoted decimal strings, preserving every digit.
 JSON text and native `f64` inputs continue to use binary64 number semantics.
 
+For a native `JsonValue`, `try_encode_lines_iter(value, options)?.write_to(writer)?` writes
+TOON directly to a byte sink with the zero-dependency core. It writes the remaining lines
+and leaves flushing and any final newline to the caller.
+
 With the `serde` feature, `write_toon_from_json(reader, options, writer)` converts in the other
 direction. It validates the complete JSON value before writing and retains that value to choose
 array layouts and lengths. It reads the source through a bounded buffer and writes one formatted

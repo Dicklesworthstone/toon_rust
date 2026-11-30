@@ -5,7 +5,6 @@ pub use crate::json_stream;
 
 use crate::decode::reader::reader_lines;
 use crate::error::{Result, ToonError};
-use crate::json_input::write_encoded_lines;
 use crate::options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode,
 };
@@ -83,9 +82,9 @@ fn run_encode(args: &Args) -> Result<()> {
     let mut output_count = TokenCounter::new(false);
     write_output_with(args, |writer| {
         if args.stats {
-            write_encoded_lines(lines, &mut CountedWriter::new(writer, &mut output_count))?;
+            lines.write_to(&mut CountedWriter::new(writer, &mut output_count))?;
         } else {
-            write_encoded_lines(lines, writer)?;
+            lines.write_to(writer)?;
         }
         Ok(())
     })?;

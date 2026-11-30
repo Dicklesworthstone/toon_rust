@@ -78,21 +78,9 @@ pub fn write_toon_from_json(
     writer: &mut (impl Write + ?Sized),
 ) -> Result<()> {
     let lines = encode_json_reader(reader, options)?;
-    write_encoded_lines(lines, writer)
+    lines
+        .write_to(writer)
         .map_err(|error| ToonError::io("Failed to write TOON output", None, error))
-}
-
-pub(crate) fn write_encoded_lines(
-    lines: impl Iterator<Item = String>,
-    writer: &mut (impl Write + ?Sized),
-) -> io::Result<()> {
-    for (index, line) in lines.enumerate() {
-        if index > 0 {
-            writer.write_all(b"\n")?;
-        }
-        writer.write_all(line.as_bytes())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

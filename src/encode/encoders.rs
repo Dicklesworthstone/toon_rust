@@ -68,6 +68,26 @@ impl EncodeLines {
         }
     }
 
+    /// Write the remaining TOON lines directly to a byte sink.
+    ///
+    /// Lines are separated by a single newline, with no leading or trailing separator.
+    /// The caller owns flushing. If the iterator has already yielded lines, only its
+    /// remaining lines are written. An exhausted iterator leaves the sink untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original I/O error on the first failed write. The sink may contain a
+    /// partial document. No further lines are requested after a failure.
+    pub fn write_to(self, writer: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        for (index, line) in self.enumerate() {
+            if index > 0 {
+                writer.write_all(b"\n")?;
+            }
+            writer.write_all(line.as_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Whether there are no lines left to emit, without formatting any output.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -536,6 +556,24 @@ mod tests {
     use super::*;
     use crate::encode::encode_lines_iter;
     use crate::options::EncodeOptions;
+
+    #[test]
+    fn writing_a_partly_consumed_iterator_preserves_remaining_line_boundaries() {
+        let value = JsonValue::Object(vec![
+            ("first".into(), JsonValue::from(true)),
+            ("second".into(), JsonValue::from("é")),
+            ("third".into(), JsonValue::from(false)),
+        ]);
+        let mut lines = encode_lines_iter(value, None);
+        assert_eq!(lines.next().as_deref(), Some("first: true"));
+        let mut output = Vec::new();
+        let sink: &mut dyn std::io::Write = &mut output;
+        lines.write_to(sink).unwrap();
+        encode_lines_iter(JsonValue::Object(vec![]), None)
+            .write_to(sink)
+            .unwrap();
+        assert_eq!(output, "second: é\nthird: false".as_bytes());
+    }
 
     #[test]
     #[should_panic(expected = "Nesting depth exceeds 127 levels during encoding")]
