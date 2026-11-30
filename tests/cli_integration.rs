@@ -138,6 +138,27 @@ fn encode_with_key_folding_safe() {
 }
 
 #[test]
+fn reference_cli_flags_roundtrip_partially_folded_keys() {
+    let input = r#"{"a":{"b":{"c":{"d":1}}}}"#;
+    let encoded = toon()
+        .args(["--encode", "--keyFolding", "safe", "--flattenDepth", "2"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .stdout("a.b:\n  c:\n    d: 1\n")
+        .get_output()
+        .stdout
+        .clone();
+
+    toon()
+        .args(["--decode", "--expandPaths", "safe", "--json-indent", "0"])
+        .write_stdin(encoded)
+        .assert()
+        .success()
+        .stdout(format!("{input}\n"));
+}
+
+#[test]
 fn encode_stats_preserve_exact_unicode_and_whitespace_estimates() {
     let json = "\u{feff} \r\n{ \"title\": \"東京 🦀\", \"space\": \"one\u{2003}two\u{a0}three\", \"bom\": \"x\u{feff}y\" }\t\n";
 

@@ -65,15 +65,20 @@ pub struct Args {
     pub no_strict: bool,
 
     /// Key folding mode: off or safe
-    #[arg(long, value_enum, default_value = "off")]
+    #[arg(long, alias = "keyFolding", value_enum, default_value = "off")]
     pub key_folding: KeyFoldingArg,
 
     /// Maximum folded segment count when key folding is enabled
-    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    #[arg(
+        long,
+        alias = "flattenDepth",
+        value_name = "N",
+        allow_negative_numbers = true
+    )]
     pub flatten_depth: Option<usize>,
 
     /// Path expansion mode: off or safe (decode only)
-    #[arg(long, value_enum, default_value = "off")]
+    #[arg(long, alias = "expandPaths", value_enum, default_value = "off")]
     pub expand_paths: ExpandPathsArg,
 
     /// Show token estimates for the JSON and TOON forms (stderr)
