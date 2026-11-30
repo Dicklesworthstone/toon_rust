@@ -16,7 +16,7 @@ pub use async_encode::{
 };
 
 use crate::encode::normalize::{discard_value, try_normalize_json_value};
-use crate::encode::replacer::try_apply_replacer;
+use crate::encode::replacer::try_apply_replacer_owned;
 use crate::error::Result;
 use crate::options::{EncodeOptions, ResolvedEncodeOptions, try_resolve_encode_options};
 use crate::shared::validation::is_valid_unquoted_key;
@@ -220,7 +220,7 @@ fn prepare_input(
     };
     let normalized = try_normalize_json_value(input, 0)?;
     let replaced = if let Some(replacer) = &resolved.replacer {
-        try_apply_replacer(&normalized, replacer)?
+        try_apply_replacer_owned(normalized, replacer)?
     } else {
         normalized
     };
@@ -762,6 +762,62 @@ mod tests {
             ]
         );
         assert_eq!(calls.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn replacer_root_none_moves_original_buffers_into_child_callbacks() {
+        for event_output in [false, true] {
+            let key = "long_key_".repeat(1024);
+            let value = "long string value".repeat(1024);
+            let key_buffer = key.as_ptr() as usize;
+            let value_buffer = value.as_ptr() as usize;
+            let expected_key = key.clone();
+            let expected_value = value.clone();
+            let input = JsonValue::Object(vec![(key, JsonValue::from(value))]);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = Arc::clone(&calls);
+            let options = EncodeOptions {
+                replacer: Some(Arc::new(move |key, value, path| {
+                    called.fetch_add(1, Ordering::Relaxed);
+                    if path.is_empty() {
+                        assert!(key.is_empty());
+                        return None;
+                    }
+                    assert_eq!(key.as_ptr() as usize, key_buffer);
+                    let JsonValue::Primitive(JsonPrimitive::String(text)) = value else {
+                        panic!("expected original string child");
+                    };
+                    assert_eq!(text.as_ptr() as usize, value_buffer);
+                    Some(value.clone())
+                })),
+                ..Default::default()
+            };
+
+            if event_output {
+                let events = try_encode_stream_events_iter(input, Some(options)).unwrap();
+                assert_eq!(
+                    events.collect::<Vec<_>>(),
+                    vec![
+                        JsonStreamEvent::StartObject,
+                        JsonStreamEvent::Key {
+                            key: expected_key,
+                            was_quoted: false,
+                        },
+                        JsonStreamEvent::Primitive {
+                            value: JsonPrimitive::String(expected_value),
+                        },
+                        JsonStreamEvent::EndObject,
+                    ]
+                );
+            } else {
+                let lines = try_encode_lines_iter(input, Some(options)).unwrap();
+                assert_eq!(
+                    lines.collect::<Vec<_>>(),
+                    vec![format!("{expected_key}: {expected_value}")]
+                );
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        }
     }
 
     #[test]

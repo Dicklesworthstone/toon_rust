@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::encode::normalize::{try_normalize_json_value, validate_nesting_depth};
 use crate::error::Result;
 use crate::options::{EncodeReplacer, PathSegment};
@@ -21,19 +23,36 @@ pub fn apply_replacer(root: &JsonValue, replacer: &EncodeReplacer) -> JsonValue 
 /// Invalid replacement trees are discarded without recursive destruction.
 pub fn try_apply_replacer(root: &JsonValue, replacer: &EncodeReplacer) -> Result<JsonValue> {
     validate_nesting_depth(root, 0)?;
-    let replaced_root = replacer("", root, &[]);
-    if let Some(value) = replaced_root {
-        let normalized = try_normalize_json_value(value, 0)?;
-        return transform_children(normalized, replacer, &[]);
-    }
+    transform_root(Cow::Borrowed(root), replacer)
+}
 
-    transform_children(root.clone(), replacer, &[])
+/// Apply a replacer after the encoder has normalized and depth-validated its owned root.
+/// Keeping ownership lets an unchanged root move into traversal without another tree copy.
+pub(crate) fn try_apply_replacer_owned(
+    root: JsonValue,
+    replacer: &EncodeReplacer,
+) -> Result<JsonValue> {
+    transform_root(Cow::Owned(root), replacer)
+}
+
+fn transform_root(root: Cow<'_, JsonValue>, replacer: &EncodeReplacer) -> Result<JsonValue> {
+    let replaced_root = replacer("", root.as_ref(), &[]);
+    let value = if let Some(value) = replaced_root {
+        // The replacement owns its contents. Release the old owned tree before
+        // descending into a replacement that may contain another large subtree.
+        drop(root);
+        try_normalize_json_value(value, 0)?
+    } else {
+        root.into_owned()
+    };
+
+    transform_children(value, replacer, &mut Vec::new())
 }
 
 fn transform_children(
     value: JsonValue,
     replacer: &EncodeReplacer,
-    path: &[PathSegment],
+    path: &mut Vec<PathSegment>,
 ) -> Result<JsonValue> {
     match value {
         JsonValue::Object(entries) => {
@@ -47,20 +66,23 @@ fn transform_children(
 fn transform_object(
     entries: JsonObject,
     replacer: &EncodeReplacer,
-    path: &[PathSegment],
+    path: &mut Vec<PathSegment>,
 ) -> Result<JsonObject> {
     let mut result = Vec::new();
 
     for (key, value) in entries {
-        let mut next_path = path.to_vec();
-        next_path.push(PathSegment::Key(key.clone()));
+        path.push(PathSegment::Key(key.clone()));
 
-        let replacement = replacer(&key, &value, &next_path);
+        let replacement = replacer(&key, &value, path);
+        // Otherwise every active ancestor retains its original subtree while
+        // traversing the callback's owned replacement.
+        drop(value);
         if let Some(next_value) = replacement {
-            let normalized = try_normalize_json_value(next_value, next_path.len())?;
-            let transformed = transform_children(normalized, replacer, &next_path)?;
+            let normalized = try_normalize_json_value(next_value, path.len())?;
+            let transformed = transform_children(normalized, replacer, path)?;
             result.push((key, transformed));
         }
+        path.pop();
     }
 
     Ok(result)
@@ -69,21 +91,22 @@ fn transform_object(
 fn transform_array(
     values: JsonArray,
     replacer: &EncodeReplacer,
-    path: &[PathSegment],
+    path: &mut Vec<PathSegment>,
 ) -> Result<JsonArray> {
     let mut result = Vec::new();
 
     for (idx, value) in values.into_iter().enumerate() {
-        let mut next_path = path.to_vec();
-        next_path.push(PathSegment::Index(idx));
+        path.push(PathSegment::Index(idx));
 
         let key = idx.to_string();
-        let replacement = replacer(&key, &value, &next_path);
+        let replacement = replacer(&key, &value, path);
+        drop(value);
         if let Some(next_value) = replacement {
-            let normalized = try_normalize_json_value(next_value, next_path.len())?;
-            let transformed = transform_children(normalized, replacer, &next_path)?;
+            let normalized = try_normalize_json_value(next_value, path.len())?;
+            let transformed = transform_children(normalized, replacer, path)?;
             result.push(transformed);
         }
+        path.pop();
     }
 
     Ok(result)
@@ -316,6 +339,156 @@ mod tests {
             p.last()
                 .is_some_and(|seg| matches!(seg, PathSegment::Index(1)))
         }));
+    }
+
+    #[test]
+    fn owned_and_borrowed_traversal_preserve_preorder_and_original_paths() {
+        let input = JsonValue::Object(vec![
+            ("omit".into(), s("drop")),
+            (
+                "items".into(),
+                JsonValue::Array(vec![n(10.0), n(20.0), n(30.0)]),
+            ),
+            ("tail".into(), n(40.0)),
+        ]);
+        let expected = JsonValue::Object(vec![
+            (
+                "items".into(),
+                JsonValue::Array(vec![
+                    n(21.0),
+                    JsonValue::Object(vec![(
+                        "generated".into(),
+                        JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null),
+                    )]),
+                ]),
+            ),
+            ("tail".into(), n(40.0)),
+        ]);
+        let key_path = |key: &str| PathSegment::Key(key.to_string());
+        let expected_paths = vec![
+            (String::new(), vec![]),
+            ("omit".into(), vec![key_path("omit")]),
+            ("items".into(), vec![key_path("items")]),
+            ("0".into(), vec![key_path("items"), PathSegment::Index(0)]),
+            ("1".into(), vec![key_path("items"), PathSegment::Index(1)]),
+            ("2".into(), vec![key_path("items"), PathSegment::Index(2)]),
+            (
+                "generated".into(),
+                vec![key_path("items"), PathSegment::Index(2), key_path("generated")],
+            ),
+            (
+                "omit".into(),
+                vec![key_path("items"), PathSegment::Index(2), key_path("omit")],
+            ),
+            ("tail".into(), vec![key_path("tail")]),
+        ];
+
+        for owned in [false, true] {
+            let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed_paths = Arc::clone(&paths);
+            let observed_prefix = AtomicUsize::new(0);
+            let replacer: EncodeReplacer = Arc::new(move |key, value, path| {
+                observed_paths
+                    .lock()
+                    .unwrap()
+                    .push((key.to_string(), path.to_vec()));
+                if let Some(PathSegment::Key(prefix)) = path.first()
+                    && prefix == "items"
+                {
+                    if path.len() == 1 {
+                        observed_prefix.store(prefix.as_ptr() as usize, Ordering::Relaxed);
+                    } else {
+                        assert_eq!(
+                            prefix.as_ptr() as usize,
+                            observed_prefix.load(Ordering::Relaxed),
+                            "ancestor path strings must not be cloned for each descendant"
+                        );
+                    }
+                }
+                match key {
+                    "" | "omit" | "0" => None,
+                    "1" => Some(n(21.0)),
+                    "2" => Some(JsonValue::Object(vec![
+                        ("generated".into(), n(f64::NAN)),
+                        ("omit".into(), s("drop generated child")),
+                    ])),
+                    "generated" => {
+                        assert_eq!(
+                            value,
+                            &JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null)
+                        );
+                        Some(value.clone())
+                    }
+                    _ => Some(value.clone()),
+                }
+            });
+            let output = if owned {
+                try_apply_replacer_owned(input.clone(), &replacer).unwrap()
+            } else {
+                try_apply_replacer(&input, &replacer).unwrap()
+            };
+            assert_eq!(output, expected);
+            let paths = paths.lock().unwrap().clone();
+            assert_eq!(paths, expected_paths);
+        }
+    }
+
+    #[test]
+    fn borrowed_root_none_preserves_raw_input_until_each_replacement() {
+        let input = JsonValue::Object(vec![
+            ("raw".into(), n(f64::INFINITY)),
+            (
+                "nested".into(),
+                JsonValue::Object(vec![("raw".into(), n(f64::NAN))]),
+            ),
+        ]);
+        let replacer: EncodeReplacer = Arc::new(|key, value, path| {
+            if path.is_empty() {
+                return None;
+            }
+            if key == "raw" && path.len() == 1 {
+                assert_eq!(value, &n(f64::INFINITY));
+            } else if key == "nested" {
+                let JsonValue::Object(entries) = value else {
+                    panic!("expected raw nested object");
+                };
+                let JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(number)) =
+                    &entries[0].1
+                else {
+                    panic!("expected raw NaN");
+                };
+                assert!(number.is_nan());
+            } else {
+                assert_eq!(value, &JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null));
+            }
+            Some(value.clone())
+        });
+        assert_eq!(
+            try_apply_replacer(&input, &replacer).unwrap(),
+            JsonValue::Object(vec![
+                (
+                    "raw".into(),
+                    JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null),
+                ),
+                (
+                    "nested".into(),
+                    JsonValue::Object(vec![(
+                        "raw".into(),
+                        JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null),
+                    )]),
+                ),
+            ])
+        );
+
+        // Unlike encoder entry points, the borrowed helper never normalizes an
+        // unchanged primitive root on the caller's behalf.
+        let no_change: EncodeReplacer = Arc::new(|_, _, _| None);
+        let JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(number)) =
+            try_apply_replacer(&n(-0.0), &no_change).unwrap()
+        else {
+            panic!("expected unchanged negative zero");
+        };
+        assert!(number.is_sign_negative());
     }
 
     #[test]
