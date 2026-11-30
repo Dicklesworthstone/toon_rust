@@ -111,11 +111,19 @@ pub fn parse_array_header_line(
         }
     }
 
-    let after_colon = content[colon_index + 1..].trim();
     let bracket_content = &content[bracket_start + 1..bracket_end];
 
     let Ok((length, delimiter)) = parse_bracket_segment(bracket_content, default_delimiter) else {
         return Ok(None);
+    };
+
+    let after_colon = &content[colon_index + 1..];
+    let after_colon = if delimiter == TAB && fields_range.is_none() {
+        // A boundary tab separates empty inline cells (spec §11.2); trimming it loses data.
+        // Fields-bearing headers have no inline cells, so their trailing tabs stay whitespace.
+        after_colon.trim_matches(|ch: char| ch.is_whitespace() && ch != TAB)
+    } else {
+        after_colon.trim()
     };
 
     // Enforce the declared-length cap only once we know this line is a real
@@ -524,5 +532,29 @@ mod tests {
         assert_eq!(payload, "1,\"two,three\",4");
         assert_eq!(payload.as_ptr(), input[11..].as_ptr());
         assert_eq!(parsed.header.length, 3);
+    }
+
+    #[test]
+    fn tab_inline_headers_preserve_delimiters_and_header_whitespace() {
+        for (input, expected) in [
+            ("[2\t]: \t1", Some("\t1")),
+            ("[2\t]: 1\t", Some("1\t")),
+            ("[3\t]: \t \t", Some("\t \t")),
+            ("[3\t]:  \t 1 \t \r", Some("\t 1 \t")),
+            ("[0\t]:  \r", None),
+            ("[1]: \t1\t \r", Some("1")),
+            ("[1|]: \t1\t \r", Some("1")),
+            ("[1\t]{a\tb}: \t \r", None),
+        ] {
+            let parsed = parse_array_header_line(input, ',').unwrap().unwrap();
+            assert_eq!(parsed.inline_values, expected, "{input:?}");
+        }
+
+        assert_eq!(
+            parse_array_header_line("[1\t]{a\tb}: \t1\t", ',')
+                .unwrap_err()
+                .to_string(),
+            "Unexpected content after fields-bearing header colon"
+        );
     }
 }

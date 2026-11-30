@@ -916,4 +916,59 @@ mod tests {
             assert_safe_async_decode(input, strict, &expected);
         }
     }
+
+    #[test]
+    fn async_inline_tab_arrays_preserve_empty_cells() {
+        use crate::StringOrNumberOrBoolOrNull::{Number, String as Text};
+
+        for (payload, values) in [
+            ("\t1", vec![Text(String::new()), Number(1.0)]),
+            ("1\t", vec![Number(1.0), Text(String::new())]),
+            ("\t\t", vec![Text(String::new()); 3]),
+        ] {
+            let length = values.len();
+            let input = format!("[{length}\t]: {payload}\r");
+            let expected =
+                JsonValue::Array(values.iter().cloned().map(JsonValue::Primitive).collect());
+            let mut expected_events = vec![JsonStreamEvent::StartArray { length }];
+            expected_events.extend(
+                values
+                    .into_iter()
+                    .map(|value| JsonStreamEvent::Primitive { value }),
+            );
+            expected_events.push(JsonStreamEvent::EndArray);
+            for strict in [true, false] {
+                let stream_options = Some(DecodeStreamOptions {
+                    indent: None,
+                    strict: Some(strict),
+                });
+                let actual = collect_stream(AsyncDecodeStream::new(
+                    std::iter::once(input.clone()),
+                    stream_options.clone(),
+                ))
+                .unwrap();
+                assert_eq!(actual, expected_events, "{input:?}, strict={strict}");
+                let (source, _) = TestLineSource::new(std::iter::once(Ok(input.clone())), true);
+                let actual =
+                    collect_stream(AsyncDecodeLineStream::new(source, stream_options)).unwrap();
+                assert_eq!(actual, expected_events, "{input:?}, strict={strict}");
+
+                let options = Some(crate::DecodeOptions {
+                    strict: Some(strict),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    run(try_decode_async(&input, options.clone())).unwrap(),
+                    expected,
+                    "{input:?}, strict={strict}"
+                );
+                let (source, _) = TestLineSource::new(std::iter::once(Ok(input.clone())), true);
+                assert_eq!(
+                    run(try_decode_from_async_lines(source, options)).unwrap(),
+                    expected,
+                    "{input:?}, strict={strict}"
+                );
+            }
+        }
+    }
 }

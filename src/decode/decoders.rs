@@ -1051,4 +1051,129 @@ mod tests {
         };
         assert!(!is_key_value_line_sync(&line));
     }
+
+    #[test]
+    fn tab_inline_arrays_preserve_empty_cells_in_sync_events() {
+        use StringOrNumberOrBoolOrNull::{Number, String as Text};
+
+        for (payload, values) in [
+            ("\t1", vec![Text(String::new()), Number(1.0)]),
+            ("1\t", vec![Number(1.0), Text(String::new())]),
+            ("\t\t", vec![Text(String::new()); 3]),
+            (
+                " \t 1 \t ",
+                vec![Text(String::new()), Number(1.0), Text(String::new())],
+            ),
+            (
+                "\t\"with\\ttab\"\t",
+                vec![
+                    Text(String::new()),
+                    Text("with\ttab".to_string()),
+                    Text(String::new()),
+                ],
+            ),
+        ] {
+            let length = values.len();
+            let mut expected = vec![JsonStreamEvent::StartArray { length }];
+            expected.extend(
+                values
+                    .into_iter()
+                    .map(|value| JsonStreamEvent::Primitive { value }),
+            );
+            expected.push(JsonStreamEvent::EndArray);
+            for strict in [true, false] {
+                for ending in ["", "\r"] {
+                    let input = format!("[{length}\t]: {payload}{ending}");
+                    let actual = decode_stream_sync(
+                        std::iter::once(input.clone()),
+                        Some(DecodeStreamOptions {
+                            indent: None,
+                            strict: Some(strict),
+                        }),
+                    )
+                    .unwrap();
+                    assert_eq!(actual, expected, "{input:?}, strict={strict}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_inline_arrays_preserve_empty_cells_in_nested_values() {
+        use crate::JsonValue;
+
+        for (payload, middle) in [
+            ("\t1\t", JsonValue::from(1.0)),
+            ("\t \t", JsonValue::from("")),
+        ] {
+            let array = JsonValue::Array(vec![JsonValue::from(""), middle, JsonValue::from("")]);
+            let object = JsonValue::Object(vec![("items".to_string(), array.clone())]);
+            for strict in [true, false] {
+                for (input, expected) in [
+                    (format!("[3\t]: {payload}"), array.clone()),
+                    (format!("items[3\t]: {payload}"), object.clone()),
+                    (
+                        format!("root:\n  items[3\t]: {payload}"),
+                        JsonValue::Object(vec![("root".to_string(), object.clone())]),
+                    ),
+                    (
+                        format!("[1]:\n  - [3\t]: {payload}"),
+                        JsonValue::Array(vec![array.clone()]),
+                    ),
+                    (
+                        format!("[1]:\n  - items[3\t]: {payload}"),
+                        JsonValue::Array(vec![object.clone()]),
+                    ),
+                ] {
+                    let actual = crate::try_decode(
+                        &input,
+                        Some(crate::DecodeOptions {
+                            strict: Some(strict),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                    assert_eq!(actual, expected, "{input:?}, strict={strict}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_header_whitespace_preserves_block_arrays_and_error_precedence() {
+        assert_eq!(
+            decode("[1\t]{a\tb}: \t \r\n  1\t2\r"),
+            decode("[1]{a,b}:\n  1,2")
+        );
+        assert_eq!(decode("[0\t]:  \r"), decode("[0]:"));
+        assert_eq!(decode("[1]: \t1\t \r"), decode("[1]: 1"));
+        assert_eq!(decode("[1|]: \t1\t \r"), decode("[1|]: 1"));
+        for (input, strict, expected) in [
+            (
+                "[1\t]: \t1",
+                true,
+                "Expected 1 inline array items, but got 2",
+            ),
+            (
+                "[3\t]: \t\"unterminated",
+                true,
+                "Unterminated string: missing closing quote",
+            ),
+            (
+                "[3\t]: \t\"unterminated",
+                false,
+                "Unterminated string: missing closing quote",
+            ),
+        ] {
+            let error = decode_stream_sync(
+                std::iter::once(input.to_string()),
+                Some(DecodeStreamOptions {
+                    indent: None,
+                    strict: Some(strict),
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected, "{input:?}, strict={strict}");
+        }
+    }
 }
