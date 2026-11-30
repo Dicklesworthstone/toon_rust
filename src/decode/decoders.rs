@@ -1,7 +1,7 @@
 use crate::JsonStreamEvent;
 use crate::decode::parser::{
-    is_array_header_content, is_key_value_content, map_row_values_to_primitives,
-    parse_array_header_line, parse_delimited_values, parse_key_token, parse_primitive_token,
+    is_array_header_content, is_key_value_content, parse_array_header_line,
+    parse_delimited_values_iter, parse_key_token, parse_primitive_token,
 };
 use crate::decode::scanner::{Depth, ParsedLine, create_scan_state};
 use crate::decode::validation::{
@@ -253,7 +253,7 @@ impl IncrementalDecoder {
 impl IncrementalDecoder {
     fn start_array(
         &mut self,
-        parsed: crate::decode::parser::ArrayHeaderParseResult,
+        parsed: crate::decode::parser::ArrayHeaderParseResult<'_>,
         base_depth: Depth,
         line_number: usize,
     ) -> Result<()> {
@@ -263,19 +263,14 @@ impl IncrementalDecoder {
             length: header.length,
         });
         if let Some(values) = parsed.inline_values {
-            let tokens = parse_delimited_values(&values, header.delimiter);
-            let values = map_row_values_to_primitives(&tokens)?;
-            assert_expected_count(
-                values.len(),
-                header.length,
-                "inline array items",
-                self.strict,
-            )?;
-            self.events.extend(
-                values
-                    .into_iter()
-                    .map(|value| JsonStreamEvent::Primitive { value }),
-            );
+            let mut count = 0;
+            for token in parse_delimited_values_iter(values, header.delimiter) {
+                self.events.push_back(JsonStreamEvent::Primitive {
+                    value: parse_primitive_token(token)?,
+                });
+                count += 1;
+            }
+            assert_expected_count(count, header.length, "inline array items", self.strict)?;
             self.events.push_back(JsonStreamEvent::EndArray);
             if self.stack.is_empty() {
                 self.root = RootState::Complete;
@@ -292,8 +287,8 @@ impl IncrementalDecoder {
     }
 
     fn key_value(&mut self, content: &str, base_depth: Depth, line_number: usize) -> Result<()> {
-        if let Some(parsed) = parse_array_header_line(content, DEFAULT_DELIMITER)?
-            && let Some(key) = parsed.header.key.clone()
+        if let Some(mut parsed) = parse_array_header_line(content, DEFAULT_DELIMITER)?
+            && let Some(key) = parsed.header.key.take()
         {
             self.events.push_back(JsonStreamEvent::Key {
                 key,
@@ -414,26 +409,33 @@ impl IncrementalDecoder {
             .fields
             .as_ref()
             .ok_or_else(|| ToonError::event_stream("Tabular array is missing fields"))?;
-        let tokens = parse_delimited_values(&line.content, header.delimiter);
-        assert_expected_count(
-            tokens.len(),
-            fields.len(),
-            "tabular row values",
-            self.strict,
-        )?;
-        let values = map_row_values_to_primitives(&tokens)?;
+        let mut tokens = parse_delimited_values_iter(&line.content, header.delimiter);
+        if self.strict {
+            // Tabular count errors precede malformed literals. Count borrowed tokens without
+            // allocating strings, then parse each cell directly into its final event.
+            assert_expected_count(
+                tokens.clone().count(),
+                fields.len(),
+                "tabular row values",
+                true,
+            )?;
+        }
         self.events.push_back(JsonStreamEvent::StartObject);
-        for (index, field) in fields.iter().enumerate() {
+        for field in fields {
+            let value = tokens
+                .next()
+                .map(parse_primitive_token)
+                .transpose()?
+                .unwrap_or(crate::StringOrNumberOrBoolOrNull::Null);
             self.events.push_back(JsonStreamEvent::Key {
                 key: field.name.clone(),
                 was_quoted: field.was_quoted,
             });
-            self.events.push_back(JsonStreamEvent::Primitive {
-                value: values
-                    .get(index)
-                    .cloned()
-                    .unwrap_or(crate::StringOrNumberOrBoolOrNull::Null),
-            });
+            self.events.push_back(JsonStreamEvent::Primitive { value });
+        }
+        // Lenient mode discards surplus cells, but still rejects malformed literals in them.
+        for token in tokens {
+            parse_primitive_token(token)?;
         }
         self.events.push_back(JsonStreamEvent::EndObject);
         Ok(())
@@ -572,6 +574,153 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn delimiter_heavy_quoted_fields_and_values_decode_without_splitting() {
+        let text = ",".repeat(100_000);
+        let input = format!("[1]{{\"{text}\"}}:\n  \"{text}\"");
+        assert_eq!(
+            decode(&input),
+            [
+                JsonStreamEvent::StartArray { length: 1 },
+                JsonStreamEvent::StartObject,
+                JsonStreamEvent::Key {
+                    key: text.clone(),
+                    was_quoted: true,
+                },
+                JsonStreamEvent::Primitive {
+                    value: StringOrNumberOrBoolOrNull::String(text),
+                },
+                JsonStreamEvent::EndObject,
+                JsonStreamEvent::EndArray,
+            ]
+        );
+    }
+
+    #[test]
+    fn wide_inline_and_tabular_arrays_preserve_every_cell_in_order() {
+        const CELLS: u32 = 10_000;
+        let cells = (0..CELLS)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = format!("[{CELLS}]: {cells}");
+        let mut events = decode_stream_iter(std::iter::once(input), None);
+        assert_eq!(
+            events.next().unwrap().unwrap(),
+            JsonStreamEvent::StartArray {
+                length: usize::try_from(CELLS).unwrap(),
+            }
+        );
+        for i in 0..CELLS {
+            assert_eq!(
+                events.next().unwrap().unwrap(),
+                JsonStreamEvent::Primitive {
+                    value: StringOrNumberOrBoolOrNull::Number(f64::from(i)),
+                }
+            );
+        }
+        assert_eq!(events.next().unwrap().unwrap(), JsonStreamEvent::EndArray);
+        assert!(events.next().is_none());
+
+        let fields = (0..CELLS)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = format!("[1]{{{fields}}}:\n  {cells}");
+        let mut events = decode_stream_iter(input.lines().map(str::to_owned), None);
+        assert_eq!(
+            events.next().unwrap().unwrap(),
+            JsonStreamEvent::StartArray { length: 1 }
+        );
+        assert_eq!(
+            events.next().unwrap().unwrap(),
+            JsonStreamEvent::StartObject
+        );
+        for i in 0..CELLS {
+            assert_eq!(
+                events.next().unwrap().unwrap(),
+                JsonStreamEvent::Key {
+                    key: format!("f{i}"),
+                    was_quoted: false,
+                }
+            );
+            assert_eq!(
+                events.next().unwrap().unwrap(),
+                JsonStreamEvent::Primitive {
+                    value: StringOrNumberOrBoolOrNull::Number(f64::from(i)),
+                }
+            );
+        }
+        assert_eq!(events.next().unwrap().unwrap(), JsonStreamEvent::EndObject);
+        assert_eq!(events.next().unwrap().unwrap(), JsonStreamEvent::EndArray);
+        assert!(events.next().is_none());
+    }
+
+    #[test]
+    fn borrowed_row_tokens_preserve_count_and_literal_error_precedence() {
+        for (input, strict, expected) in [
+            (
+                "[3]: 1,\"unterminated",
+                true,
+                "Unterminated string: missing closing quote",
+            ),
+            (
+                "[1]{id}:\n  1,\"unterminated",
+                true,
+                "Expected 1 tabular row values, but got 2",
+            ),
+            (
+                "[1]{id}:\n  1,\"unterminated",
+                false,
+                "Unterminated string: missing closing quote",
+            ),
+            (
+                "[1]{id}:\n  1,\"\\q\"",
+                false,
+                "Invalid escape sequence: \\q",
+            ),
+        ] {
+            let error = decode_stream_sync(
+                input.lines().map(str::to_owned),
+                Some(DecodeStreamOptions {
+                    indent: None,
+                    strict: Some(strict),
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected, "{input:?}, strict={strict}");
+        }
+
+        assert_eq!(decode_lax("[1]{id}:\n  1,2,3"), decode("[1]{id}:\n  1"));
+        assert_eq!(
+            decode_lax("[1]{id,name}:\n  1"),
+            decode("[1]{id,name}:\n  1,null")
+        );
+    }
+
+    #[test]
+    fn malformed_row_does_not_emit_partial_events_or_read_more_input() {
+        let reads = Cell::new(0);
+        let lines = ["[1]{id,name}:", "  1,\"unterminated", "unread"]
+            .into_iter()
+            .map(|line| {
+                reads.set(reads.get() + 1);
+                line.to_string()
+            });
+        let mut events = decode_stream_iter(lines, None);
+        assert_eq!(
+            events.next().unwrap().unwrap(),
+            JsonStreamEvent::StartArray { length: 1 }
+        );
+        assert_eq!(
+            events.next().unwrap().unwrap_err().to_string(),
+            "Unterminated string: missing closing quote"
+        );
+        assert!(events.next().is_none());
+        assert!(events.next().is_none());
+        assert_eq!(reads.get(), 2);
     }
 
     #[test]

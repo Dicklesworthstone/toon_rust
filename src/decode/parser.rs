@@ -4,6 +4,7 @@ use crate::shared::constants::{
 };
 use crate::shared::literal_utils::{is_boolean_or_null_literal, is_numeric_literal};
 use crate::shared::string_utils::{find_closing_quote, find_unquoted_char, unescape_string};
+use std::iter::FusedIterator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrayHeaderInfo {
@@ -21,9 +22,9 @@ pub struct FieldName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArrayHeaderParseResult {
+pub struct ArrayHeaderParseResult<'a> {
     pub header: ArrayHeaderInfo,
-    pub inline_values: Option<String>,
+    pub inline_values: Option<&'a str>,
 }
 
 /// Parse a TOON array header line, returning header metadata and inline values.
@@ -34,7 +35,7 @@ pub struct ArrayHeaderParseResult {
 pub fn parse_array_header_line(
     content: &str,
     default_delimiter: char,
-) -> Result<Option<ArrayHeaderParseResult>> {
+) -> Result<Option<ArrayHeaderParseResult<'_>>> {
     let trimmed = content.trim_start();
 
     let bracket_start = if trimmed.starts_with(DOUBLE_QUOTE) {
@@ -152,7 +153,7 @@ pub fn parse_array_header_line(
         inline_values: if after_colon.is_empty() {
             None
         } else {
-            Some(after_colon.to_string())
+            Some(after_colon)
         },
     }))
 }
@@ -200,15 +201,13 @@ fn parse_field_names(fields_content: &str, delimiter: char) -> Result<Vec<FieldN
     if fields_content.trim().is_empty() {
         return Err(ToonError::message("Empty field list in array header"));
     }
-    parse_delimited_values(fields_content, delimiter)
-        .into_iter()
+    parse_delimited_values_iter(fields_content, delimiter)
         .map(|field| {
-            let trimmed = field.trim();
-            if trimmed.is_empty() {
+            if field.is_empty() {
                 return Err(ToonError::message("Empty field name in field list"));
             }
-            let was_quoted = trimmed.starts_with(DOUBLE_QUOTE);
-            let name = parse_string_literal(trimmed)?;
+            let was_quoted = field.starts_with(DOUBLE_QUOTE);
+            let name = parse_string_literal(field)?;
             Ok(FieldName { name, was_quoted })
         })
         .collect()
@@ -236,44 +235,65 @@ fn skip_whitespace(content: &str, from: usize) -> usize {
         .map_or(content.len(), |idx| from + idx)
 }
 
+/// Borrowed, whitespace-trimmed tokens from one delimited TOON row.
+///
+/// Quotes and escapes remain in each token for subsequent literal parsing. Delimiters inside
+/// quotes are skipped without allocating a token buffer or reserving space for false fields.
+#[derive(Debug, Clone)]
+pub struct DelimitedValues<'a> {
+    remaining: Option<&'a str>,
+    delimiter: char,
+}
+
+impl<'a> Iterator for DelimitedValues<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let input = self.remaining.take()?;
+        let mut in_quotes = false;
+        let mut chars = input.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if ch == BACKSLASH && in_quotes {
+                chars.next();
+            } else if ch == DOUBLE_QUOTE {
+                in_quotes = !in_quotes;
+            } else if ch == self.delimiter && !in_quotes {
+                // Keep even an empty remainder so a trailing delimiter yields an empty token.
+                self.remaining = Some(&input[index + ch.len_utf8()..]);
+                return Some(input[..index].trim());
+            }
+        }
+        Some(input.trim())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.remaining.is_some() {
+            (1, None)
+        } else {
+            (0, Some(0))
+        }
+    }
+}
+
+impl FusedIterator for DelimitedValues<'_> {}
+
+/// Split a TOON row lazily, borrowing each token from the input.
+///
+/// Empty input has no tokens; whitespace-only input and a trailing delimiter each produce an
+/// empty token. Literal parsing, including malformed quote/escape errors, happens separately.
+#[must_use]
+pub const fn parse_delimited_values_iter(input: &str, delimiter: char) -> DelimitedValues<'_> {
+    DelimitedValues {
+        remaining: if input.is_empty() { None } else { Some(input) },
+        delimiter,
+    }
+}
+
 #[must_use]
 pub fn parse_delimited_values(input: &str, delimiter: char) -> Vec<String> {
-    // Pre-estimate capacity based on delimiter count
-    let estimated_count = input.chars().filter(|&c| c == delimiter).count() + 1;
-    let mut values = Vec::with_capacity(estimated_count);
-    let mut buffer = String::with_capacity(64); // Reasonable default for field values
-    let mut in_quotes = false;
-    let mut iter = input.chars();
-
-    while let Some(ch) = iter.next() {
-        if ch == BACKSLASH && in_quotes {
-            buffer.push(ch);
-            if let Some(next) = iter.next() {
-                buffer.push(next);
-            }
-            continue;
-        }
-
-        if ch == DOUBLE_QUOTE {
-            in_quotes = !in_quotes;
-            buffer.push(ch);
-            continue;
-        }
-
-        if ch == delimiter && !in_quotes {
-            values.push(buffer.trim().to_string());
-            buffer.clear();
-            continue;
-        }
-
-        buffer.push(ch);
-    }
-
-    if !buffer.is_empty() || !values.is_empty() {
-        values.push(buffer.trim().to_string());
-    }
-
-    values
+    parse_delimited_values_iter(input, delimiter)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Map delimited string values into JSON primitives.
@@ -417,4 +437,92 @@ pub fn is_array_header_content(content: &str) -> bool {
 #[must_use]
 pub const fn is_key_value_content(content: &str) -> bool {
     find_unquoted_char(content, COLON, 0).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delimited_tokens_borrow_input_and_preserve_empty_cells() {
+        for (input, expected) in [
+            ("", vec![]),
+            (" \t ", vec![""]),
+            (",", vec!["", ""]),
+            ("a,", vec!["a", ""]),
+            (",a,,", vec!["", "a", "", ""]),
+            ("  alpha , beta  ", vec!["alpha", "beta"]),
+        ] {
+            let mut tokens = parse_delimited_values_iter(input, ',');
+            assert_eq!(tokens.by_ref().collect::<Vec<_>>(), expected, "{input:?}");
+            assert_eq!(tokens.size_hint(), (0, Some(0)));
+            assert_eq!(tokens.next(), None);
+            assert_eq!(tokens.next(), None);
+        }
+
+        let input = "  alpha , beta  ".to_string();
+        let mut tokens = parse_delimited_values_iter(&input, ',');
+        assert_eq!(tokens.next().unwrap().as_ptr(), input[2..].as_ptr());
+        assert_eq!(tokens.next().unwrap().as_ptr(), input[10..].as_ptr());
+    }
+
+    #[test]
+    fn delimited_tokens_preserve_escapes_quotes_and_unicode() {
+        let input = concat!(
+            r#" "one,\"two", "slash\\", plain\,text, "#,
+            "\"e\u{301},🤖\" , "
+        );
+        assert_eq!(
+            parse_delimited_values_iter(input, ',').collect::<Vec<_>>(),
+            [
+                r#""one,\"two""#,
+                r#""slash\\""#,
+                "plain\\",
+                "text",
+                "\"e\u{301},🤖\"",
+                ""
+            ]
+        );
+        for delimiter in [',', '|', '\t', '💠'] {
+            let input = format!("α{delimiter}\"β{delimiter}γ\"{delimiter}");
+            let expected = ["α".to_string(), format!("\"β{delimiter}γ\""), String::new()];
+            assert_eq!(parse_delimited_values(&input, delimiter), expected);
+        }
+
+        // Tokenization leaves literal validation to the caller, including an unclosed quote.
+        let input = "1,\"unterminated,tail";
+        let tokens: Vec<_> = parse_delimited_values_iter(input, ',').collect();
+        assert_eq!(tokens, ["1", "\"unterminated,tail"]);
+        assert_eq!(
+            parse_primitive_token(tokens[1]).unwrap_err().to_string(),
+            "Unterminated string: missing closing quote"
+        );
+    }
+
+    #[test]
+    fn quoted_delimiters_do_not_reserve_phantom_fields() {
+        let input = format!("\"{}\"", ",".repeat(100_000));
+        let mut tokens = parse_delimited_values_iter(&input, ',');
+        let token = tokens.next().unwrap();
+        assert_eq!(token, input);
+        assert_eq!(token.as_ptr(), input.as_ptr());
+        assert!(tokens.next().is_none());
+
+        let collected = parse_delimited_values(&input, ',');
+        assert_eq!(collected, [input]);
+        assert!(
+            collected.capacity() <= 16,
+            "one quoted field must not reserve space for its 100000 internal delimiters"
+        );
+    }
+
+    #[test]
+    fn array_header_borrows_its_inline_payload() {
+        let input = "values[3]: 1,\"two,three\",4  ".to_string();
+        let parsed = parse_array_header_line(&input, ',').unwrap().unwrap();
+        let payload = parsed.inline_values.unwrap();
+        assert_eq!(payload, "1,\"two,three\",4");
+        assert_eq!(payload.as_ptr(), input[11..].as_ptr());
+        assert_eq!(parsed.header.length, 3);
+    }
 }
