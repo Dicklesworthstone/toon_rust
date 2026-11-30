@@ -509,6 +509,12 @@ and optional safe path expansion. It retains the resulting value, without a sepa
 vector. Both async input APIs accept one UTF-8 line per item, without its newline; they
 yield cooperatively between batches, while each individual line is parsed to completion.
 
+After input ends, retained-index finalization, safe path expansion, object-fragment merges
+within expansion, obsolete-value disposal, and final JSON conversion continue yielding in
+batches of 64 traversal steps. Dropping the future stops these traversals without polling the
+input again. Individual keys and lines, duplicate-fragment merges and array-item attachment
+during input, and destruction of retained state after cancellation still run to completion.
+
 Encoding retains the normalized input value and checks array eligibility before emitting
 its header. Decoding retains open container state and the current line's events, including
 for nested objects, list arrays, and tabular arrays. A single large inline array is one line.

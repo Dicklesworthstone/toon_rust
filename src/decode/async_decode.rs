@@ -227,9 +227,10 @@ pub async fn decode_stream_async(
 
 /// Try to decode a TOON string asynchronously.
 ///
-/// After input ends, private-index finalization and JSON conversion yield between bounded
-/// batches of tree entries. Individual input lines, duplicate-fragment merges during input,
-/// and safe path expansion are still processed to completion.
+/// After input ends, private-index finalization, safe path expansion, and JSON conversion
+/// yield between bounded batches of tree entries. Individual input lines and keys, and
+/// duplicate-fragment merges and array-item attachment during input, run to completion.
+/// Cancelling stops traversal and input polling; destruction of retained state is synchronous.
 ///
 /// # Errors
 ///
@@ -291,7 +292,8 @@ async fn build_value_from_async_events(
     let mut finalizer = builder.into_finalizer()?;
     let node = complete_cooperatively(|| Ok(finalizer.step())).await?;
     let node = if options.expand_paths == crate::options::ExpandPathsMode::Safe {
-        crate::decode::expand::expand_paths_safe(node, options.strict)?
+        let mut expansion = crate::decode::expand::PathExpansion::new(node, options.strict);
+        complete_cooperatively(|| expansion.step()).await?
     } else {
         node
     };
@@ -416,6 +418,97 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn safe_expansion_keeps_yielding_after_eof_and_can_be_cancelled() {
+        let count = STEPS_PER_YIELD * 8;
+        let input = (0..count)
+            .map(|position| format!("root.field{position}: {position}\n"))
+            .collect::<String>();
+        let options = Some(crate::options::DecodeOptions {
+            expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+            ..Default::default()
+        });
+        for cancel_after in [None, Some(count * 2 / STEPS_PER_YIELD + 4)] {
+            let (source, probe) =
+                TestLineSource::new(input.lines().map(|line| Ok(line.to_string())), false);
+            let mut future = Box::pin(try_decode_from_async_lines(source, options.clone()));
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut context = Context::from_waker(&waker);
+            let mut post_eof_handoffs = 0;
+            loop {
+                let wakes = counter.0.load(Ordering::Relaxed);
+                match future.as_mut().poll(&mut context) {
+                    Poll::Pending => {
+                        assert!(counter.0.load(Ordering::Relaxed) > wakes);
+                        if probe.advances.get() == count + 1 {
+                            post_eof_handoffs += 1;
+                            if cancel_after == Some(post_eof_handoffs) {
+                                break;
+                            }
+                        }
+                    }
+                    Poll::Ready(result) => {
+                        assert!(
+                            cancel_after.is_none(),
+                            "expansion must yield before completion"
+                        );
+                        assert_eq!(
+                            result.unwrap(),
+                            JsonValue::Object(vec![(
+                                "root".into(),
+                                JsonValue::Object(
+                                    (0..count)
+                                        .map(|position| (
+                                            format!("field{position}"),
+                                            i64::try_from(position).unwrap().into(),
+                                        ))
+                                        .collect()
+                                ),
+                            )])
+                        );
+                        // Finalization and JSON conversion alone require about four steps
+                        // per field; these additional handoffs occur during expansion.
+                        assert!(post_eof_handoffs >= count * 6 / STEPS_PER_YIELD);
+                        break;
+                    }
+                }
+            }
+            let polls = probe.polls.get();
+            drop(future);
+            assert!(probe.dropped.get());
+            assert_eq!(probe.polls.get(), polls);
+            assert_eq!(probe.advances.get(), count + 1);
+        }
+    }
+
+    #[test]
+    fn async_expansion_preserves_child_conflict_error_precedence() {
+        let input = "a: 0\na.b:\n  x: 1\n  x: 2";
+        let options = Some(crate::options::DecodeOptions {
+            expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+            ..Default::default()
+        });
+        let expected =
+            "Path expansion conflict at key \"x\": cannot merge primitive with primitive";
+        assert_eq!(
+            run(try_decode_async(input, options.clone()))
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        let (source, probe) =
+            TestLineSource::new(input.lines().map(|line| Ok(line.to_string())), true);
+        assert_eq!(
+            run(try_decode_from_async_lines(source, options))
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(probe.advances.get(), input.lines().count() + 1);
+        assert!(probe.dropped.get());
     }
 
     #[test]

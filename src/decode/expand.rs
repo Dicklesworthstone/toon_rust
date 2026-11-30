@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::decode::decoders::MAX_NESTING_DEPTH;
-use crate::decode::event_builder::{NodeValue, ObjectNode};
+use crate::decode::event_builder::{
+    IndexedEntries, NodeValue, TreeConverter, TreeParts, TreeSource,
+};
 use crate::error::{Result, ToonError};
 use crate::shared::constants::DOT;
 use crate::shared::validation::is_identifier_segment;
@@ -33,35 +35,27 @@ impl ExpandedObject {
         self.entries.push((key, value));
         position
     }
-
-    fn into_node(self) -> ObjectNode {
-        ObjectNode {
-            entries: self
-                .entries
-                .into_iter()
-                .map(|(key, value)| (key, value.into_node()))
-                .collect(),
-            // Quoted keys were already resolved while expanding each source object.
-            quoted_entries: HashSet::new(),
-        }
-    }
 }
 
-impl ExpandedValue {
-    fn into_node(self) -> NodeValue {
+impl TreeSource for ExpandedValue {
+    type Output = NodeValue;
+    type Items = std::vec::IntoIter<Self>;
+    type Entries = IndexedEntries<Self>;
+
+    fn into_parts(self) -> TreeParts<Self> {
         match self {
-            Self::Primitive(value) => NodeValue::Primitive(value),
-            Self::Array(items) => {
-                NodeValue::Array(items.into_iter().map(Self::into_node).collect())
-            }
-            Self::Object(object) => NodeValue::Object(object.into_node()),
+            Self::Primitive(value) => TreeParts::Ready(NodeValue::Primitive(value)),
+            Self::Array(items) => TreeParts::Array(items.into_iter()),
+            Self::Object(object) => TreeParts::Object {
+                entries: IndexedEntries::new(object.entries, object.index),
+                // Quoted keys were already resolved while expanding each source object.
+                quoted_entries: HashSet::new(),
+            },
         }
     }
 }
 
-/// Hard cap on recursion depth during path expansion. Protects against stack
-/// overflow on pathologically nested TOON inputs (deeply nested arrays, deeply
-/// nested objects, or dotted keys with thousands of segments).
+/// Preserve the expansion-depth limit independently of the explicit traversal stack.
 const MAX_EXPAND_DEPTH: usize = 256;
 
 fn depth_error() -> ToonError {
@@ -77,7 +71,12 @@ fn depth_error() -> ToonError {
 /// Returns an error in strict mode when path expansion encounters a conflict,
 /// or when recursion depth exceeds the hard limit.
 pub fn expand_paths_safe(value: NodeValue, strict: bool) -> Result<NodeValue> {
-    expand_paths_safe_inner(value, strict, 0, 0).map(ExpandedValue::into_node)
+    let mut expansion = PathExpansion::new(value, strict);
+    loop {
+        if let Some(value) = expansion.step()? {
+            return Ok(value);
+        }
+    }
 }
 
 /// Check the expanded depth before constructing a subtree. Checking only the completed tree
@@ -92,189 +91,446 @@ fn check_expanded_depth(nesting: usize) -> Result<()> {
     Ok(())
 }
 
-fn expand_paths_safe_inner(
-    value: NodeValue,
-    strict: bool,
+struct ObjectInput {
+    remaining: std::iter::Enumerate<std::vec::IntoIter<(String, NodeValue)>>,
+    quoted_entries: HashSet<usize>,
     depth: usize,
     nesting: usize,
-) -> Result<ExpandedValue> {
-    if depth >= MAX_EXPAND_DEPTH {
-        return Err(depth_error());
-    }
-    match value {
-        NodeValue::Array(items) => {
-            check_expanded_depth(nesting + 1)?;
-            let mut expanded = Vec::with_capacity(items.len());
-            for item in items {
-                expanded.push(expand_paths_safe_inner(
-                    item,
-                    strict,
-                    depth + 1,
-                    nesting + 1,
-                )?);
-            }
-            Ok(ExpandedValue::Array(expanded))
-        }
-        NodeValue::Object(obj) => {
-            check_expanded_depth(nesting + 1)?;
-            Ok(ExpandedValue::Object(expand_object(
-                obj,
-                strict,
-                depth + 1,
-                nesting + 1,
-            )?))
-        }
-        NodeValue::Primitive(value) => Ok(ExpandedValue::Primitive(value)),
-    }
 }
 
-fn expand_object(
-    obj: ObjectNode,
+enum EntryKey {
+    Literal(String),
+    Path { key: String, offset: usize },
+}
+
+enum ExpandTask {
+    Value {
+        value: NodeValue,
+        depth: usize,
+        nesting: usize,
+    },
+    Array {
+        remaining: std::vec::IntoIter<NodeValue>,
+        items: Vec<ExpandedValue>,
+        depth: usize,
+        nesting: usize,
+    },
+    Object {
+        input: ObjectInput,
+        target: ExpandedObject,
+    },
+    InsertEntry {
+        input: ObjectInput,
+        target: ExpandedObject,
+        key: EntryKey,
+    },
+    ContinueObject(ObjectInput),
+    Insert {
+        target: ExpandedObject,
+        key: EntryKey,
+        value: ExpandedValue,
+        depth: usize,
+    },
+    RestoreObject {
+        target: ExpandedObject,
+        position: usize,
+    },
+    Merge {
+        target: ExpandedObject,
+        source: IndexedEntries<ExpandedValue>,
+        depth: usize,
+    },
+    ContinueMerge {
+        source: IndexedEntries<ExpandedValue>,
+        depth: usize,
+    },
+    Discard(ExpandedValue),
+    DiscardArray(std::vec::IntoIter<ExpandedValue>),
+    DiscardObject(IndexedEntries<ExpandedValue>),
+}
+
+/// Expand one value, source entry, merge entry, or path segment per step. Continuations own
+/// their subtrees, so no references into movable vectors survive a scheduler handoff.
+pub(crate) struct PathExpansion {
+    tasks: Vec<ExpandTask>,
+    completed: Option<ExpandedValue>,
+    converter: Option<TreeConverter<ExpandedValue>>,
     strict: bool,
-    depth: usize,
-    nesting: usize,
-) -> Result<ExpandedObject> {
-    if depth >= MAX_EXPAND_DEPTH {
-        return Err(depth_error());
+}
+
+impl PathExpansion {
+    pub(crate) fn new(value: NodeValue, strict: bool) -> Self {
+        Self {
+            tasks: vec![ExpandTask::Value {
+                value,
+                depth: 0,
+                nesting: 0,
+            }],
+            completed: None,
+            converter: None,
+            strict,
+        }
     }
-    let quoted_entries = obj.quoted_entries;
-    let mut expanded = ExpandedObject::new();
 
-    for (position, (key, value)) in obj.entries.into_iter().enumerate() {
-        let is_quoted = quoted_entries.contains(&position);
+    pub(crate) fn step(&mut self) -> Result<Option<NodeValue>> {
+        if let Some(converter) = &mut self.converter {
+            return Ok(converter.step());
+        }
+        let Some(task) = self.tasks.pop() else {
+            self.converter = Some(TreeConverter::new(self.take_value()));
+            return Ok(None);
+        };
+        match task {
+            ExpandTask::Value {
+                value,
+                depth,
+                nesting,
+            } => self.visit(value, depth, nesting)?,
+            ExpandTask::Array {
+                remaining,
+                items,
+                depth,
+                nesting,
+            } => {
+                self.advance_array(remaining, items, depth, nesting);
+            }
+            ExpandTask::Object { input, target } => self.advance_object(input, target)?,
+            ExpandTask::InsertEntry { input, target, key } => {
+                let depth = input.depth + 1;
+                let value = self.take_value();
+                self.tasks.push(ExpandTask::ContinueObject(input));
+                self.tasks.push(ExpandTask::Insert {
+                    target,
+                    key,
+                    value,
+                    depth,
+                });
+            }
+            ExpandTask::ContinueObject(input) => {
+                let target = self.take_object();
+                self.tasks.push(ExpandTask::Object { input, target });
+            }
+            ExpandTask::Insert {
+                target,
+                key,
+                value,
+                depth,
+            } => {
+                self.insert(target, key, value, depth)?;
+            }
+            ExpandTask::RestoreObject {
+                mut target,
+                position,
+            } => {
+                target.entries[position].1 = self.take_value();
+                self.completed = Some(ExpandedValue::Object(target));
+            }
+            ExpandTask::Merge {
+                target,
+                source,
+                depth,
+            } => {
+                self.advance_merge(target, source, depth)?;
+            }
+            ExpandTask::ContinueMerge { source, depth } => {
+                let target = self.take_object();
+                self.tasks.push(ExpandTask::Merge {
+                    target,
+                    source,
+                    depth,
+                });
+            }
+            ExpandTask::Discard(value) => match value {
+                ExpandedValue::Primitive(_) => {}
+                ExpandedValue::Array(items) => {
+                    self.tasks.push(ExpandTask::DiscardArray(items.into_iter()));
+                }
+                ExpandedValue::Object(object) => {
+                    self.tasks
+                        .push(ExpandTask::DiscardObject(IndexedEntries::new(
+                            object.entries,
+                            object.index,
+                        )));
+                }
+            },
+            ExpandTask::DiscardArray(mut items) => {
+                if let Some(value) = items.next() {
+                    self.tasks.push(ExpandTask::DiscardArray(items));
+                    self.tasks.push(ExpandTask::Discard(value));
+                }
+            }
+            ExpandTask::DiscardObject(mut entries) => {
+                if let Some((_, value)) = entries.next() {
+                    self.tasks.push(ExpandTask::DiscardObject(entries));
+                    self.tasks.push(ExpandTask::Discard(value));
+                }
+            }
+        }
+        Ok(None)
+    }
 
-        if key.contains(DOT) && !is_quoted {
-            // Validate before allocating segment metadata: even an invalid literal key
-            // can contain millions of dots. A late invalid segment keeps the whole key
-            // literal, so do not reject an excessive valid prefix before checking it.
-            let segment_count = key.split(DOT).try_fold(0usize, |count, segment| {
-                is_identifier_segment(segment).then_some(count + 1)
-            });
-            if let Some(segment_count) = segment_count {
-                // Preserve the recursion-limit error for an individually excessive path,
-                // without constructing that path just to discover the limit at its end.
-                if depth.saturating_add(segment_count).saturating_add(1) >= MAX_EXPAND_DEPTH {
+    const fn take_value(&mut self) -> ExpandedValue {
+        self.completed.take().expect("expansion child completed")
+    }
+
+    fn take_object(&mut self) -> ExpandedObject {
+        let ExpandedValue::Object(object) = self.take_value() else {
+            unreachable!("object insertion returns an object");
+        };
+        object
+    }
+
+    fn visit(&mut self, value: NodeValue, depth: usize, nesting: usize) -> Result<()> {
+        if depth >= MAX_EXPAND_DEPTH {
+            return Err(depth_error());
+        }
+        match value {
+            NodeValue::Primitive(value) => {
+                self.completed = Some(ExpandedValue::Primitive(value));
+            }
+            NodeValue::Array(items) => {
+                check_expanded_depth(nesting + 1)?;
+                let capacity = items.len();
+                self.tasks.push(ExpandTask::Array {
+                    remaining: items.into_iter(),
+                    items: Vec::with_capacity(capacity),
+                    depth: depth + 1,
+                    nesting: nesting + 1,
+                });
+            }
+            NodeValue::Object(object) => {
+                check_expanded_depth(nesting + 1)?;
+                if depth + 1 >= MAX_EXPAND_DEPTH {
                     return Err(depth_error());
                 }
-                // The containing object already accounts for the first segment. Every
-                // additional segment adds an object around the value, which itself may
-                // contain further dotted paths, arrays, or empty containers.
-                let child_nesting = nesting.saturating_add(segment_count - 1);
-                check_expanded_depth(child_nesting)?;
-                // The nesting bound limits this allocation to at most 127 segments.
-                let segments: Vec<&str> = key.split(DOT).collect();
-                let value = expand_paths_safe_inner(value, strict, depth + 1, child_nesting)?;
-                insert_path_entries(&mut expanded, &segments, value, strict, depth + 1)?;
-                continue;
+                self.tasks.push(ExpandTask::Object {
+                    input: ObjectInput {
+                        remaining: object.entries.into_iter().enumerate(),
+                        quoted_entries: object.quoted_entries,
+                        depth: depth + 1,
+                        nesting: nesting + 1,
+                    },
+                    target: ExpandedObject::new(),
+                });
             }
         }
-
-        let value = expand_paths_safe_inner(value, strict, depth + 1, nesting)?;
-        insert_literal_entry(&mut expanded, key, value, strict, depth + 1)?;
+        Ok(())
     }
 
-    Ok(expanded)
-}
-
-fn insert_path_entries(
-    target: &mut ExpandedObject,
-    segments: &[&str],
-    value: ExpandedValue,
-    strict: bool,
-    depth: usize,
-) -> Result<()> {
-    if depth >= MAX_EXPAND_DEPTH {
-        return Err(depth_error());
+    fn advance_array(
+        &mut self,
+        mut remaining: std::vec::IntoIter<NodeValue>,
+        mut items: Vec<ExpandedValue>,
+        depth: usize,
+        nesting: usize,
+    ) {
+        if let Some(value) = self.completed.take() {
+            items.push(value);
+        }
+        if let Some(value) = remaining.next() {
+            self.tasks.push(ExpandTask::Array {
+                remaining,
+                items,
+                depth,
+                nesting,
+            });
+            self.tasks.push(ExpandTask::Value {
+                value,
+                depth,
+                nesting,
+            });
+        } else {
+            self.completed = Some(ExpandedValue::Array(items));
+        }
     }
-    if segments.is_empty() {
-        return Ok(());
+
+    fn advance_object(&mut self, mut input: ObjectInput, target: ExpandedObject) -> Result<()> {
+        let Some((position, (key, value))) = input.remaining.next() else {
+            self.completed = Some(ExpandedValue::Object(target));
+            return Ok(());
+        };
+        let (key, nesting) = prepare_key(
+            key,
+            input.quoted_entries.contains(&position),
+            input.depth,
+            input.nesting,
+        )?;
+        let depth = input.depth + 1;
+        // Expand the incoming child before resolving prefix or merge conflicts, preserving
+        // the reference's error precedence and source-order writes.
+        self.tasks
+            .push(ExpandTask::InsertEntry { input, target, key });
+        self.tasks.push(ExpandTask::Value {
+            value,
+            depth,
+            nesting,
+        });
+        Ok(())
     }
 
-    if segments.len() == 1 {
-        return insert_literal_entry(target, segments[0].to_string(), value, strict, depth + 1);
+    fn insert(
+        &mut self,
+        target: ExpandedObject,
+        key: EntryKey,
+        value: ExpandedValue,
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= MAX_EXPAND_DEPTH {
+            return Err(depth_error());
+        }
+        match key {
+            EntryKey::Literal(key) => self.insert_literal(target, key, value, depth),
+            EntryKey::Path { key, offset } => {
+                let Some(dot) = key[offset..].find(DOT) else {
+                    self.tasks.push(ExpandTask::Insert {
+                        target,
+                        key: EntryKey::Literal(key[offset..].to_owned()),
+                        value,
+                        depth: depth + 1,
+                    });
+                    return Ok(());
+                };
+                self.insert_path_segment(target, key, offset..offset + dot, value, depth)
+            }
+        }
     }
 
-    let key = segments[0];
-    let position = if let Some(&position) = target.index.get(key) {
-        let needs_object = !matches!(target.entries[position].1, ExpandedValue::Object(_));
-        if needs_object {
-            if strict {
+    fn insert_path_segment(
+        &mut self,
+        mut target: ExpandedObject,
+        key: String,
+        segment: std::ops::Range<usize>,
+        value: ExpandedValue,
+        depth: usize,
+    ) -> Result<()> {
+        let name = &key[segment.clone()];
+        let position = target.index.get(name).copied().unwrap_or_else(|| {
+            target.push(
+                name.to_owned(),
+                ExpandedValue::Object(ExpandedObject::new()),
+            )
+        });
+        let previous = std::mem::replace(&mut target.entries[position].1, empty_value());
+        let child = match previous {
+            ExpandedValue::Object(object) => object,
+            previous if !self.strict => {
+                // Destruction of a replaced array/object must not hide a full traversal in
+                // an otherwise bounded insertion step.
+                self.tasks.push(ExpandTask::Discard(previous));
+                ExpandedObject::new()
+            }
+            previous => {
                 return Err(ToonError::message(format!(
-                    "Path expansion conflict at segment \"{key}\": expected object but found {existing}",
-                    existing = node_type_name(&target.entries[position].1)
+                    "Path expansion conflict at segment \"{name}\": expected object but found {existing}",
+                    existing = node_type_name(&previous)
                 )));
             }
-            target.entries[position].1 = ExpandedValue::Object(ExpandedObject::new());
-        }
-        position
-    } else {
-        target.push(
-            key.to_string(),
-            ExpandedValue::Object(ExpandedObject::new()),
-        )
-    };
-    if let ExpandedValue::Object(object) = &mut target.entries[position].1 {
-        insert_path_entries(object, &segments[1..], value, strict, depth + 1)?;
+        };
+        self.tasks
+            .push(ExpandTask::RestoreObject { target, position });
+        self.tasks.push(ExpandTask::Insert {
+            target: child,
+            key: EntryKey::Path {
+                key,
+                offset: segment.end + 1,
+            },
+            value,
+            depth: depth + 1,
+        });
+        Ok(())
     }
 
-    Ok(())
-}
-
-fn insert_literal_entry(
-    target: &mut ExpandedObject,
-    key: String,
-    value: ExpandedValue,
-    strict: bool,
-    depth: usize,
-) -> Result<()> {
-    if depth >= MAX_EXPAND_DEPTH {
-        return Err(depth_error());
-    }
-    merge_entry(target, key, value, strict, depth)
-}
-
-fn merge_objects(
-    target: &mut ExpandedObject,
-    source: ExpandedObject,
-    strict: bool,
-    depth: usize,
-) -> Result<()> {
-    if depth >= MAX_EXPAND_DEPTH {
-        return Err(depth_error());
-    }
-    for (key, value) in source.entries {
-        merge_entry(target, key, value, strict, depth)?;
-    }
-    Ok(())
-}
-
-/// Merge already expanded values by ownership. A later object can contribute keys to an
-/// existing subtree without cloning that subtree or rebuilding its sibling index.
-fn merge_entry(
-    target: &mut ExpandedObject,
-    key: String,
-    value: ExpandedValue,
-    strict: bool,
-    depth: usize,
-) -> Result<()> {
-    if let Some(&position) = target.index.get(&key) {
-        match (&mut target.entries[position].1, value) {
+    fn insert_literal(
+        &mut self,
+        mut target: ExpandedObject,
+        key: String,
+        value: ExpandedValue,
+        depth: usize,
+    ) -> Result<()> {
+        let Some(&position) = target.index.get(&key) else {
+            target.push(key, value);
+            self.completed = Some(ExpandedValue::Object(target));
+            return Ok(());
+        };
+        let previous = std::mem::replace(&mut target.entries[position].1, empty_value());
+        match (previous, value) {
             (ExpandedValue::Object(existing), ExpandedValue::Object(source)) => {
-                merge_objects(existing, source, strict, depth + 1)?;
+                self.tasks
+                    .push(ExpandTask::RestoreObject { target, position });
+                self.tasks.push(ExpandTask::Merge {
+                    target: existing,
+                    source: IndexedEntries::new(source.entries, source.index),
+                    depth: depth + 1,
+                });
             }
-            (existing, later) if !strict => *existing = later,
-            (existing, later) => {
+            (previous, value) if !self.strict => {
+                target.entries[position].1 = value;
+                self.completed = Some(ExpandedValue::Object(target));
+                self.tasks.push(ExpandTask::Discard(previous));
+            }
+            (previous, value) => {
                 return Err(ToonError::message(format!(
                     "Path expansion conflict at key \"{key}\": cannot merge {left} with {right}",
-                    left = node_type_name(existing),
-                    right = node_type_name(&later)
+                    left = node_type_name(&previous),
+                    right = node_type_name(&value)
                 )));
             }
         }
-    } else {
-        target.push(key, value);
+        Ok(())
     }
-    Ok(())
+
+    fn advance_merge(
+        &mut self,
+        target: ExpandedObject,
+        mut source: IndexedEntries<ExpandedValue>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= MAX_EXPAND_DEPTH {
+            return Err(depth_error());
+        }
+        if let Some((key, value)) = source.next() {
+            self.tasks.push(ExpandTask::ContinueMerge { source, depth });
+            self.tasks.push(ExpandTask::Insert {
+                target,
+                key: EntryKey::Literal(key),
+                value,
+                depth,
+            });
+        } else {
+            self.completed = Some(ExpandedValue::Object(target));
+        }
+        Ok(())
+    }
+}
+
+const fn empty_value() -> ExpandedValue {
+    ExpandedValue::Primitive(crate::JsonPrimitive::Null)
+}
+
+fn prepare_key(
+    key: String,
+    is_quoted: bool,
+    depth: usize,
+    nesting: usize,
+) -> Result<(EntryKey, usize)> {
+    if key.contains(DOT) && !is_quoted {
+        // Validate before allocating segment metadata: even an invalid literal key can
+        // contain millions of dots. A late invalid segment keeps the whole key literal.
+        let segment_count = key.split(DOT).try_fold(0usize, |count, segment| {
+            is_identifier_segment(segment).then_some(count + 1)
+        });
+        if let Some(segment_count) = segment_count {
+            if depth.saturating_add(segment_count).saturating_add(1) >= MAX_EXPAND_DEPTH {
+                return Err(depth_error());
+            }
+            let child_nesting = nesting.saturating_add(segment_count - 1);
+            check_expanded_depth(child_nesting)?;
+            // Retain the owned key and a byte cursor instead of allocating path-segment
+            // metadata. Validation and hashing one key remain indivisible work units.
+            return Ok((EntryKey::Path { key, offset: 0 }, child_nesting));
+        }
+    }
+    Ok((EntryKey::Literal(key), nesting))
 }
 
 const fn node_type_name(value: &ExpandedValue) -> &'static str {
@@ -289,6 +545,7 @@ const fn node_type_name(value: &ExpandedValue) -> &'static str {
 mod tests {
     use super::*;
     use crate::JsonValue;
+    use crate::decode::event_builder::{ObjectNode, node_to_json};
     use crate::options::{DecodeOptions, ExpandPathsMode};
 
     fn decode(input: &str, strict: bool) -> Result<JsonValue> {
@@ -300,6 +557,206 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    fn object(entries: Vec<(String, NodeValue)>) -> NodeValue {
+        NodeValue::Object(ObjectNode {
+            entries,
+            quoted_entries: HashSet::new(),
+        })
+    }
+
+    fn finish_expansion(mut expansion: PathExpansion) -> NodeValue {
+        for _ in 0..100_000 {
+            if let Some(value) = expansion.step().unwrap() {
+                return value;
+            }
+        }
+        panic!("expansion did not finish within the test's work bound");
+    }
+
+    #[test]
+    fn wide_fragment_merges_are_resumable_and_keep_insertion_order() {
+        let count = 1_024;
+        let entries = |prefix: &str| {
+            (0..count)
+                .map(|position| {
+                    (
+                        format!("{prefix}{position}"),
+                        NodeValue::Primitive(crate::JsonPrimitive::Bool(true)),
+                    )
+                })
+                .collect()
+        };
+        let input = object(vec![
+            ("root".into(), object(entries("first"))),
+            ("root".into(), object(entries("later"))),
+        ]);
+        let mut expansion = PathExpansion::new(input, true);
+        let mut reached_merge = false;
+        for _ in 0..count * 20 {
+            assert!(expansion.step().unwrap().is_none());
+            if matches!(expansion.tasks.last(), Some(ExpandTask::Merge { source, .. })
+                if source.size_hint().0 == count)
+            {
+                reached_merge = true;
+                break;
+            }
+        }
+        assert!(
+            reached_merge,
+            "the later object must merge into its earlier sibling"
+        );
+        for _ in 0..count {
+            assert!(
+                expansion.step().unwrap().is_none(),
+                "merging cannot consume all siblings at once"
+            );
+        }
+        assert!(expansion.converter.is_none());
+        assert!(
+            expansion.tasks.iter().any(|task| matches!(
+                task,
+                ExpandTask::Merge { source, .. } | ExpandTask::ContinueMerge { source, .. }
+                    if source.size_hint().0 > 0
+            )),
+            "handoffs must occur before the wide merge finishes"
+        );
+        assert_eq!(
+            node_to_json(finish_expansion(expansion)),
+            JsonValue::Object(vec![(
+                "root".into(),
+                JsonValue::Object(
+                    ["first", "later"]
+                        .into_iter()
+                        .flat_map(|prefix| {
+                            (0..count)
+                                .map(move |position| (format!("{prefix}{position}"), true.into()))
+                        })
+                        .collect()
+                ),
+            )])
+        );
+    }
+
+    #[test]
+    fn lenient_replacement_disposes_obsolete_array_items_incrementally() {
+        let count = 1_024;
+        let input = object(vec![
+            (
+                "value".into(),
+                NodeValue::Array(
+                    (0..count)
+                        .map(|_| NodeValue::Primitive(crate::JsonPrimitive::String("old".into())))
+                        .collect(),
+                ),
+            ),
+            (
+                "value".into(),
+                NodeValue::Primitive(crate::JsonPrimitive::Bool(true)),
+            ),
+        ]);
+        let mut expansion = PathExpansion::new(input, false);
+        let mut reached_disposal = false;
+        for _ in 0..count * 4 {
+            assert!(expansion.step().unwrap().is_none());
+            if matches!(expansion.tasks.last(), Some(ExpandTask::DiscardArray(items)) if items.len() == count)
+            {
+                reached_disposal = true;
+                break;
+            }
+        }
+        assert!(reached_disposal);
+        for _ in 0..count {
+            assert!(expansion.step().unwrap().is_none());
+        }
+        assert_eq!(
+            node_to_json(finish_expansion(expansion)),
+            JsonValue::Object(vec![("value".into(), true.into())])
+        );
+    }
+
+    #[test]
+    fn prefix_replacement_preserves_restored_paths_while_discarding_old_items() {
+        let count = 512;
+        let input = object(vec![
+            (
+                "a".into(),
+                NodeValue::Array(
+                    (0..count)
+                        .map(|_| NodeValue::Primitive(crate::JsonPrimitive::String("old".into())))
+                        .collect(),
+                ),
+            ),
+            (
+                "a.b.c".into(),
+                NodeValue::Primitive(crate::JsonPrimitive::Bool(true)),
+            ),
+            (
+                "a.b.d".into(),
+                NodeValue::Primitive(crate::JsonPrimitive::Bool(false)),
+            ),
+            (
+                "tail".into(),
+                NodeValue::Primitive(crate::JsonPrimitive::Bool(true)),
+            ),
+        ]);
+        assert_eq!(
+            expand_paths_safe(input.clone(), true)
+                .unwrap_err()
+                .to_string(),
+            "Path expansion conflict at segment \"a\": expected object but found array"
+        );
+        let mut expansion = PathExpansion::new(input, false);
+        let mut reached_disposal = false;
+        for _ in 0..count * 4 {
+            assert!(expansion.step().unwrap().is_none());
+            if matches!(expansion.tasks.last(), Some(ExpandTask::DiscardArray(items)) if items.len() == count)
+            {
+                reached_disposal = true;
+                break;
+            }
+        }
+        assert!(reached_disposal);
+        for _ in 0..count {
+            assert!(expansion.step().unwrap().is_none());
+        }
+        assert_eq!(
+            node_to_json(finish_expansion(expansion)),
+            JsonValue::Object(vec![
+                (
+                    "a".into(),
+                    JsonValue::Object(vec![(
+                        "b".into(),
+                        JsonValue::Object(vec![
+                            ("c".into(), true.into()),
+                            ("d".into(), false.into()),
+                        ])
+                    ),])
+                ),
+                ("tail".into(), true.into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn child_conflicts_precede_prefix_conflicts_and_quoting_stays_per_occurrence() {
+        assert_eq!(
+            decode("a: 0\na.b:\n  x: 1\n  x: 2", true)
+                .unwrap_err()
+                .to_string(),
+            "Path expansion conflict at key \"x\": cannot merge primitive with primitive"
+        );
+        assert_eq!(
+            decode("\"a.b\": 1\na.b: 2\na:\n  c: 3\na.b: 4", false).unwrap(),
+            JsonValue::Object(vec![
+                ("a.b".into(), 1.0.into()),
+                (
+                    "a".into(),
+                    JsonValue::Object(vec![("b".into(), 4.0.into()), ("c".into(), 3.0.into())])
+                ),
+            ])
+        );
     }
 
     #[test]

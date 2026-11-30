@@ -115,7 +115,7 @@ pub(crate) struct TreeConverter<S: TreeSource> {
 }
 
 impl<S: TreeSource> TreeConverter<S> {
-    pub(crate) fn new(value: S) -> Self {
+    pub(crate) const fn new(value: S) -> Self {
         Self {
             pending: Some(value),
             stack: Vec::new(),
@@ -531,6 +531,7 @@ pub(crate) fn build_value_from_fallible_events(
     builder.finish().map(node_to_json)
 }
 
+#[must_use]
 pub fn node_to_json(value: NodeValue) -> JsonValue {
     TreeConverter::new(value).finish()
 }
