@@ -1,7 +1,7 @@
 use crate::JsonStreamEvent;
 use crate::decode::parser::{
     DelimitedValuesCursor, is_array_header_content, is_key_value_content, parse_array_header_line,
-    parse_key_token, parse_primitive_token,
+    parse_key_token, parse_primitive_token, validate_primitive_token,
 };
 use crate::decode::scanner::{Depth, ParsedLine, create_scan_state};
 use crate::decode::validation::{
@@ -193,7 +193,7 @@ impl PendingRow {
         if let Some(token) = self.cursor.next(&self.source) {
             self.count += 1;
             if self.literal_error.is_none()
-                && let Err(error) = parse_primitive_token(token)
+                && let Err(error) = validate_primitive_token(token)
             {
                 // Strict tables report width before malformed cells. Continue counting after
                 // the first literal error without allocating or parsing the remaining cells.

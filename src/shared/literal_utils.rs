@@ -80,9 +80,13 @@ pub fn is_numeric_like(value: &str) -> bool {
 
 #[must_use]
 pub fn is_numeric_literal(value: &str) -> bool {
+    parse_numeric_literal(value).is_some()
+}
+
+pub(crate) fn parse_numeric_literal(value: &str) -> Option<f64> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
 
     let bytes = trimmed.as_bytes();
@@ -90,21 +94,21 @@ pub fn is_numeric_literal(value: &str) -> bool {
     if bytes[0] == b'-' {
         i += 1;
         if i >= bytes.len() {
-            return false;
+            return None;
         }
     }
 
     if bytes[i] == b'0' {
         i += 1;
         if i < bytes.len() && bytes[i].is_ascii_digit() {
-            return false;
+            return None;
         }
     } else if bytes[i].is_ascii_digit() {
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
     } else {
-        return false;
+        return None;
     }
 
     if i < bytes.len() && bytes[i] == b'.' {
@@ -115,7 +119,7 @@ pub fn is_numeric_literal(value: &str) -> bool {
             i += 1;
         }
         if frac_digits == 0 {
-            return false;
+            return None;
         }
     }
 
@@ -130,13 +134,16 @@ pub fn is_numeric_literal(value: &str) -> bool {
             i += 1;
         }
         if exp_digits == 0 {
-            return false;
+            return None;
         }
     }
 
     if i != bytes.len() {
-        return false;
+        return None;
     }
 
-    trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
 }

@@ -2,8 +2,10 @@ use crate::error::{Result, ToonError};
 use crate::shared::constants::{
     BACKSLASH, CLOSE_BRACE, CLOSE_BRACKET, COLON, DOUBLE_QUOTE, OPEN_BRACE, OPEN_BRACKET, PIPE, TAB,
 };
-use crate::shared::literal_utils::{is_boolean_or_null_literal, is_numeric_literal};
-use crate::shared::string_utils::{find_closing_quote, find_unquoted_char, unescape_string};
+use crate::shared::literal_utils::{is_boolean_or_null_literal, parse_numeric_literal};
+use crate::shared::string_utils::{
+    find_closing_quote, find_unquoted_char, unescape_string, visit_unescaped,
+};
 use std::iter::FusedIterator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,8 +370,7 @@ pub fn parse_primitive_token(token: &str) -> Result<crate::JsonPrimitive> {
         });
     }
 
-    if is_numeric_literal(trimmed) {
-        let parsed = trimmed.parse::<f64>().unwrap_or(f64::NAN);
+    if let Some(parsed) = parse_numeric_literal(trimmed) {
         let normalized = if parsed == 0.0 && parsed.is_sign_negative() {
             0.0
         } else {
@@ -392,18 +393,31 @@ pub fn parse_string_literal(token: &str) -> Result<String> {
     let trimmed = token.trim();
 
     if trimmed.starts_with(DOUBLE_QUOTE) {
-        let closing = find_closing_quote(trimmed, 0)
-            .ok_or_else(|| ToonError::message("Unterminated string: missing closing quote"))?;
-        if closing != trimmed.len() - 1 {
-            return Err(ToonError::message(
-                "Unexpected characters after closing quote",
-            ));
-        }
-        let content = &trimmed[1..closing];
-        return unescape_string(content).map_err(ToonError::message);
+        return unescape_string(quoted_body(trimmed)?).map_err(ToonError::message);
     }
 
     Ok(trimmed.to_string())
+}
+
+/// Check only the fallible parts of primitive parsing. An unquoted cell always decodes
+/// successfully, even if a number-like spelling ultimately has to remain a string.
+pub(crate) fn validate_primitive_token(token: &str) -> Result<()> {
+    let trimmed = token.trim();
+    if trimmed.starts_with(DOUBLE_QUOTE) {
+        visit_unescaped(quoted_body(trimmed)?, |_| {}).map_err(ToonError::message)?;
+    }
+    Ok(())
+}
+
+fn quoted_body(trimmed: &str) -> Result<&str> {
+    let closing = find_closing_quote(trimmed, 0)
+        .ok_or_else(|| ToonError::message("Unterminated string: missing closing quote"))?;
+    if closing != trimmed.len() - 1 {
+        return Err(ToonError::message(
+            "Unexpected characters after closing quote",
+        ));
+    }
+    Ok(&trimmed[1..closing])
 }
 
 /// Parse an unquoted key up to the colon delimiter.
@@ -476,6 +490,36 @@ pub const fn is_key_value_content(content: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_validation_and_materialization_report_identical_literal_errors() {
+        for token in [
+            "",
+            "   ",
+            "true",
+            "007",
+            "1e99999",
+            "-0",
+            "1.2e-10",
+            "ordinary text",
+            "unquoted\\text",
+            "💎",
+            r#""word""#,
+            r#""a\\b\"c\n\r\t💎""#,
+            r#""unterminated"#,
+            r#""text"tail"#,
+            r#""\q""#,
+            r#""\💎""#,
+            r#""\q"tail"#,
+            r#""\q"#,
+        ] {
+            let validation = validate_primitive_token(token).map_err(|error| error.to_string());
+            let decoded = parse_primitive_token(token)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            assert_eq!(validation, decoded, "{token:?}");
+        }
+    }
 
     #[test]
     fn delimited_tokens_borrow_input_and_preserve_empty_cells() {
