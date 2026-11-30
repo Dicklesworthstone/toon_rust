@@ -891,11 +891,7 @@ mod tests {
                     fields.reverse();
                     entries.reverse();
                 }
-                assert_safe_async_decode(
-                    &fields.join("\n"),
-                    strict,
-                    &JsonValue::Object(entries),
-                );
+                assert_safe_async_decode(&fields.join("\n"), strict, &JsonValue::Object(entries));
             }
         }
     }

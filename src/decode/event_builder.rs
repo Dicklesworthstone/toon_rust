@@ -20,14 +20,83 @@ pub struct ObjectNode {
 }
 
 #[derive(Debug, Clone)]
+enum BuildValue {
+    Primitive(JsonPrimitive),
+    // Array items cannot be merged with later events, so release their object indexes
+    // as soon as they are attached instead of retaining a map for every tabular row.
+    Array(Vec<NodeValue>),
+    Object(BuildObject),
+}
+
+impl BuildValue {
+    fn into_node(self) -> NodeValue {
+        match self {
+            Self::Primitive(value) => NodeValue::Primitive(value),
+            Self::Array(items) => NodeValue::Array(items),
+            Self::Object(BuildObject {
+                entries,
+                quoted_entries,
+                ..
+            }) => NodeValue::Object(ObjectNode {
+                entries: entries
+                    .into_iter()
+                    .map(|(key, value)| (key, value.into_node()))
+                    .collect(),
+                quoted_entries,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BuildObject {
+    entries: Vec<(String, BuildValue)>,
+    // Keep this index after EndObject: a later fragment can merge into the completed
+    // subtree repeatedly, and rebuilding or scanning its accumulated entries is quadratic.
+    index: HashMap<String, usize>,
+    quoted_entries: HashSet<usize>,
+}
+
+impl BuildObject {
+    fn push_entry(&mut self, key: String, node: BuildValue, was_quoted: bool) {
+        let position = self.entries.len();
+        self.entries.push((key, node));
+        if was_quoted {
+            self.quoted_entries.insert(position);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        node: BuildValue,
+        was_quoted: bool,
+        strict: bool,
+    ) -> Result<()> {
+        let Some(&position) = self.index.get(&key) else {
+            self.index.insert(key.clone(), self.entries.len());
+            self.push_entry(key, node, was_quoted);
+            return Ok(());
+        };
+        let existing = std::mem::replace(&mut self.entries[position].1, placeholder());
+        self.entries[position].1 = merge_duplicate(&key, existing, node, strict)?;
+        // Quoting follows the later occurrence even when its object merges into an
+        // earlier slot. Retaining the index must not retain the old quote provenance.
+        if was_quoted {
+            self.quoted_entries.insert(position);
+        } else {
+            self.quoted_entries.remove(&position);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
 enum BuildContext {
     Object {
-        entries: Vec<(String, NodeValue)>,
-        /// Position of each key in `entries`, to find a repeated key without a scan.
-        index: HashMap<String, usize>,
+        object: BuildObject,
         /// The pending key and whether it was quoted in the source.
         current_key: Option<(String, bool)>,
-        quoted_entries: HashSet<usize>,
     },
     Array {
         items: Vec<NodeValue>,
@@ -37,7 +106,7 @@ enum BuildContext {
 #[derive(Debug, Clone)]
 struct BuildState {
     stack: Vec<BuildContext>,
-    root: Option<NodeValue>,
+    root: Option<BuildValue>,
     strict: bool,
     expand_paths: ExpandPathsMode,
 }
@@ -258,28 +327,18 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
     match event {
         JsonStreamEvent::StartObject => {
             state.stack.push(BuildContext::Object {
-                entries: Vec::new(),
-                index: HashMap::new(),
+                object: BuildObject::default(),
                 current_key: None,
-                quoted_entries: HashSet::new(),
             });
         }
         JsonStreamEvent::EndObject => {
             let Some(context) = state.stack.pop() else {
                 return Err(ToonError::unexpected_event("endObject", "with empty stack"));
             };
-            let BuildContext::Object {
-                entries,
-                quoted_entries,
-                ..
-            } = context
-            else {
+            let BuildContext::Object { object, .. } = context else {
                 return Err(ToonError::mismatched_end("Object", "Array"));
             };
-            let node = NodeValue::Object(ObjectNode {
-                entries,
-                quoted_entries,
-            });
+            let node = BuildValue::Object(object);
             attach(state, node, "Object endObject event without preceding key")?;
         }
         JsonStreamEvent::StartArray { .. } => {
@@ -294,7 +353,7 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
             };
             attach(
                 state,
-                NodeValue::Array(items),
+                BuildValue::Array(items),
                 "Array endArray event without preceding key",
             )?;
         }
@@ -310,7 +369,7 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
         JsonStreamEvent::Primitive { value } => {
             attach(
                 state,
-                NodeValue::Primitive(value),
+                BuildValue::Primitive(value),
                 "Primitive event without preceding key in object",
             )?;
         }
@@ -320,53 +379,33 @@ fn apply_event(state: &mut BuildState, event: JsonStreamEvent) -> Result<()> {
 }
 
 /// Attach a finished value to the innermost open container, or make it the root.
-fn attach(state: &mut BuildState, node: NodeValue, missing_key: &str) -> Result<()> {
+fn attach(state: &mut BuildState, node: BuildValue, missing_key: &str) -> Result<()> {
     let strict = state.strict;
     let preserve_entries = state.expand_paths == ExpandPathsMode::Safe;
     match state.stack.last_mut() {
         None => state.root = Some(node),
-        Some(BuildContext::Array { items }) => items.push(node),
+        Some(BuildContext::Array { items }) => items.push(node.into_node()),
         Some(BuildContext::Object {
-            entries,
-            index,
+            object,
             current_key,
-            quoted_entries,
         }) => {
             let Some((key, was_quoted)) = current_key.take() else {
                 return Err(ToonError::message(missing_key));
             };
-            let position = if preserve_entries {
+            if preserve_entries {
                 // Resolve keys only after expansion. Collapsing raw duplicates here would
                 // erase quoted/unquoted distinctions and reorder interleaved dotted paths.
-                let position = entries.len();
-                entries.push((key, node));
-                position
-            } else if let Some(&position) = index.get(&key) {
-                // A repeated sibling key: plain `--decode` used to write both, a JSON text with
-                // duplicate member names, while `--expand-paths safe` merged or rejected the same
-                // document. Both modes now follow the expansion rule (spec §13.4).
-                let existing = std::mem::replace(&mut entries[position].1, placeholder());
-                entries[position].1 = merge_duplicate(&key, existing, node, strict)?;
-                position
+                object.push_entry(key, node, was_quoted);
             } else {
-                let position = entries.len();
-                index.insert(key.clone(), position);
-                entries.push((key, node));
-                position
-            };
-            // Quoting belongs to the entry that holds the key; it decides path expansion.
-            if was_quoted {
-                quoted_entries.insert(position);
-            } else {
-                quoted_entries.remove(&position);
+                object.insert(key, node, was_quoted, strict)?;
             }
         }
     }
     Ok(())
 }
 
-const fn placeholder() -> NodeValue {
-    NodeValue::Primitive(crate::StringOrNumberOrBoolOrNull::Null)
+const fn placeholder() -> BuildValue {
+    BuildValue::Primitive(crate::StringOrNumberOrBoolOrNull::Null)
 }
 
 /// Resolve a key that appears twice in one object, by the deep-merge rule of path expansion
@@ -374,14 +413,14 @@ const fn placeholder() -> NodeValue {
 /// in lenient mode the later value wins (in the earlier one's position).
 fn merge_duplicate(
     key: &str,
-    existing: NodeValue,
-    later: NodeValue,
+    existing: BuildValue,
+    later: BuildValue,
     strict: bool,
-) -> Result<NodeValue> {
+) -> Result<BuildValue> {
     match (existing, later) {
-        (NodeValue::Object(mut target), NodeValue::Object(source)) => {
+        (BuildValue::Object(mut target), BuildValue::Object(source)) => {
             merge_object_into(&mut target, source, strict)?;
-            Ok(NodeValue::Object(target))
+            Ok(BuildValue::Object(target))
         }
         (_, later) if !strict => Ok(later),
         _ => Err(ToonError::message(format!(
@@ -390,23 +429,19 @@ fn merge_duplicate(
     }
 }
 
-fn merge_object_into(target: &mut ObjectNode, source: ObjectNode, strict: bool) -> Result<()> {
-    for (source_position, (key, value)) in source.entries.into_iter().enumerate() {
-        let was_quoted = source.quoted_entries.contains(&source_position);
-        let position = if let Some(position) = target.entries.iter().position(|(k, _)| *k == key) {
-            let existing = std::mem::replace(&mut target.entries[position].1, placeholder());
-            target.entries[position].1 = merge_duplicate(&key, existing, value, strict)?;
-            position
-        } else {
-            let position = target.entries.len();
-            target.entries.push((key, value));
-            position
-        };
-        if was_quoted {
-            target.quoted_entries.insert(position);
-        } else {
-            target.quoted_entries.remove(&position);
-        }
+fn merge_object_into(target: &mut BuildObject, source: BuildObject, strict: bool) -> Result<()> {
+    let BuildObject {
+        entries,
+        quoted_entries,
+        ..
+    } = source;
+    for (source_position, (key, value)) in entries.into_iter().enumerate() {
+        target.insert(
+            key,
+            value,
+            quoted_entries.contains(&source_position),
+            strict,
+        )?;
     }
     Ok(())
 }
@@ -420,6 +455,7 @@ fn finalize_state(state: BuildState) -> Result<NodeValue> {
 
     state
         .root
+        .map(BuildValue::into_node)
         .ok_or_else(|| ToonError::event_stream("No root value built from events"))
 }
 
@@ -476,6 +512,316 @@ mod tests {
                 )])
             );
         }
+    }
+
+    fn only_object_child(root: NodeValue, expected_key: &str) -> ObjectNode {
+        let NodeValue::Object(mut root) = root else {
+            panic!("expected an object root");
+        };
+        assert_eq!(root.entries.len(), 1);
+        let (key, value) = root.entries.pop().unwrap();
+        assert_eq!(key, expected_key);
+        let NodeValue::Object(object) = value else {
+            panic!("expected an object child");
+        };
+        object
+    }
+
+    #[test]
+    fn two_wide_object_fragments_merge_in_source_order() {
+        for strict in [true, false] {
+            let mut builder = NodeBuilder::new(strict);
+            builder.push(JsonStreamEvent::StartObject).unwrap();
+            for fragment in 0..2 {
+                builder.push(key("record")).unwrap();
+                builder.push(JsonStreamEvent::StartObject).unwrap();
+                for field in fragment * 10_000..(fragment + 1) * 10_000 {
+                    builder
+                        .push(JsonStreamEvent::Key {
+                            key: format!("field_{field}"),
+                            was_quoted: field % 3 == 0,
+                        })
+                        .unwrap();
+                    builder.push(prim(&format!("value_{field}"))).unwrap();
+                }
+                builder.push(JsonStreamEvent::EndObject).unwrap();
+            }
+            builder.push(JsonStreamEvent::EndObject).unwrap();
+            let record = only_object_child(builder.finish().unwrap(), "record");
+            assert_eq!(record.entries.len(), 20_000);
+            for (position, (key, value)) in record.entries.into_iter().enumerate() {
+                assert_eq!(key, format!("field_{position}"));
+                assert_eq!(
+                    value,
+                    NodeValue::Primitive(JsonPrimitive::String(format!("value_{position}")))
+                );
+                assert_eq!(record.quoted_entries.contains(&position), position % 3 == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn many_small_nested_fragments_retain_indexes_and_quote_positions() {
+        for strict in [true, false] {
+            let mut builder = NodeBuilder::new(strict);
+            builder.push(JsonStreamEvent::StartObject).unwrap();
+            for field in 0_usize..20_000 {
+                builder.push(key("record")).unwrap();
+                builder.push(JsonStreamEvent::StartObject).unwrap();
+                builder.push(key("inner")).unwrap();
+                builder.push(JsonStreamEvent::StartObject).unwrap();
+                builder
+                    .push(JsonStreamEvent::Key {
+                        key: format!("field_{field}.literal"),
+                        was_quoted: field.is_multiple_of(2),
+                    })
+                    .unwrap();
+                builder.push(prim(&format!("value_{field}"))).unwrap();
+                builder.push(JsonStreamEvent::EndObject).unwrap();
+                builder.push(JsonStreamEvent::EndObject).unwrap();
+            }
+            builder.push(JsonStreamEvent::EndObject).unwrap();
+            let record = only_object_child(builder.finish().unwrap(), "record");
+            let inner = only_object_child(NodeValue::Object(record), "inner");
+            assert_eq!(inner.entries.len(), 20_000);
+            for (position, (key, value)) in inner.entries.into_iter().enumerate() {
+                assert_eq!(key, format!("field_{position}.literal"));
+                assert_eq!(
+                    value,
+                    NodeValue::Primitive(JsonPrimitive::String(format!("value_{position}")))
+                );
+                assert_eq!(
+                    inner.quoted_entries.contains(&position),
+                    position.is_multiple_of(2)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_merges_preserve_first_positions_and_later_quote_provenance() {
+        let events = object_with(vec![
+            key("record"),
+            JsonStreamEvent::StartObject,
+            quoted_key("branch.dot"),
+            JsonStreamEvent::StartObject,
+            quoted_key("leaf.dot"),
+            prim_num(1.0),
+            key("kept"),
+            prim_num(2.0),
+            JsonStreamEvent::EndObject,
+            key("untouched"),
+            prim_num(9.0),
+            JsonStreamEvent::EndObject,
+            quoted_key("record"),
+            JsonStreamEvent::StartObject,
+            key("branch.dot"),
+            JsonStreamEvent::StartObject,
+            quoted_key("added.dot"),
+            prim_num(3.0),
+            key("leaf.dot"),
+            prim_num(4.0),
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndObject,
+        ]);
+        assert_eq!(
+            super::build_node_from_events(events.clone(), true)
+                .unwrap_err()
+                .to_string(),
+            "Duplicate sibling key \"leaf.dot\""
+        );
+        let NodeValue::Object(root) = super::build_node_from_events(events, false).unwrap() else {
+            panic!("expected the object root");
+        };
+        assert_eq!(root.quoted_entries, HashSet::from([0]));
+        let NodeValue::Object(record) = &root.entries[0].1 else {
+            panic!("expected the merged record");
+        };
+        assert_eq!(
+            record
+                .entries
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["branch.dot", "untouched"]
+        );
+        assert!(record.quoted_entries.is_empty());
+        let NodeValue::Object(branch) = &record.entries[0].1 else {
+            panic!("expected the merged branch");
+        };
+        assert_eq!(
+            branch
+                .entries
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["leaf.dot", "kept", "added.dot"]
+        );
+        assert_eq!(branch.quoted_entries, HashSet::from([2]));
+        assert_eq!(
+            branch.entries[0].1,
+            NodeValue::Primitive(JsonPrimitive::Number(4.0))
+        );
+        assert_eq!(
+            branch.entries[1].1,
+            NodeValue::Primitive(JsonPrimitive::Number(2.0))
+        );
+        assert_eq!(
+            branch.entries[2].1,
+            NodeValue::Primitive(JsonPrimitive::Number(3.0))
+        );
+    }
+
+    #[test]
+    fn lenient_type_replacements_start_fresh_objects_in_the_original_slot() {
+        let events = object_with(vec![
+            key("before"),
+            prim_num(0.0),
+            key("record"),
+            JsonStreamEvent::StartObject,
+            key("old"),
+            prim_num(1.0),
+            JsonStreamEvent::EndObject,
+            key("after"),
+            prim_num(2.0),
+            key("record"),
+            prim("scalar replacement"),
+            key("record"),
+            JsonStreamEvent::StartObject,
+            key("new"),
+            prim_num(3.0),
+            JsonStreamEvent::EndObject,
+            key("record"),
+            JsonStreamEvent::StartObject,
+            key("extra"),
+            prim_num(4.0),
+            JsonStreamEvent::EndObject,
+        ]);
+        assert!(super::build_node_from_events(events.clone(), true).is_err());
+        assert_eq!(
+            node_to_json(super::build_node_from_events(events, false).unwrap()),
+            object(&[
+                ("before", JsonValue::from(0.0)),
+                (
+                    "record",
+                    object(&[
+                        ("new", JsonValue::from(3.0)),
+                        ("extra", JsonValue::from(4.0))
+                    ])
+                ),
+                ("after", JsonValue::from(2.0)),
+            ])
+        );
+    }
+
+    #[test]
+    fn late_merge_conflicts_stop_consuming_the_event_source() {
+        let events = std::iter::once(JsonStreamEvent::StartObject)
+            .chain((0..256).flat_map(|field| {
+                [
+                    key("record"),
+                    JsonStreamEvent::StartObject,
+                    key(&format!("field_{field}")),
+                    prim("original"),
+                    JsonStreamEvent::EndObject,
+                ]
+            }))
+            .chain([
+                key("record"),
+                JsonStreamEvent::StartObject,
+                key("field_128"),
+                prim("conflicting"),
+                JsonStreamEvent::EndObject,
+            ])
+            .chain(std::iter::from_fn(|| {
+                panic!("read after duplicate conflict")
+            }));
+        assert_eq!(
+            build_node_from_events(events).unwrap_err().to_string(),
+            "Duplicate sibling key \"field_128\""
+        );
+    }
+
+    #[test]
+    fn safe_array_items_preserve_interleaved_occurrences_when_indexes_are_released() {
+        let events = [
+            JsonStreamEvent::StartArray { length: 1 },
+            JsonStreamEvent::StartObject,
+            key("a"),
+            JsonStreamEvent::StartObject,
+            key("x"),
+            prim_num(1.0),
+            JsonStreamEvent::EndObject,
+            key("a.x"),
+            prim_num(2.0),
+            key("a"),
+            JsonStreamEvent::StartObject,
+            key("x"),
+            prim_num(3.0),
+            JsonStreamEvent::EndObject,
+            quoted_key("a.x"),
+            prim_num(4.0),
+            JsonStreamEvent::EndObject,
+            JsonStreamEvent::EndArray,
+        ];
+        for strict in [true, false] {
+            let options = crate::options::resolve_decode_options(Some(crate::DecodeOptions {
+                strict: Some(strict),
+                expand_paths: Some(ExpandPathsMode::Safe),
+                ..Default::default()
+            }));
+            let mut builder = NodeBuilder::with_options(&options);
+            for event in events.iter().cloned() {
+                builder.push(event).unwrap();
+            }
+            let result = builder.finish();
+            if strict {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    node_to_json(result.unwrap()),
+                    JsonValue::Array(vec![object(&[
+                        ("a", object(&[("x", JsonValue::from(3.0))])),
+                        ("a.x", JsonValue::from(4.0)),
+                    ])])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn object_merges_reach_the_supported_nesting_boundary() {
+        let limit = crate::decode::decoders::MAX_NESTING_DEPTH;
+        let mut builder = NodeBuilder::new(true);
+        builder.push(JsonStreamEvent::StartObject).unwrap();
+        for leaf in ["first", "second"] {
+            for depth in 0..limit - 1 {
+                builder
+                    .push(key(if depth == 0 { "record" } else { "child" }))
+                    .unwrap();
+                builder.push(JsonStreamEvent::StartObject).unwrap();
+            }
+            builder.push(key(leaf)).unwrap();
+            builder.push(prim(leaf)).unwrap();
+            for _ in 0..limit - 1 {
+                builder.push(JsonStreamEvent::EndObject).unwrap();
+            }
+        }
+        builder.push(JsonStreamEvent::EndObject).unwrap();
+        let mut node = builder.finish().unwrap();
+        for depth in 0..limit - 1 {
+            node = NodeValue::Object(only_object_child(
+                node,
+                if depth == 0 { "record" } else { "child" },
+            ));
+        }
+        assert_eq!(
+            node_to_json(node),
+            object(&[
+                ("first", JsonValue::from("first")),
+                ("second", JsonValue::from("second"))
+            ])
+        );
     }
 
     #[test]
@@ -813,22 +1159,19 @@ mod tests {
     }
 
     fn assert_safe_decode(input: &str, strict: bool, expected: &JsonValue) {
-        let options = crate::DecodeOptions {
+        let options = || crate::DecodeOptions {
             strict: Some(strict),
             expand_paths: Some(ExpandPathsMode::Safe),
             ..Default::default()
         };
         assert_eq!(
-            crate::try_decode(input, Some(options.clone())).unwrap(),
+            crate::try_decode(input, Some(options())).unwrap(),
             *expected,
             "string input: {input:?}, strict={strict}"
         );
         assert_eq!(
-            crate::try_decode_from_lines(
-                input.lines().map(str::to_owned),
-                Some(options.clone()),
-            )
-            .unwrap(),
+            crate::try_decode_from_lines(input.lines().map(str::to_owned), Some(options()),)
+                .unwrap(),
             *expected,
             "line input: {input:?}, strict={strict}"
         );
@@ -836,7 +1179,7 @@ mod tests {
         assert_eq!(
             crate::cli::conversion::decode_toon_lines(
                 input.lines().map(|line| Ok(line.to_string())),
-                Some(options),
+                Some(options()),
             )
             .unwrap(),
             *expected,
@@ -924,10 +1267,7 @@ mod tests {
     #[test]
     fn safe_expansion_resolves_interleaved_duplicates_in_source_order() {
         for (input, expected) in [
-            (
-                "a: 1\na.b: 2\na: 3",
-                object(&[("a", JsonValue::from(3.0))]),
-            ),
+            ("a: 1\na.b: 2\na: 3", object(&[("a", JsonValue::from(3.0))])),
             (
                 "a.b: 1\na: 2\na.b: 3",
                 object(&[("a", object(&[("b", JsonValue::from(3.0))]))]),
