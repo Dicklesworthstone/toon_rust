@@ -2,7 +2,7 @@ use crate::decode::decoders::MAX_NESTING_DEPTH;
 use crate::error::{Result, ToonError};
 use crate::{JsonArray, JsonObject, JsonPrimitive, JsonValue, StringOrNumberOrBoolOrNull};
 
-/// Check container depth before recursive normalization, cloning, or replacer traversal.
+/// Check container depth before encoding, cloning, or replacer traversal.
 /// `ancestor_depth` counts the containers enclosing this subtree.
 pub(crate) fn validate_nesting_depth(value: &JsonValue, ancestor_depth: usize) -> Result<()> {
     enum Children<'a> {
@@ -76,34 +76,62 @@ pub(crate) fn try_normalize_json_value(
     Ok(normalize_json_value(value))
 }
 
-pub fn normalize_json_value(value: JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Primitive(primitive) => JsonValue::Primitive(normalize_primitive(primitive)),
-        JsonValue::Array(items) => {
-            JsonValue::Array(items.into_iter().map(normalize_json_value).collect())
+/// Normalize numbers in an owned tree while retaining its container and string storage.
+///
+/// Traversal uses one mutable child iterator per ancestor instead of the call stack, so
+/// direct callers can normalize deeply nested values. Checked encoders still enforce their
+/// supported nesting depth before calling this function.
+#[must_use]
+pub fn normalize_json_value(mut value: JsonValue) -> JsonValue {
+    enum Children<'a> {
+        Array(std::slice::IterMut<'a, JsonValue>),
+        Object(std::slice::IterMut<'a, (String, JsonValue)>),
+    }
+
+    impl<'a> Children<'a> {
+        fn next(&mut self) -> Option<&'a mut JsonValue> {
+            match self {
+                Self::Array(items) => items.next(),
+                Self::Object(entries) => entries.next().map(|(_, value)| value),
+            }
         }
-        JsonValue::Object(entries) => JsonValue::Object(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key, normalize_json_value(value)))
-                .collect(),
-        ),
+    }
+
+    let mut stack = Vec::new();
+    let mut current = &mut value;
+    loop {
+        match current {
+            JsonValue::Primitive(primitive) => normalize_primitive_in_place(primitive),
+            JsonValue::Array(items) => stack.push(Children::Array(items.iter_mut())),
+            JsonValue::Object(entries) => stack.push(Children::Object(entries.iter_mut())),
+        }
+
+        loop {
+            let Some(children) = stack.last_mut() else {
+                return value;
+            };
+            if let Some(value) = children.next() {
+                current = value;
+                break;
+            }
+            stack.pop();
+        }
     }
 }
 
 #[must_use]
-pub fn normalize_primitive(value: JsonPrimitive) -> JsonPrimitive {
-    match value {
-        StringOrNumberOrBoolOrNull::Number(value) => {
-            if !value.is_finite() {
-                StringOrNumberOrBoolOrNull::Null
-            } else if value == 0.0 {
-                StringOrNumberOrBoolOrNull::Number(0.0)
-            } else {
-                StringOrNumberOrBoolOrNull::Number(value)
-            }
+pub fn normalize_primitive(mut value: JsonPrimitive) -> JsonPrimitive {
+    normalize_primitive_in_place(&mut value);
+    value
+}
+
+fn normalize_primitive_in_place(value: &mut JsonPrimitive) {
+    if let StringOrNumberOrBoolOrNull::Number(number) = value {
+        if !number.is_finite() {
+            *value = StringOrNumberOrBoolOrNull::Null;
+        } else if *number == 0.0 {
+            *number = 0.0;
         }
-        _ => value,
     }
 }
 
@@ -243,6 +271,120 @@ mod tests {
         } else {
             panic!("expected Object");
         }
+    }
+
+    #[test]
+    fn normalization_retains_nested_storage_and_preserves_scalar_values() {
+        let mut payload = String::with_capacity(256);
+        payload.push_str("unchanged UTF-8 payload: \u{1f600}");
+        let payload_storage = (payload.as_ptr(), payload.capacity());
+        let mut key = String::with_capacity(64);
+        key.push_str("values");
+        let key_storage = (key.as_ptr(), key.capacity());
+        let mut values = Vec::with_capacity(32);
+        values.extend([
+            n(f64::NAN),
+            n(f64::INFINITY),
+            n(f64::NEG_INFINITY),
+            n(-0.0),
+            n(f64::from_bits(1)),
+            n(f64::MAX),
+            JsonValue::from(payload),
+            JsonValue::from(true),
+            JsonValue::Object(vec![]),
+            JsonValue::Array(vec![]),
+        ]);
+        let value_storage = (values.as_ptr(), values.capacity());
+        let mut entries = Vec::with_capacity(8);
+        entries.push((key, JsonValue::Array(values)));
+        entries.push(("values".to_string(), JsonValue::from(false)));
+        let entry_storage = (entries.as_ptr(), entries.capacity());
+        let mut roots = Vec::with_capacity(16);
+        roots.push(JsonValue::Object(entries));
+        let root_storage = (roots.as_ptr(), roots.capacity());
+
+        let normalized = normalize_json_value(JsonValue::Array(roots));
+        let JsonValue::Array(roots) = &normalized else {
+            panic!("expected root array");
+        };
+        assert_eq!((roots.as_ptr(), roots.capacity()), root_storage);
+        let JsonValue::Object(entries) = &roots[0] else {
+            panic!("expected nested object");
+        };
+        assert_eq!((entries.as_ptr(), entries.capacity()), entry_storage);
+        assert_eq!(
+            (entries[0].0.as_ptr(), entries[0].0.capacity()),
+            key_storage
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1], ("values".to_string(), JsonValue::from(false)));
+        let JsonValue::Array(values) = &entries[0].1 else {
+            panic!("expected nested array");
+        };
+        assert_eq!((values.as_ptr(), values.capacity()), value_storage);
+        assert_eq!(
+            values,
+            &[
+                JsonValue::Primitive(JsonPrimitive::Null),
+                JsonValue::Primitive(JsonPrimitive::Null),
+                JsonValue::Primitive(JsonPrimitive::Null),
+                n(0.0),
+                n(f64::from_bits(1)),
+                n(f64::MAX),
+                s("unchanged UTF-8 payload: \u{1f600}"),
+                JsonValue::from(true),
+                JsonValue::Object(vec![]),
+                JsonValue::Array(vec![]),
+            ]
+        );
+        let JsonValue::Primitive(JsonPrimitive::Number(zero)) = values[3] else {
+            panic!("expected normalized zero");
+        };
+        assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
+        let JsonValue::Primitive(JsonPrimitive::String(payload)) = &values[6] else {
+            panic!("expected retained string");
+        };
+        assert_eq!((payload.as_ptr(), payload.capacity()), payload_storage);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn standalone_normalizer_handles_deep_trees_without_recursive_traversal() {
+        crate::encode::tests::assert_in_subprocess(
+            "encode::normalize::tests::standalone_normalizer_handles_deep_trees_without_recursive_traversal",
+            || {
+                const DEPTH: usize = 20_000;
+                for shape in 0..3 {
+                    let mut value = JsonValue::Array(vec![n(f64::NAN), n(-0.0), s("kept")]);
+                    for level in 0..DEPTH {
+                        value = if shape == 0 || (shape == 2 && level.is_multiple_of(2)) {
+                            JsonValue::Array(vec![value])
+                        } else {
+                            JsonValue::Object(vec![("child".to_string(), value)])
+                        };
+                    }
+                    let normalized = normalize_json_value(value);
+                    let mut cursor = &normalized;
+                    let mut depth = 0;
+                    loop {
+                        cursor = match cursor {
+                            JsonValue::Array(items) if items.len() == 1 => &items[0],
+                            JsonValue::Object(entries) if entries.len() == 1 => &entries[0].1,
+                            _ => break,
+                        };
+                        depth += 1;
+                    }
+                    let valid_leaf = matches!(cursor, JsonValue::Array(items)
+                        if items == &[JsonValue::Primitive(JsonPrimitive::Null), n(0.0), s("kept")]
+                        && matches!(items[1], JsonValue::Primitive(JsonPrimitive::Number(zero))
+                            if zero.to_bits() == 0.0_f64.to_bits()));
+                    // Dispose before assertions: unwinding must not recursively drop the tree.
+                    discard_value(normalized);
+                    assert_eq!(depth, DEPTH);
+                    assert!(valid_leaf);
+                }
+            },
+        );
     }
 
     #[test]
