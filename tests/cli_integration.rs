@@ -1067,3 +1067,51 @@ fn streaming_decode_writes_to_stdout_before_input_reaches_eof() {
         serde_json::json!({"rows":[{"value":value},{"value":"done"}]})
     );
 }
+
+#[test]
+fn bom_string_data_roundtrips_through_all_cli_input_modes() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("string.toon");
+    for value in [
+        "\u{feff}",
+        "\u{feff}hello",
+        "hello\u{feff}",
+        "hello\u{feff}world",
+    ] {
+        let json = serde_json::to_string(value).unwrap();
+        for stats in [false, true] {
+            let encoded = toon_with_stats(stats)
+                .arg("--encode")
+                .write_stdin(json.clone())
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let encoded = String::from_utf8(encoded).unwrap();
+            if value.starts_with('\u{feff}') || value.ends_with('\u{feff}') {
+                assert_eq!(encoded, format!("\"{value}\"\n"));
+            } else {
+                assert_eq!(encoded, format!("{value}\n"));
+            }
+
+            // A separate file signature must be removed without consuming the string's
+            // first character. Stdin exercises the ordinary output without a signature.
+            fs::write(&path, format!("\u{feff}{encoded}")).unwrap();
+            for decode_flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+                for from_file in [false, true] {
+                    let mut command = toon();
+                    command.arg("--decode").args(decode_flags);
+                    if from_file {
+                        command.arg(&path);
+                    } else {
+                        command.write_stdin(encoded.clone());
+                    }
+                    let output = command.assert().success().get_output().stdout.clone();
+                    let decoded: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                    assert_eq!(decoded, serde_json::Value::String(value.to_string()));
+                }
+            }
+        }
+    }
+}
