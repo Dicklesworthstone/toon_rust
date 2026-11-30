@@ -33,11 +33,15 @@ pub struct Args {
     pub decode: bool,
 
     /// Decode directly to JSON without retaining the document
-    #[arg(long, conflicts_with_all = ["encode", "stats"], long_help =
-        "Decode directly to JSON without retaining the document. Requires decode mode and \
+    #[arg(
+        long,
+        conflicts_with = "encode",
+        long_help = "Decode directly to JSON without retaining the document. Requires decode mode and \
          --expand-paths off. Object members are emitted in source order, including repeated \
-         keys; they are not merged. A late input error can leave partial output on stdout. \
-         Regular output files are replaced only after the entire input succeeds.")]
+         keys; they are not merged. Supports --stats without buffering the document. \
+         A late input error can leave partial output on stdout. \
+         Regular output files are replaced only after the entire input succeeds."
+    )]
     pub stream: bool,
 
     /// Delimiter for arrays: comma (`,` or `comma`), tab (`\t` or `tab`), or pipe (`|` or `pipe`)

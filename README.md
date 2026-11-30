@@ -381,7 +381,7 @@ Common flags:
 - `--key-folding <off|safe>`
 - `--flatten-depth <n>`
 - `--expand-paths <off|safe>`
-- `--stats` (token estimates, either direction)
+- `--stats`: token estimates on stderr, either direction; also works with `--stream`
 
 Exit codes: 0 success, 1 conversion or I/O error (including a failed write of the output),
 2 usage error.
@@ -401,18 +401,28 @@ toon large.toon --stream -o large.json
 # Start producing JSON while the input pipe is still open
 cat large.toon | toon --decode --stream
 
-# Produce compact JSON while preserving the input's nested structure
-toon large.toon --stream --json-indent 0 -o compact.json
+# Produce compact JSON and token estimates while preserving the input's nested structure
+toon large.toon --stream --stats --json-indent 0 -o compact.json
 ```
 
 `--stream` retains the current input line, its pending events, and open-container state.
 Object members are emitted in source order, including repeated names; they are not merged.
 Use the default decoding mode when object merging or `--expand-paths safe` is needed.
-`--stream` cannot be combined with `--stats` or encoding. `--no-strict` still controls TOON
+`--stream` cannot be combined with encoding. `--no-strict` still controls TOON
 syntax and count validation. Use `--json-indent 0` for compact JSON, or a positive value
 for different output spacing. `--indent` continues to describe the TOON input; when
 `--json-indent` is omitted, JSON output uses that same indentation as before. The output
 override also works with ordinary decoding, `--stats`, and `--expand-paths safe`.
+
+Ordinary `--stats` reads and validates the complete input and materializes its value before
+writing output, preserving ordinary encoding and decoding behavior. It counts the input,
+releases the input text, and streams output through an incremental token counter without
+retaining an additional complete output string. With `--stream --stats`, both input and
+output estimates are counted incrementally; decoding retains only the current line, its
+pending events, open-container state, and fixed-size counter state. Estimates use the same
+Unicode-aware heuristic in both modes and reflect the selected JSON output indentation.
+The statistics are printed only after conversion and output writing, flushing, and any
+atomic file replacement have succeeded.
 
 A late input or validation error returns a failure status and can leave a partial JSON prefix
 on stdout or a special output file. Regular output files are published only after the input

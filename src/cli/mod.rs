@@ -69,23 +69,26 @@ fn run_encode(args: &Args) -> Result<()> {
         replacer: None,
     };
 
-    if args.stats {
+    let (lines, json_tokens) = if args.stats {
         let input = read_input(args)?;
+        let json_tokens = estimate_tokens(&input);
         let lines = conversion::encode_to_toon_iter(&input, Some(options))?;
-        let toon_output = lines.collect::<Vec<_>>().join("\n");
-        write_output(args, &toon_output)?;
-        report_stats(&input, &toon_output);
+        // The encoder owns its value; release raw input before writing output.
+        (lines, json_tokens)
     } else {
-        let lines = read_encoded_input(args, options)?;
-        write_output_with(args, |writer| {
-            for (index, line) in lines.enumerate() {
-                if index > 0 {
-                    writer.write_all(b"\n")?;
-                }
-                writer.write_all(line.as_bytes())?;
-            }
-            Ok(())
-        })?;
+        (read_encoded_input(args, options)?, 0)
+    };
+    let mut output_count = TokenCounter::new(false);
+    write_output_with(args, |writer| {
+        if args.stats {
+            write_encoded_lines(lines, &mut CountedWriter::new(writer, &mut output_count))?;
+        } else {
+            write_encoded_lines(lines, writer)?;
+        }
+        Ok(())
+    })?;
+    if args.stats {
+        report_stats(json_tokens, output_count.estimate());
     }
 
     // Success message to stderr if writing to file
@@ -97,6 +100,19 @@ fn run_encode(args: &Args) -> Result<()> {
         ));
     }
 
+    Ok(())
+}
+
+fn write_encoded_lines(
+    lines: impl Iterator<Item = String>,
+    writer: &mut (impl Write + ?Sized),
+) -> io::Result<()> {
+    for (index, line) in lines.enumerate() {
+        if index > 0 {
+            writer.write_all(b"\n")?;
+        }
+        writer.write_all(line.as_bytes())?;
+    }
     Ok(())
 }
 
@@ -145,18 +161,32 @@ fn run_decode(args: &Args) -> Result<()> {
 
     if args.stream {
         run_streaming_decode(args, json_indent)?;
-    } else if args.stats {
-        let input = read_input(args)?;
-        let value = crate::try_decode(&input, Some(options)).map_err(decode_error)?;
-        let json_output = json_stringify::json_stringify(&value, json_indent);
-        write_output(args, &json_output)?;
-        report_stats(&json_output, &input);
     } else {
-        let value = read_decoded_input(args, options).map_err(decode_error)?;
+        let (value, toon_tokens) = if args.stats {
+            let input = read_input(args)?;
+            let toon_tokens = estimate_tokens(&input);
+            let value = crate::try_decode(&input, Some(options)).map_err(decode_error)?;
+            // Preserve whole-input validation order, without retaining the text for output.
+            (value, toon_tokens)
+        } else {
+            (read_decoded_input(args, options).map_err(decode_error)?, 0)
+        };
+        let mut output_count = TokenCounter::new(false);
         write_output_with(args, |writer| {
-            json_stringify::write_json(&value, json_indent, writer)?;
+            if args.stats {
+                json_stringify::write_json(
+                    &value,
+                    json_indent,
+                    &mut CountedWriter::new(writer, &mut output_count),
+                )?;
+            } else {
+                json_stringify::write_json(&value, json_indent, writer)?;
+            }
             Ok(())
         })?;
+        if args.stats {
+            report_stats(output_count.estimate(), toon_tokens);
+        }
     }
 
     // Success message to stderr if writing to file
@@ -172,29 +202,49 @@ fn run_decode(args: &Args) -> Result<()> {
 }
 
 fn run_streaming_decode(args: &Args, json_indent: usize) -> Result<()> {
-    let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
+    let mut input_count = TokenCounter::new(true);
+    let mut output_count = TokenCounter::new(false);
+    let mut convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
         write_output_with(args, |writer| {
-            stream_decode_reader(
-                reader,
-                DecodeStreamOptions {
-                    indent: Some(usize::from(args.indent)),
-                    strict: Some(!args.no_strict),
-                },
-                json_indent,
-                read_error,
-                writer,
-                |error| match args.output_file() {
-                    Some(path) => ToonError::file_write(path.to_path_buf(), error),
-                    None => ToonError::stdout_write(error),
-                },
-            )
-            .map_err(decode_error)
-            .map_err(DocumentError::Conversion)
+            let options = DecodeStreamOptions {
+                indent: Some(usize::from(args.indent)),
+                strict: Some(!args.no_strict),
+            };
+            let write_error = |error| match args.output_file() {
+                Some(path) => ToonError::file_write(path.to_path_buf(), error),
+                None => ToonError::stdout_write(error),
+            };
+            let result = if args.stats {
+                // Count raw bytes before line/BOM adaptation. The extra buffer is bounded;
+                // no input text, decoded value, or complete output is retained.
+                let reader = BufReader::new(CountedReader::new(reader, &mut input_count));
+                let mut writer = CountedWriter::new(writer, &mut output_count);
+                stream_decode_reader(
+                    reader,
+                    options,
+                    json_indent,
+                    read_error,
+                    &mut writer,
+                    write_error,
+                )
+            } else {
+                stream_decode_reader(
+                    reader,
+                    options,
+                    json_indent,
+                    read_error,
+                    writer,
+                    write_error,
+                )
+            };
+            result
+                .map_err(decode_error)
+                .map_err(DocumentError::Conversion)
         })
     };
 
     if args.is_stdin() {
-        convert(&mut io::stdin().lock(), &ToonError::stdin_read)
+        convert(&mut io::stdin().lock(), &ToonError::stdin_read)?;
     } else {
         let path = args
             .input
@@ -204,8 +254,12 @@ fn run_streaming_decode(args: &Args, json_indent: usize) -> Result<()> {
         let file = File::open(path).map_err(|error| ToonError::file_read(path.clone(), error))?;
         convert(&mut BufReader::new(file), &|error| {
             ToonError::file_read(path.clone(), error)
-        })
+        })?;
     }
+    if args.stats {
+        report_stats(output_count.estimate(), input_count.estimate());
+    }
+    Ok(())
 }
 
 fn stream_decode_reader(
@@ -304,15 +358,6 @@ fn read_stdin() -> Result<String> {
 
 fn read_file(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| ToonError::file_read(path.to_path_buf(), e))
-}
-
-/// Write the document and its final newline, then flush, so that every write error (a full
-/// device, a closed pipe) is reported instead of being lost when a buffer is dropped.
-fn write_output(args: &Args, data: &str) -> Result<()> {
-    write_output_with(args, |writer| {
-        writer.write_all(data.as_bytes())?;
-        Ok(())
-    })
 }
 
 /// Keep input/codec errors distinct from output errors while staging a streamed document.
@@ -443,10 +488,7 @@ fn format_input_label(args: &Args) -> String {
 
 /// Print the token estimates of the JSON and TOON forms of one document (to stderr, so stdout can
 /// be piped), in either direction, whichever form is smaller.
-fn report_stats(json_text: &str, toon_text: &str) {
-    let json_tokens = estimate_tokens(json_text);
-    let toon_tokens = estimate_tokens(toon_text);
-
+fn report_stats(json_tokens: usize, toon_tokens: usize) {
     report("");
     report(&format!(
         "Token estimates: ~{json_tokens} (JSON) → ~{toon_tokens} (TOON)"
@@ -491,6 +533,140 @@ fn estimate_tokens(text: &str) -> usize {
     let char_estimate = text.chars().filter(|c| !c.is_whitespace()).count() / 4;
     let word_estimate = text.split_whitespace().count();
     char_estimate.max(word_estimate).max(1)
+}
+
+/// Incremental form of `estimate_tokens`, retaining at most one UTF-8 scalar.
+/// Invalid bytes remain the parser's responsibility and must never cause a counting error.
+struct TokenCounter {
+    non_whitespace: usize,
+    words: usize,
+    in_word: bool,
+    skip_initial_bom: bool,
+    pending: [u8; 4],
+    pending_len: u8,
+    pending_width: u8,
+}
+
+impl TokenCounter {
+    const fn new(skip_initial_bom: bool) -> Self {
+        Self {
+            non_whitespace: 0,
+            words: 0,
+            in_word: false,
+            skip_initial_bom,
+            pending: [0; 4],
+            pending_len: 0,
+            pending_width: 0,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.pending_len > 0 {
+                if (0x80..=0xbf).contains(&byte) {
+                    // A pending scalar starts with a valid leading byte, so its width is
+                    // 2..=4 and incomplete state always leaves room for one more byte.
+                    self.pending[usize::from(self.pending_len)] = byte;
+                    self.pending_len += 1;
+                    if self.pending_len == self.pending_width {
+                        let character =
+                            std::str::from_utf8(&self.pending[..usize::from(self.pending_len)])
+                                .ok()
+                                .and_then(|text| text.chars().next());
+                        self.pending_len = 0;
+                        if let Some(character) = character {
+                            self.observe_char(character);
+                        } else {
+                            self.skip_initial_bom = false;
+                        }
+                    }
+                    continue;
+                }
+                // Discard an invalid prefix and handle this byte independently. Counting
+                // must neither change the original bytes nor conceal a parser error.
+                self.pending_len = 0;
+                self.skip_initial_bom = false;
+            }
+
+            let width = match byte {
+                0x00..=0x7f => {
+                    self.observe_char(char::from(byte));
+                    continue;
+                }
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => {
+                    self.skip_initial_bom = false;
+                    continue;
+                }
+            };
+            self.pending[0] = byte;
+            self.pending_len = 1;
+            self.pending_width = width;
+        }
+    }
+
+    fn observe_char(&mut self, character: char) {
+        if std::mem::take(&mut self.skip_initial_bom) && character == '\u{feff}' {
+            return;
+        }
+        if character.is_whitespace() {
+            self.in_word = false;
+        } else {
+            self.non_whitespace = self.non_whitespace.saturating_add(1);
+            if !self.in_word {
+                self.words = self.words.saturating_add(1);
+            }
+            self.in_word = true;
+        }
+    }
+
+    fn estimate(&self) -> usize {
+        (self.non_whitespace / 4).max(self.words).max(1)
+    }
+}
+
+struct CountedReader<'a, R> {
+    reader: R,
+    counter: &'a mut TokenCounter,
+}
+
+impl<'a, R> CountedReader<'a, R> {
+    const fn new(reader: R, counter: &'a mut TokenCounter) -> Self {
+        Self { reader, counter }
+    }
+}
+
+impl<R: Read> Read for CountedReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.counter.observe(&buffer[..count]);
+        Ok(count)
+    }
+}
+
+struct CountedWriter<'a, W> {
+    writer: W,
+    counter: &'a mut TokenCounter,
+}
+
+impl<'a, W> CountedWriter<'a, W> {
+    const fn new(writer: W, counter: &'a mut TokenCounter) -> Self {
+        Self { writer, counter }
+    }
+}
+
+impl<W: Write> Write for CountedWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.writer.write(bytes)?;
+        self.counter.observe(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
 }
 
 #[cfg(test)]
@@ -877,5 +1053,257 @@ mod tests {
             valid,
             crate::JsonValue::Array(vec![crate::JsonValue::Object(vec![])])
         );
+    }
+
+    #[test]
+    fn token_counter_matches_text_at_every_byte_split() {
+        for text in [
+            "",
+            " \t\r\n",
+            "abcdefghijk",
+            "a b c d e f g h",
+            "a\u{3000}b",
+            "é界🦀λe\u{301}é界🦀λe\u{301}é界🦀λe\u{301}",
+            "e\u{301}e\u{301}e\u{301}e\u{301}",
+            "alpha\u{85}beta\u{a0}gamma\u{1680}delta\u{2003}epsilon\u{2028}zeta\u{2029}eta\u{202f}theta\u{205f}iota",
+            "\u{feff}abcdefg",
+            "\u{feff}\u{feff}abcdefg",
+            " \u{feff}abcdefg",
+            "abc\u{feff}defg",
+            "{\"text\":\"one two\\u0020three\u{a0}four\",\"items\":[1,2,3]}",
+        ] {
+            for skip_initial_bom in [false, true] {
+                let expected_text = if skip_initial_bom {
+                    text.strip_prefix('\u{feff}').unwrap_or(text)
+                } else {
+                    text
+                };
+                let expected = estimate_tokens(expected_text);
+                for split in 0..=text.len() {
+                    let mut counter = TokenCounter::new(skip_initial_bom);
+                    counter.observe(&text.as_bytes()[..split]);
+                    counter.observe(&[]);
+                    counter.observe(&text.as_bytes()[split..]);
+                    assert_eq!(
+                        counter.estimate(),
+                        expected,
+                        "split {split}, skip BOM {skip_initial_bom}, text {text:?}"
+                    );
+                }
+                for chunk_size in 1..=7 {
+                    let mut counter = TokenCounter::new(skip_initial_bom);
+                    counter.observe(&[]);
+                    for chunk in text.as_bytes().chunks(chunk_size) {
+                        counter.observe(chunk);
+                    }
+                    assert_eq!(
+                        counter.estimate(),
+                        expected,
+                        "chunk size {chunk_size}, skip BOM {skip_initial_bom}, text {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn token_counter_strips_only_one_initial_input_bom() {
+        for (text, skip_initial_bom, expected) in [
+            ("\u{feff}abcdefg", true, 1),
+            ("\u{feff}abcdefg", false, 2),
+            ("\u{feff}\u{feff}abcdefg", true, 2),
+            (" \u{feff}abcdefg", true, 2),
+            ("abc\u{feff}defg", true, 2),
+        ] {
+            let mut counter = TokenCounter::new(skip_initial_bom);
+            for byte in text.as_bytes() {
+                counter.observe(std::slice::from_ref(byte));
+            }
+            assert_eq!(counter.estimate(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn token_counter_tolerates_malformed_utf8_and_resumes_counting() {
+        for bytes in [
+            b"\xff\x80\xbf".as_slice(),
+            b"\xc2",
+            b"\xe2\x82",
+            b"\xf0\x9f\xa6",
+            b"\xc0\xaf",
+            b"\xe0\x80\x80",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xe2x\xc2\xe2\xf0\xff",
+        ] {
+            for skip_initial_bom in [false, true] {
+                for chunk_size in 1..=5 {
+                    let mut counter = TokenCounter::new(skip_initial_bom);
+                    for chunk in bytes.chunks(chunk_size) {
+                        counter.observe(chunk);
+                    }
+                    // Invalid text has no promised estimate, but must not panic or prevent
+                    // independently delimited valid words from being counted afterwards.
+                    counter.observe(b" a b c d e f g h ");
+                    assert!(counter.estimate() >= 8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counted_reader_preserves_short_reads_interruptions_and_errors() {
+        struct ShortReader<'a> {
+            remaining: &'a [u8],
+            interrupt: bool,
+        }
+
+        impl Read for ShortReader<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if output.is_empty() {
+                    return Ok(0);
+                }
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let Some((&byte, remaining)) = self.remaining.split_first() else {
+                    return Err(io::Error::from_raw_os_error(13));
+                };
+                output[0] = byte;
+                self.remaining = remaining;
+                self.interrupt = true;
+                Ok(1)
+            }
+        }
+
+        let text = "\u{feff}alpha\u{3000}βeta🦀\nabcdefghijk";
+        let mut counter = TokenCounter::new(true);
+        let mut bytes = Vec::new();
+        {
+            let source = ShortReader {
+                remaining: text.as_bytes(),
+                interrupt: true,
+            };
+            let mut reader = CountedReader::new(source, &mut counter);
+            assert_eq!(reader.read(&mut []).unwrap(), 0);
+            let error = reader.read_to_end(&mut bytes).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(13));
+        }
+        assert_eq!(bytes, text.as_bytes());
+        assert_eq!(
+            counter.estimate(),
+            estimate_tokens(text.strip_prefix('\u{feff}').unwrap())
+        );
+    }
+
+    #[test]
+    fn counted_reader_preserves_custom_error_payload() {
+        struct BrokenReader;
+
+        impl Read for BrokenReader {
+            fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other(std::fmt::Error))
+            }
+        }
+
+        let mut counter = TokenCounter::new(false);
+        counter.observe(b"abcdefgh");
+        let mut buffer = [b'x'; 64];
+        let error = CountedReader::new(BrokenReader, &mut counter)
+            .read(&mut buffer)
+            .unwrap_err();
+        assert!(
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<std::fmt::Error>())
+                .is_some()
+        );
+        assert_eq!(counter.estimate(), 2);
+    }
+
+    #[test]
+    fn counted_writer_handles_short_writes_interruptions_and_flush_errors() {
+        struct ShortWriter {
+            bytes: Vec<u8>,
+            interrupt: bool,
+            flushes: usize,
+        }
+
+        impl Write for ShortWriter {
+            fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+                if input.is_empty() {
+                    return Ok(0);
+                }
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.bytes.push(input[0]);
+                self.interrupt = true;
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Err(io::Error::from_raw_os_error(28))
+            }
+        }
+
+        let text = "\u{feff}abcdefg\u{3000}é界🦀λ\nword another word";
+        let mut counter = TokenCounter::new(false);
+        let mut destination = ShortWriter {
+            bytes: Vec::new(),
+            interrupt: true,
+            flushes: 0,
+        };
+        {
+            let mut writer = CountedWriter::new(&mut destination, &mut counter);
+            assert_eq!(writer.write(&[]).unwrap(), 0);
+            writer.write_all(text.as_bytes()).unwrap();
+            assert_eq!(writer.flush().unwrap_err().raw_os_error(), Some(28));
+        }
+        assert_eq!(destination.bytes, text.as_bytes());
+        assert_eq!(destination.flushes, 1);
+        assert_eq!(counter.estimate(), estimate_tokens(text));
+    }
+
+    #[test]
+    fn counted_writer_does_not_count_failed_or_zero_writes() {
+        struct BrokenWriter {
+            returns_zero: bool,
+        }
+
+        impl Write for BrokenWriter {
+            fn write(&mut self, _input: &[u8]) -> io::Result<usize> {
+                if self.returns_zero {
+                    Ok(0)
+                } else {
+                    Err(io::Error::other(std::fmt::Error))
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for returns_zero in [false, true] {
+            let mut counter = TokenCounter::new(false);
+            counter.observe(b"abcdefgh");
+            let destination = BrokenWriter { returns_zero };
+            let error = CountedWriter::new(destination, &mut counter)
+                .write_all(b" a b c d e f g h ")
+                .unwrap_err();
+            if returns_zero {
+                assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+            } else {
+                assert!(
+                    error
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<std::fmt::Error>())
+                        .is_some()
+                );
+            }
+            assert_eq!(counter.estimate(), 2);
+        }
     }
 }

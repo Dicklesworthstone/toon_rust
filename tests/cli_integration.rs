@@ -138,8 +138,8 @@ fn encode_with_key_folding_safe() {
 }
 
 #[test]
-fn encode_with_stats_flag() {
-    let json = r#"{"name":"Alice","description":"This is a longer description text"}"#;
+fn encode_stats_preserve_exact_unicode_and_whitespace_estimates() {
+    let json = "\u{feff} \r\n{ \"title\": \"東京 🦀\", \"space\": \"one\u{2003}two\u{a0}three\", \"bom\": \"x\u{feff}y\" }\t\n";
 
     toon()
         .arg("--encode")
@@ -147,7 +147,8 @@ fn encode_with_stats_flag() {
         .write_stdin(json)
         .assert()
         .success()
-        .stderr(predicate::str::contains("Token estimates"));
+        .stdout("title: 東京 🦀\nspace: one\u{2003}two\u{a0}three\nbom: x\u{feff}y\n")
+        .stderr("\nToken estimates: ~12 (JSON) → ~9 (TOON)\nSaved ~3 tokens (-25.0%)\n");
 }
 
 #[test]
@@ -229,7 +230,12 @@ fn json_output_indent_preserves_nested_and_tabular_input_in_all_decode_modes() {
         let input = format!(
             "root:\n{spaces}title: 東京\n{spaces}rows[2]{{id,name}}:\n{spaces}{spaces}1,Ada\n{spaces}{spaces}2,Lin\n{spaces}empty[0]:"
         );
-        for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+        for flags in [
+            &[][..],
+            &["--stats"][..],
+            &["--stream"][..],
+            &["--stream", "--stats"][..],
+        ] {
             toon()
                 .args(["--decode", "--indent", input_indent, "--json-indent", "0"])
                 .args(flags)
@@ -244,7 +250,12 @@ fn json_output_indent_preserves_nested_and_tabular_input_in_all_decode_modes() {
 #[test]
 fn json_output_indent_defaults_to_input_indent_and_can_select_pretty_output() {
     let input = "parent:\n    child: 1";
-    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+    for flags in [
+        &[][..],
+        &["--stats"][..],
+        &["--stream"][..],
+        &["--stream", "--stats"][..],
+    ] {
         toon()
             .args(["--decode", "--indent", "4"])
             .args(flags)
@@ -266,6 +277,88 @@ fn json_output_indent_defaults_to_input_indent_and_can_select_pretty_output() {
         .assert()
         .success()
         .stdout("{\n                \"key\": true\n}\n");
+}
+
+#[test]
+fn decode_stats_preserve_exact_unicode_counts_with_custom_json_indent() {
+    let input = concat!(
+        "\u{feff}\r\nroot:\r\n",
+        "  title: 東京 🦀  \r\n",
+        "  space: one\u{2003}two\u{a0}three\r\n",
+        "  bom: x\u{feff}y\r\n",
+        "  rows[2]{id,name}:\r\n    1,Zoë\r\n    2,Ada\r\n\t\r\n",
+    );
+    for (indent, expected, report) in [
+        (
+            "0",
+            "{\"root\":{\"title\":\"東京 🦀\",\"space\":\"one\u{2003}two\u{a0}three\",\"bom\":\"x\u{feff}y\",\"rows\":[{\"id\":1,\"name\":\"Zoë\"},{\"id\":2,\"name\":\"Ada\"}]}}\n",
+            "\nToken estimates: ~27 (JSON) → ~16 (TOON)\nSaved ~11 tokens (-40.7%)\n",
+        ),
+        (
+            "1",
+            concat!(
+                "{\n \"root\": {\n  \"title\": \"東京 🦀\",\n",
+                "  \"space\": \"one\u{2003}two\u{a0}three\",\n",
+                "  \"bom\": \"x\u{feff}y\",\n  \"rows\": [\n",
+                "   {\n    \"id\": 1,\n    \"name\": \"Zoë\"\n   },\n",
+                "   {\n    \"id\": 2,\n    \"name\": \"Ada\"\n   }\n",
+                "  ]\n }\n}\n",
+            ),
+            "\nToken estimates: ~29 (JSON) → ~16 (TOON)\nSaved ~13 tokens (-44.8%)\n",
+        ),
+    ] {
+        for stream in [false, true] {
+            let mut command = toon_with_stats(true);
+            command.args(["--decode", "--json-indent", indent]);
+            if stream {
+                command.arg("--stream");
+            }
+            command
+                .write_stdin(input)
+                .assert()
+                .success()
+                .stdout(expected)
+                .stderr(report);
+        }
+    }
+}
+
+#[test]
+fn decode_stats_preserve_word_counts_and_the_one_token_minimum() {
+    for (input, indent, expected, report) in [
+        (
+            "\u{feff}a: 1\t\r\n",
+            "0",
+            "{\"a\":1}\n",
+            "\nToken estimates: ~1 (JSON) → ~2 (TOON)\nTOON is larger by ~1 token (+100.0%)\n",
+        ),
+        (
+            "\u{feff}a: 1\t\r\n",
+            "1",
+            "{\n \"a\": 1\n}\n",
+            "\nToken estimates: ~4 (JSON) → ~2 (TOON)\nSaved ~2 tokens (-50.0%)\n",
+        ),
+        (
+            "\u{feff} \t\r\n",
+            "0",
+            "{}\n",
+            "\nToken estimates: ~1 (JSON) → ~1 (TOON)\nNo token difference (0.0%)\n",
+        ),
+    ] {
+        for stream in [false, true] {
+            let mut command = toon_with_stats(true);
+            command.args(["--decode", "--json-indent", indent]);
+            if stream {
+                command.arg("--stream");
+            }
+            command
+                .write_stdin(input)
+                .assert()
+                .success()
+                .stdout(expected)
+                .stderr(report);
+        }
+    }
 }
 
 #[test]
@@ -291,7 +384,12 @@ fn json_output_indent_keeps_strict_input_validation_and_atomic_output() {
     let tmp = TempDir::new().unwrap();
     let output = tmp.path().join("output.json");
     fs::write(&output, "previous document\n").unwrap();
-    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+    for flags in [
+        &[][..],
+        &["--stats"][..],
+        &["--stream"][..],
+        &["--stream", "--stats"][..],
+    ] {
         toon()
             .args(["--decode", "--json-indent", "0"])
             .args(flags)
@@ -312,7 +410,12 @@ fn json_output_indent_keeps_strict_input_validation_and_atomic_output() {
 fn json_output_indent_supports_auto_detection_and_same_path_files() {
     let tmp = TempDir::new().unwrap();
     let input = tmp.path().join("document.toon");
-    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+    for flags in [
+        &[][..],
+        &["--stats"][..],
+        &["--stream"][..],
+        &["--stream", "--stats"][..],
+    ] {
         fs::write(&input, "parent:\n  child: 1").unwrap();
         toon()
             .arg(&input)
@@ -430,7 +533,12 @@ fn decode_with_no_strict_allows_invalid_indentation() {
 
 #[test]
 fn lenient_decode_rejects_trailing_root_content_in_every_output_mode() {
-    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+    for flags in [
+        &[][..],
+        &["--stats"][..],
+        &["--stream"][..],
+        &["--stream", "--stats"][..],
+    ] {
         for input in [
             "[1]: 1\nimportant: 2\n",
             "[1]:\n  - 1\nimportant: 2\n",
@@ -459,7 +567,12 @@ fn lenient_trailing_content_does_not_replace_input_or_existing_output() {
     let input = "[1]:\n  - 1\nimportant: 2\n";
     fs::write(&input_path, input).unwrap();
     fs::write(&output_path, "previous document\n").unwrap();
-    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+    for flags in [
+        &[][..],
+        &["--stats"][..],
+        &["--stream"][..],
+        &["--stream", "--stats"][..],
+    ] {
         for destination in [&input_path, &output_path] {
             toon()
                 .args(["--decode", "--no-strict"])
@@ -473,7 +586,8 @@ fn lenient_trailing_content_does_not_replace_input_or_existing_output() {
                 .stderr(predicate::str::contains(
                     "Unexpected content after the document root",
                 ))
-                .stderr(predicate::str::contains("Decoded").not());
+                .stderr(predicate::str::contains("Decoded").not())
+                .stderr(predicate::str::contains("Token estimates").not());
             assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
             assert_eq!(
                 fs::read_to_string(&output_path).unwrap(),
@@ -793,6 +907,41 @@ fn invalid_same_path_conversion_preserves_input() {
     }
 }
 
+#[test]
+fn materialized_stats_validate_input_before_opening_output() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("missing").join("output.data");
+    for (mode, input, error) in [
+        (
+            "--encode",
+            b"{\"broken\":}".as_slice(),
+            "Failed to parse JSON",
+        ),
+        (
+            "--decode",
+            b"rows[2]:\n  - x\n".as_slice(),
+            "Failed to decode TOON",
+        ),
+        ("--encode", b"\xff".as_slice(), "Failed to read stdin"),
+        ("--decode", b"\xff".as_slice(), "Failed to read stdin"),
+    ] {
+        toon_with_stats(true)
+            .arg(mode)
+            .arg("-o")
+            .arg(&output)
+            .write_stdin(input)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains(error))
+            .stderr(predicate::str::contains("Failed to write").not())
+            .stderr(predicate::str::contains("Encoded").not())
+            .stderr(predicate::str::contains("Decoded").not())
+            .stderr(predicate::str::contains("Token estimates").not());
+    }
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn full_output_device_reports_flush_failure_without_success() {
@@ -1083,12 +1232,22 @@ fn streaming_decode_preserves_repeated_members_in_source_order() {
 }
 
 #[test]
+fn streaming_stats_count_repeated_members_without_merging() {
+    toon()
+        .args(["--decode", "--stream", "--stats", "--json-indent", "0"])
+        .write_stdin("a: 1\na: 2")
+        .assert()
+        .success()
+        .stdout("{\"a\":1,\"a\":2}\n")
+        .stderr("\nToken estimates: ~3 (JSON) → ~4 (TOON)\nTOON is larger by ~1 token (+33.3%)\n");
+}
+
+#[test]
 fn streaming_decode_rejects_incompatible_modes_before_output() {
     let tmp = TempDir::new().unwrap();
     let output = tmp.path().join("output.json");
     for flags in [
         &["--stream", "--encode"][..],
-        &["--stream", "--decode", "--stats"],
         &["--stream", "--decode", "--expand-paths", "safe"],
         &["--stream"],
     ] {
@@ -1110,29 +1269,36 @@ fn streaming_decode_rejects_incompatible_modes_before_output() {
 fn streaming_decode_keeps_files_unchanged_on_late_input_errors() {
     let tmp = TempDir::new().unwrap();
     let output = tmp.path().join("output.json");
-    for input in [b"first: 1\nrows[2]:\n  - x\n".as_slice(), b"first: 1\n\xff"] {
-        fs::write(&output, "previous document\n").unwrap();
-        toon()
+    for stats in [false, true] {
+        for input in [b"first: 1\nrows[2]:\n  - x\n".as_slice(), b"first: 1\n\xff"] {
+            fs::write(&output, "previous document\n").unwrap();
+            toon_with_stats(stats)
+                .args(["--decode", "--stream"])
+                .arg("-o")
+                .arg(&output)
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Decoded").not())
+                .stderr(predicate::str::contains("Token estimates").not());
+            assert_eq!(fs::read_to_string(&output).unwrap(), "previous document\n");
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
+        let new_output = tmp.path().join("new.json");
+        toon_with_stats(stats)
             .args(["--decode", "--stream"])
             .arg("-o")
-            .arg(&output)
-            .write_stdin(input)
+            .arg(&new_output)
+            .write_stdin("first: 1\nrows[2]:\n  - x\n")
             .assert()
             .failure()
             .stdout("")
-            .stderr(predicate::str::contains("Decoded").not());
-        assert_eq!(fs::read_to_string(&output).unwrap(), "previous document\n");
+            .stderr(predicate::str::contains("Decoded").not())
+            .stderr(predicate::str::contains("Token estimates").not());
+        assert!(!new_output.exists());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
-    let new_output = tmp.path().join("new.json");
-    toon()
-        .args(["--decode", "--stream"])
-        .arg("-o")
-        .arg(&new_output)
-        .write_stdin("first: 1\nrows[2]:\n  - x\n")
-        .assert()
-        .failure();
-    assert!(!new_output.exists());
 }
 
 #[test]
@@ -1202,20 +1368,23 @@ fn streaming_output_symlink_can_alias_input_without_truncating_it() {
 #[cfg(target_os = "linux")]
 #[test]
 fn streaming_decode_reports_output_context_on_write_and_flush_failures() {
-    for input in [
-        "key: value".to_string(),
-        format!("key: {}", "x".repeat(20_000)),
-    ] {
-        toon()
-            .args(["--decode", "--stream", "-o", "/dev/full"])
-            .write_stdin(input)
-            .assert()
-            .failure()
-            .stdout("")
-            .stderr(predicate::str::contains("Failed to write to file"))
-            .stderr(predicate::str::contains("/dev/full"))
-            .stderr(predicate::str::contains("Failed to decode TOON").not())
-            .stderr(predicate::str::contains("Decoded").not());
+    for stats in [false, true] {
+        for input in [
+            "key: value".to_string(),
+            format!("key: {}", "x".repeat(20_000)),
+        ] {
+            toon_with_stats(stats)
+                .args(["--decode", "--stream", "-o", "/dev/full"])
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Failed to write to file"))
+                .stderr(predicate::str::contains("/dev/full"))
+                .stderr(predicate::str::contains("Failed to decode TOON").not())
+                .stderr(predicate::str::contains("Decoded").not())
+                .stderr(predicate::str::contains("Token estimates").not());
+        }
     }
 }
 
@@ -1234,41 +1403,63 @@ fn streaming_decode_writes_to_stdout_before_input_reaches_eof() {
         }
     }
 
-    let mut child = ChildGuard(
-        ProcessCommand::new(env!("CARGO_BIN_EXE_toon"))
-            .args(["--decode", "--stream"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut input = child.0.stdin.take().unwrap();
-    let mut output = child.0.stdout.take().unwrap();
-    let (progress, received) = mpsc::channel();
-    let reading = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut bytes = vec![0; 4096];
-        output.read_exact(&mut bytes)?;
-        progress.send(()).map_err(std::io::Error::other)?;
-        output.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    });
-    let value = "x".repeat(16_384);
-    writeln!(input, "rows[2]{{value}}:\n  {value}").unwrap();
-    input.flush().unwrap();
-    assert!(
-        received.recv_timeout(Duration::from_secs(10)).is_ok(),
-        "JSON output must arrive while the input pipe is still open"
-    );
-    input.write_all(b"  done\n").unwrap();
-    drop(input);
-    assert!(child.0.wait().unwrap().success());
-    let bytes = reading.join().unwrap().unwrap();
-    let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        actual,
-        serde_json::json!({"rows":[{"value":value},{"value":"done"}]})
-    );
+    for stats in [false, true] {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_toon"));
+        command.args(["--decode", "--stream"]);
+        if stats {
+            command.arg("--stats");
+        }
+        let mut child = ChildGuard(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = child.0.stdin.take().unwrap();
+        let mut output = child.0.stdout.take().unwrap();
+        let (progress, received) = mpsc::channel();
+        let reading = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut bytes = vec![0; 4096];
+            output.read_exact(&mut bytes)?;
+            progress.send(()).map_err(std::io::Error::other)?;
+            output.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let value = "x".repeat(16_384);
+        writeln!(input, "rows[2]{{value}}:\n  {value}").unwrap();
+        input.flush().unwrap();
+        assert!(
+            received.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "JSON output must arrive while the input pipe is still open (stats: {stats})"
+        );
+        input.write_all(b"  done\n").unwrap();
+        drop(input);
+        assert!(child.0.wait().unwrap().success());
+        let bytes = reading.join().unwrap().unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({"rows":[{"value":value},{"value":"done"}]})
+        );
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(
+            stderr,
+            if stats {
+                "\nToken estimates: ~4106 (JSON) → ~4100 (TOON)\nSaved ~6 tokens (-0.1%)\n"
+            } else {
+                ""
+            }
+        );
+    }
 }
 
 #[test]
@@ -1301,7 +1492,12 @@ fn bom_string_data_roundtrips_through_all_cli_input_modes() {
             // A separate file signature must be removed without consuming the string's
             // first character. Stdin exercises the ordinary output without a signature.
             fs::write(&path, format!("\u{feff}{encoded}")).unwrap();
-            for decode_flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+            for decode_flags in [
+                &[][..],
+                &["--stats"][..],
+                &["--stream"][..],
+                &["--stream", "--stats"][..],
+            ] {
                 for from_file in [false, true] {
                     let mut command = toon();
                     command.arg("--decode").args(decode_flags);
