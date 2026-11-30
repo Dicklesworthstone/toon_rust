@@ -150,7 +150,7 @@ echo 'users[2]{id,name}:
   1,Alice
   2,Bob' | toon --decode
 
-# Output (indented by --indent, default 2; --indent 0 prints compact JSON):
+# Output (2-space JSON by default; --json-indent 0 prints compact JSON):
 # {
 #   "users": [
 #     {
@@ -373,8 +373,10 @@ Common flags:
 - `-d, --decode`
 - `--stream`: decode directly from input lines to JSON output without retaining the document
 - `--delimiter <d>`: `,` or `comma`, `\t`, `tab` or a TAB character, `|` or `pipe`
-- `--indent <n>`: 0 to 16; encode needs at least 1; on decode it is both the TOON input
-  indentation and the JSON output indentation (0 = compact JSON)
+- `--indent <n>`: 0 to 16; encode needs at least 1; on decode it controls TOON input
+  indentation and the default JSON output indentation
+- `--json-indent <n>`: decode only, 0 to 16; overrides JSON output indentation without
+  changing TOON parsing (0 = compact JSON)
 - `--no-strict`
 - `--key-folding <off|safe>`
 - `--flatten-depth <n>`
@@ -398,13 +400,19 @@ toon large.toon --stream -o large.json
 
 # Start producing JSON while the input pipe is still open
 cat large.toon | toon --decode --stream
+
+# Produce compact JSON while preserving the input's nested structure
+toon large.toon --stream --json-indent 0 -o compact.json
 ```
 
 `--stream` retains the current input line, its pending events, and open-container state.
 Object members are emitted in source order, including repeated names; they are not merged.
 Use the default decoding mode when object merging or `--expand-paths safe` is needed.
 `--stream` cannot be combined with `--stats` or encoding. `--no-strict` still controls TOON
-syntax and count validation, and `--indent 0` selects compact JSON output.
+syntax and count validation. Use `--json-indent 0` for compact JSON, or a positive value
+for different output spacing. `--indent` continues to describe the TOON input; when
+`--json-indent` is omitted, JSON output uses that same indentation as before. The output
+override also works with ordinary decoding, `--stats`, and `--expand-paths safe`.
 
 A late input or validation error returns a failure status and can leave a partial JSON prefix
 on stdout or a special output file. Regular output files are published only after the input

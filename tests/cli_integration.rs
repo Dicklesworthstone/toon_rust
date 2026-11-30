@@ -223,6 +223,153 @@ fn decode_nested_object() {
 }
 
 #[test]
+fn json_output_indent_preserves_nested_and_tabular_input_in_all_decode_modes() {
+    let expected = "{\"root\":{\"title\":\"東京\",\"rows\":[{\"id\":1,\"name\":\"Ada\"},{\"id\":2,\"name\":\"Lin\"}],\"empty\":[]}}\n";
+    for (input_indent, spaces) in [("2", "  "), ("4", "    ")] {
+        let input = format!(
+            "root:\n{spaces}title: 東京\n{spaces}rows[2]{{id,name}}:\n{spaces}{spaces}1,Ada\n{spaces}{spaces}2,Lin\n{spaces}empty[0]:"
+        );
+        for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+            toon()
+                .args(["--decode", "--indent", input_indent, "--json-indent", "0"])
+                .args(flags)
+                .write_stdin(input.clone())
+                .assert()
+                .success()
+                .stdout(expected);
+        }
+    }
+}
+
+#[test]
+fn json_output_indent_defaults_to_input_indent_and_can_select_pretty_output() {
+    let input = "parent:\n    child: 1";
+    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+        toon()
+            .args(["--decode", "--indent", "4"])
+            .args(flags)
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout("{\n    \"parent\": {\n        \"child\": 1\n    }\n}\n");
+        toon()
+            .args(["--decode", "--indent", "4", "--json-indent", "1"])
+            .args(flags)
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout("{\n \"parent\": {\n  \"child\": 1\n }\n}\n");
+    }
+    toon()
+        .args(["--decode", "--json-indent", "16"])
+        .write_stdin("key: true")
+        .assert()
+        .success()
+        .stdout("{\n                \"key\": true\n}\n");
+}
+
+#[test]
+fn json_output_indent_preserves_path_expansion_and_stats() {
+    let input = "root:\n  profile.name: Ada\nroot:\n  profile.age: 40";
+    for stats in [false, true] {
+        let assertion = toon_with_stats(stats)
+            .args(["--decode", "--expand-paths", "safe", "--json-indent", "0"])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout("{\"root\":{\"profile\":{\"name\":\"Ada\",\"age\":40}}}\n");
+        if stats {
+            assertion.stderr(predicate::str::contains("Token estimates"));
+        } else {
+            assertion.stderr("");
+        }
+    }
+}
+
+#[test]
+fn json_output_indent_keeps_strict_input_validation_and_atomic_output() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("output.json");
+    fs::write(&output, "previous document\n").unwrap();
+    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+        toon()
+            .args(["--decode", "--json-indent", "0"])
+            .args(flags)
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("parent:\n   child: 1")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Failed to decode TOON"))
+            .stderr(predicate::str::contains("Token estimates").not());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "previous document\n");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn json_output_indent_supports_auto_detection_and_same_path_files() {
+    let tmp = TempDir::new().unwrap();
+    let input = tmp.path().join("document.toon");
+    for flags in [&[][..], &["--stats"][..], &["--stream"][..]] {
+        fs::write(&input, "parent:\n  child: 1").unwrap();
+        toon()
+            .arg(&input)
+            .args(["--json-indent", "0"])
+            .args(flags)
+            .arg("-o")
+            .arg(&input)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(predicate::str::contains("Decoded"));
+        assert_eq!(
+            fs::read_to_string(&input).unwrap(),
+            "{\"parent\":{\"child\":1}}\n"
+        );
+    }
+}
+
+#[test]
+fn json_output_indent_rejects_invalid_values_and_encode_modes_before_writing() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("output.json");
+    fs::write(&output, "previous document\n").unwrap();
+    for value in ["-1", "17", "256", "1.5", "text"] {
+        toon()
+            .args(["--decode", "--json-indent", value])
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("key: true")
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("--json-indent"));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "previous document\n");
+    }
+    for flags in [&[][..], &["--encode"][..], &["missing.json"][..]] {
+        toon()
+            .args(flags)
+            .args(["--json-indent", "0"])
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("{}")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("--json-indent"))
+            .stderr(predicate::str::contains("Failed to read file").not());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "previous document\n");
+    }
+    toon()
+        .args(["--decode", "--json-indent"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--json-indent"));
+}
+
+#[test]
 fn decode_array() {
     let toon_input = "items[3]: a,b,c";
 

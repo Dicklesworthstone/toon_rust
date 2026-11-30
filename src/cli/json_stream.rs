@@ -146,13 +146,13 @@ fn toon_read_error(error: io::Error) -> ToonError {
 
 /// Remember EOF at the buffer boundary, including while `split` collects its final line.
 /// Fusing the line iterator alone is too late: it still yields a line after observing EOF.
-struct FirstEofReader<R> {
+pub(crate) struct FirstEofReader<R> {
     inner: R,
     finished: bool,
 }
 
 impl<R> FirstEofReader<R> {
-    const fn new(inner: R) -> Self {
+    pub(crate) const fn new(inner: R) -> Self {
         Self {
             inner,
             finished: false,

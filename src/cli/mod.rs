@@ -27,6 +27,11 @@ pub fn run() -> Result<()> {
             "--stream requires decoding: use --decode or a .toon input file",
         ));
     }
+    if args.json_indent.is_some() && mode != Mode::Decode {
+        return Err(ToonError::message(
+            "--json-indent requires decoding: use --decode or a .toon input file",
+        ));
+    }
 
     match mode {
         Mode::Encode => run_encode(&args),
@@ -136,20 +141,20 @@ fn run_decode(args: &Args) -> Result<()> {
             ExpandPathsArg::Safe => ExpandPathsMode::Safe,
         }),
     };
+    let json_indent = usize::from(args.json_indent.unwrap_or(args.indent));
 
     if args.stream {
-        run_streaming_decode(args)?;
+        run_streaming_decode(args, json_indent)?;
     } else if args.stats {
         let input = read_input(args)?;
-        let json_output = conversion::decode_to_json_chunks(&input, Some(options))
-            .map_err(decode_error)?
-            .concat();
+        let value = crate::try_decode(&input, Some(options)).map_err(decode_error)?;
+        let json_output = json_stringify::json_stringify(&value, json_indent);
         write_output(args, &json_output)?;
         report_stats(&json_output, &input);
     } else {
         let value = read_decoded_input(args, options).map_err(decode_error)?;
         write_output_with(args, |writer| {
-            json_stringify::write_json(&value, usize::from(args.indent), writer)?;
+            json_stringify::write_json(&value, json_indent, writer)?;
             Ok(())
         })?;
     }
@@ -166,7 +171,7 @@ fn run_decode(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_streaming_decode(args: &Args) -> Result<()> {
+fn run_streaming_decode(args: &Args, json_indent: usize) -> Result<()> {
     let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
         write_output_with(args, |writer| {
             stream_decode_reader(
@@ -175,6 +180,7 @@ fn run_streaming_decode(args: &Args) -> Result<()> {
                     indent: Some(usize::from(args.indent)),
                     strict: Some(!args.no_strict),
                 },
+                json_indent,
                 read_error,
                 writer,
                 |error| match args.output_file() {
@@ -205,13 +211,13 @@ fn run_streaming_decode(args: &Args) -> Result<()> {
 fn stream_decode_reader(
     reader: impl BufRead,
     options: DecodeStreamOptions,
+    json_indent: usize,
     read_error: impl Fn(io::Error) -> ToonError,
     writer: &mut (impl Write + ?Sized),
     write_error: impl Fn(io::Error) -> ToonError,
 ) -> Result<()> {
-    let indent = options.indent.unwrap_or(2);
     let events = crate::decode_stream_from_lines(reader_lines(reader, read_error), Some(options));
-    json_stream::write_json_with_error_context(events, indent, writer, write_error)
+    json_stream::write_json_with_error_context(events, json_indent, writer, write_error)
 }
 
 fn decode_error(err: ToonError) -> ToonError {
@@ -250,14 +256,18 @@ fn reader_lines(
 ) -> impl Iterator<Item = Result<String>> {
     // Preserve the CR for the scanner to normalize exactly once. BufRead::lines would strip
     // another CR and make malformed "-\r\r\n" list items valid only on this input path.
-    reader.split(b'\n').enumerate().map(move |(index, line)| {
-        line.and_then(|bytes| {
-            String::from_utf8(bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    // Stop at the buffer's first EOF, including when split still has a final line to yield.
+    json_stream::FirstEofReader::new(reader)
+        .split(b'\n')
+        .enumerate()
+        .map(move |(index, line)| {
+            line.and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            })
+            .map(|text| if index == 0 { strip_bom(text) } else { text })
+            .map_err(&read_error)
         })
-        .map(|text| if index == 0 { strip_bom(text) } else { text })
-        .map_err(&read_error)
-    })
 }
 
 fn read_input(args: &Args) -> Result<String> {
@@ -486,6 +496,144 @@ fn estimate_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    enum ReaderEnding {
+        Resumes,
+        FailsAfterEof,
+        FailsBeforeEof,
+    }
+
+    struct EofProbeReader<'a> {
+        remaining: &'a [u8],
+        saw_eof: bool,
+        ending: ReaderEnding,
+        polls_after_eof: &'a Cell<usize>,
+    }
+
+    impl Read for EofProbeReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            let available = self.fill_buf()?;
+            let count = output.len().min(available.len());
+            output[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for EofProbeReader<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.saw_eof {
+                self.polls_after_eof.set(self.polls_after_eof.get() + 1);
+                return if matches!(self.ending, ReaderEnding::FailsAfterEof) {
+                    Err(io::Error::from_raw_os_error(13))
+                } else {
+                    Ok(self.remaining)
+                };
+            }
+            if !self.remaining.is_empty() {
+                return Ok(self.remaining);
+            }
+            if matches!(self.ending, ReaderEnding::FailsBeforeEof) {
+                return Err(io::Error::from_raw_os_error(13));
+            }
+            self.saw_eof = true;
+            self.remaining = b"unexpected: 9\n";
+            Ok(&[])
+        }
+
+        fn consume(&mut self, count: usize) {
+            self.remaining = &self.remaining[count..];
+        }
+    }
+
+    fn decode_probe_reader(
+        reader: impl BufRead,
+        streaming: bool,
+        path: Option<&Path>,
+    ) -> Result<String> {
+        let read_error = |error| match path {
+            Some(path) => ToonError::file_read(path.to_path_buf(), error),
+            None => ToonError::stdin_read(error),
+        };
+        if streaming {
+            let mut output = Vec::new();
+            stream_decode_reader(
+                reader,
+                DecodeStreamOptions::default(),
+                0,
+                read_error,
+                &mut output,
+                ToonError::stdout_write,
+            )?;
+            Ok(String::from_utf8(output).unwrap())
+        } else {
+            decode_reader(reader, DecodeOptions::default(), read_error)
+                .map(|value| json_stringify::json_stringify(&value, 0))
+        }
+    }
+
+    #[test]
+    fn cli_decoders_stop_at_first_eof_with_or_without_a_final_newline() {
+        for streaming in [false, true] {
+            for suffix in ["", "\n", "\r\n"] {
+                for ending in [ReaderEnding::Resumes, ReaderEnding::FailsAfterEof] {
+                    let input = format!("first: 1\nlast: 2{suffix}");
+                    let polls_after_eof = Cell::new(0);
+                    let reader = EofProbeReader {
+                        remaining: input.as_bytes(),
+                        saw_eof: false,
+                        ending,
+                        polls_after_eof: &polls_after_eof,
+                    };
+                    assert_eq!(
+                        decode_probe_reader(reader, streaming, None).unwrap(),
+                        r#"{"first":1,"last":2}"#,
+                    );
+                    assert_eq!(polls_after_eof.get(), 0, "EOF must end the document");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cli_decoders_preserve_reader_errors_before_eof() {
+        for streaming in [false, true] {
+            for path in [None, Some(Path::new("input.toon"))] {
+                let polls_after_eof = Cell::new(0);
+                let reader = EofProbeReader {
+                    remaining: b"first: 1\nlast: 2",
+                    saw_eof: false,
+                    ending: ReaderEnding::FailsBeforeEof,
+                    polls_after_eof: &polls_after_eof,
+                };
+                let error = decode_probe_reader(reader, streaming, path).unwrap_err();
+                let ToonError::Io {
+                    operation,
+                    path: actual_path,
+                    source,
+                } = error
+                else {
+                    panic!("reader error lost its I/O type: {error}");
+                };
+                assert_eq!(actual_path.as_deref(), path);
+                assert_eq!(source.raw_os_error(), Some(13));
+                assert_eq!(
+                    operation,
+                    if path.is_some() {
+                        "Failed to read file"
+                    } else {
+                        "Failed to read stdin"
+                    }
+                );
+                assert_eq!(polls_after_eof.get(), 0);
+            }
+        }
+    }
 
     #[test]
     fn encoder_reader_preserves_stdin_and_file_error_context() {
@@ -542,6 +690,7 @@ mod tests {
         let error = stream_decode_reader(
             io::Cursor::new(b"first: 1\n\xff"),
             DecodeStreamOptions::default(),
+            2,
             ToonError::stdin_read,
             &mut output,
             ToonError::stdout_write,
@@ -561,6 +710,7 @@ mod tests {
         let error = stream_decode_reader(
             &mut reader,
             DecodeStreamOptions::default(),
+            2,
             ToonError::stdin_read,
             &mut BrokenWriter,
             ToonError::stdout_write,

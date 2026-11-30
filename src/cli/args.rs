@@ -13,6 +13,7 @@ use std::path::PathBuf;
     toon input.json -o output.toon   # Encode to file
     cat data.json | toon --encode    # Encode from stdin
     cat data.toon | toon --decode    # Decode from stdin
+    toon data.toon --json-indent 0   # Decode nested TOON to compact JSON
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
     /// Input file path (omit or use "-" to read from stdin)
@@ -44,11 +45,16 @@ pub struct Args {
     pub delimiter: char,
 
     /// Indentation size in spaces, 0 to 16 (encode: TOON output, at least 1; decode: TOON input
-    /// and JSON output, where 0 prints compact JSON)
+    /// and default JSON output indentation)
     // A negative value is a value (`--indent -1` is the range error), not an unknown flag.
     #[arg(long, default_value = "2", allow_negative_numbers = true,
           value_parser = clap::value_parser!(u8).range(0..=16))]
     pub indent: u8,
+
+    /// JSON output indentation, 0 to 16 (decode only; 0 prints compact JSON; defaults to --indent)
+    #[arg(long, value_name = "N", conflicts_with = "encode", allow_negative_numbers = true,
+          value_parser = clap::value_parser!(u8).range(0..=16))]
+    pub json_indent: Option<u8>,
 
     /// Disable strict mode for decoding (allows lenient parsing)
     #[arg(long = "no-strict")]
@@ -169,6 +175,7 @@ mod tests {
             stream: false,
             delimiter: ',',
             indent: 2,
+            json_indent: None,
             no_strict: false,
             key_folding: KeyFoldingArg::Off,
             flatten_depth: None,
@@ -188,6 +195,7 @@ mod tests {
             stream: false,
             delimiter: ',',
             indent: 2,
+            json_indent: None,
             no_strict: false,
             key_folding: KeyFoldingArg::Off,
             flatten_depth: None,
