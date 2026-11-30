@@ -45,6 +45,17 @@ pub fn parse_line_incremental(
     indent_size: usize,
     strict: bool,
 ) -> Result<Option<ParsedLine>> {
+    parse_line_with_tabular_context(raw, state, indent_size, strict, None)
+}
+
+/// Recognize HTAB delimiters at the current tabular row depth, including empty cells.
+pub(crate) fn parse_line_with_tabular_context(
+    raw: &str,
+    state: &mut StreamingScanState,
+    indent_size: usize,
+    strict: bool,
+    tabular_row_depth: Option<Depth>,
+) -> Result<Option<ParsedLine>> {
     state.line_number += 1;
     let line_number = state.line_number;
 
@@ -58,10 +69,17 @@ pub fn parse_line_incremental(
         indent += 1;
     }
 
-    // Check if line is blank before allocating content string
+    // Leading spaces still determine depth. A tab can start a cell only inside the
+    // declared HTAB table at its exact row depth; elsewhere it remains indentation.
     let content_slice = &raw[indent..];
-    if content_slice.trim().is_empty() {
-        let depth = compute_depth_from_indent(indent, indent_size);
+    let depth = compute_depth_from_indent(indent, indent_size);
+    let has_tab_delimiters = tabular_row_depth.is_some_and(|row_depth| {
+        depth == row_depth
+            && (!strict || indent_size.checked_mul(row_depth) == Some(indent))
+    }) && content_slice.contains(TAB);
+
+    // Space-only lines stay blank, but a row of tabs contains empty data cells.
+    if content_slice.trim().is_empty() && !has_tab_delimiters {
         state.blank_lines.push(BlankLineInfo {
             line_number,
             indent,
@@ -72,7 +90,6 @@ pub fn parse_line_incremental(
 
     // Only allocate content string for non-blank lines
     let content = content_slice.to_string();
-    let depth = compute_depth_from_indent(indent, indent_size);
 
     if strict {
         let mut whitespace_end = 0usize;
@@ -82,7 +99,7 @@ pub fn parse_line_incremental(
             whitespace_end += 1;
         }
 
-        if raw[..whitespace_end].contains(TAB) {
+        if !has_tab_delimiters && raw[..whitespace_end].contains(TAB) {
             return Err(ToonError::tabs_not_allowed(line_number));
         }
 

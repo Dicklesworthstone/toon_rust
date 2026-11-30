@@ -169,11 +169,20 @@ impl IncrementalDecoder {
     }
 
     pub(crate) fn push_line(&mut self, raw: &str) -> Result<()> {
-        let parsed = crate::decode::scanner::parse_line_incremental(
+        let tabular_row_depth = match self.stack.last() {
+            Some(Frame::Array {
+                header,
+                item_depth,
+                ..
+            }) if header.delimiter == '\t' && header.fields.is_some() => Some(*item_depth),
+            _ => None,
+        };
+        let parsed = crate::decode::scanner::parse_line_with_tabular_context(
             raw,
             &mut self.scan,
             self.indent,
             self.strict,
+            tabular_row_depth,
         )?;
         let Some(line) = parsed else {
             if self.strict {
@@ -1174,6 +1183,104 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.to_string(), expected, "{input:?}, strict={strict}");
+        }
+    }
+
+    #[test]
+    fn tabular_rows_preserve_leading_trailing_and_all_empty_tab_cells() {
+        use crate::JsonValue;
+
+        let expected = JsonValue::Array(
+            [("", "Ada"), ("", ""), ("Bob", "")]
+                .into_iter()
+                .map(|(left, right)| {
+                    JsonValue::Object(vec![
+                        ("left".into(), JsonValue::from(left)),
+                        ("right".into(), JsonValue::from(right)),
+                    ])
+                })
+                .collect(),
+        );
+        for indent in [1, 2, 4] {
+            let padding = " ".repeat(indent);
+            let input = format!(
+                "[3\t]{{left\tright}}:\n{padding}\tAda\n{padding}\t\n{padding}Bob\t"
+            );
+            for strict in [true, false] {
+                assert_eq!(
+                    crate::try_decode(
+                        &input,
+                        Some(crate::DecodeOptions {
+                            indent: Some(indent),
+                            strict: Some(strict),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap(),
+                    expected,
+                    "indent={indent}, strict={strict}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_tab_cells_follow_list_item_tabular_row_depth() {
+        use crate::JsonValue;
+
+        let input = "items[1]:\n  - rows[2\t]{left\tright}:\n      \tfirst\n      last\t\n    done: true";
+        let expected = JsonValue::Object(vec![(
+            "items".into(),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                (
+                    "rows".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::Object(vec![
+                            ("left".into(), JsonValue::from("")),
+                            ("right".into(), JsonValue::from("first")),
+                        ]),
+                        JsonValue::Object(vec![
+                            ("left".into(), JsonValue::from("last")),
+                            ("right".into(), JsonValue::from("")),
+                        ]),
+                    ]),
+                ),
+                ("done".into(), JsonValue::from(true)),
+            ])]),
+        )]);
+        assert_eq!(crate::try_decode(input, None).unwrap(), expected);
+    }
+
+    #[test]
+    fn tabular_delimiter_context_does_not_relax_strict_indentation_or_counts() {
+        for input in [
+            "\tkey: value",
+            "outer:\n  \tkey: value",
+            "[1\t]:\n  \tvalue",
+            "[1]{a,b}:\n  \tvalue",
+            "[1\t]{a\tb}:\n\tvalue",
+            "[1\t]{a\tb}:\n \tvalue",
+            "[1\t]{a\tb}:\n   \tvalue",
+            "[1\t]{a\tb}:\n    \tvalue",
+        ] {
+            assert!(crate::try_decode(input, None).is_err(), "{input:?}");
+        }
+        for (input, message) in [
+            (
+                "[1\t]{a\tb}:\n  \t\t",
+                "Expected 2 tabular row values, but got 3",
+            ),
+            (
+                "[1\t]{a\tb}:\n  \t\n  \t",
+                "Expected 1 tabular rows, but found more",
+            ),
+            (
+                "[2\t]{a\tb}:\n  \t\n\n  \t",
+                "Blank lines inside tabular array",
+            ),
+        ] {
+            let error = crate::try_decode(input, None).unwrap_err().to_string();
+            assert!(error.contains(message), "input={input:?}, error={error}");
         }
     }
 }
