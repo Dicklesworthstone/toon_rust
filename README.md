@@ -511,13 +511,15 @@ inline arrays and tabular rows yield during cell validation and event delivery, 
 the input line and at most one decoded cell instead of a complete row of events. Validation
 finishes before any events from that line are exposed, so malformed rows stay atomic.
 
-After input ends, retained-index finalization, safe path expansion, object-fragment merges
-within expansion, obsolete-value disposal, and final JSON conversion continue yielding in
-batches of 64 traversal steps. Dropping the future stops these traversals without polling the
-input again. Completed array items also finalize cooperatively before the next event is read,
-releasing each row's private indexes promptly. Individual source polls, headers, cells, and
-keys, duplicate-fragment merges during input, and destruction of retained state after
-cancellation still run to completion.
+Completed array items, duplicate-object merges, and disposal of replaced values yield before
+the next input event is read. Array items release their private indexes promptly. After input
+ends, retained-index finalization, safe path expansion, object-fragment merges within expansion,
+obsolete-value disposal, and final JSON conversion continue yielding in batches of 64 traversal
+steps.
+
+Dropping the future stops input polling and traversal. Individual source polls, headers,
+cells, keys, allocation operations, and destruction of retained state after cancellation
+still run to completion.
 
 Encoding retains the normalized input value and checks array eligibility before emitting
 its header. Decoding retains open container state, bounded structural events, and the current

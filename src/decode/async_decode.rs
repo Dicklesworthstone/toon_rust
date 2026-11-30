@@ -236,10 +236,10 @@ pub async fn decode_stream_async(
 
 /// Try to decode a TOON string asynchronously.
 ///
-/// Completed array items, private-index finalization, safe path expansion, and JSON
-/// conversion yield between bounded batches of tree entries. Wide rows also yield during
-/// validation and event delivery. Individual headers, cells, keys, and duplicate-fragment
-/// merges during input still run to completion.
+/// Array-item attachment, duplicate-object merging, and obsolete-value disposal yield during
+/// input. Private-index finalization, safe path expansion, and JSON conversion keep yielding
+/// after input ends. Wide rows also yield during validation and event delivery. Individual
+/// source polls, headers, cells, keys, and allocation operations run to completion.
 /// Cancelling stops traversal and input polling; destruction of retained state is synchronous.
 ///
 /// # Errors
@@ -298,9 +298,9 @@ async fn build_value_from_async_events(
     let mut builder = NodeBuilder::with_options(options);
     while let Some(event) = stream.next().await {
         builder.begin_push(event?)?;
-        // Finish this row before polling the next event, releasing its private indexes
-        // promptly without traversing a wide completed object in a single task poll.
-        complete_cooperatively(|| Ok(builder.step_pending())).await?;
+        // Finish each attachment, merge, and obsolete-value disposal before polling
+        // the next event, yielding during wide operations and releasing row indexes promptly.
+        complete_cooperatively(|| builder.step_pending()).await?;
     }
     let mut finalizer = builder.into_finalizer()?;
     let node = complete_cooperatively(|| Ok(finalizer.step())).await?;
@@ -488,7 +488,9 @@ mod tests {
     #[test]
     fn wide_rows_yield_during_validation_without_reading_ahead() {
         let count = STEPS_PER_YIELD * 8;
-        let cells = std::iter::repeat_n("1", count).collect::<Vec<_>>().join(",");
+        let cells = std::iter::repeat_n("1", count)
+            .collect::<Vec<_>>()
+            .join(",");
         let fields = (0..count)
             .map(|position| format!("field{position}"))
             .collect::<Vec<_>>()
@@ -647,7 +649,12 @@ mod tests {
         events.push(JsonStreamEvent::EndArray);
         let expected = JsonValue::Array(vec![JsonValue::Object(
             (0..count)
-                .map(|position| (format!("field.value{position}"), position.is_multiple_of(2).into()))
+                .map(|position| {
+                    (
+                        format!("field.value{position}"),
+                        position.is_multiple_of(2).into(),
+                    )
+                })
                 .collect(),
         )]);
 
