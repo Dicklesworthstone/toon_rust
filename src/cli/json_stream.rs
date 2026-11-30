@@ -9,7 +9,7 @@ use crate::decode::event_builder::EventValidator;
 use crate::error::{Result, ToonError};
 use crate::json::{quote_json_string, write_json_string};
 use crate::options::DecodeStreamOptions;
-use std::io::{self, BufRead, Write};
+use std::io::{BufRead, Write};
 
 #[derive(Debug, Clone)]
 enum JsonContext {
@@ -121,76 +121,8 @@ pub fn write_json_from_toon(
     json_indent: usize,
     writer: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    // BufRead::lines would strip one CR before the scanner strips another, changing the
-    // interpretation of malformed double-CR input compared with the string/line APIs.
-    let lines = FirstEofReader::new(reader)
-        .split(b'\n')
-        .enumerate()
-        .map(|(index, bytes)| {
-            let bytes = bytes.map_err(toon_read_error)?;
-            let mut text = String::from_utf8(bytes).map_err(|error| {
-                toon_read_error(io::Error::new(io::ErrorKind::InvalidData, error))
-            })?;
-            if index == 0 && text.starts_with('\u{feff}') {
-                text.drain(..'\u{feff}'.len_utf8());
-            }
-            Ok(text)
-        });
-    let events = crate::decode_stream_from_lines(lines, options);
+    let events = crate::decode_stream_from_reader(reader, options);
     write_json_from_events(events, json_indent, writer)
-}
-
-fn toon_read_error(error: io::Error) -> ToonError {
-    ToonError::io("Failed to read TOON input", None, error)
-}
-
-/// Remember EOF at the buffer boundary, including while `split` collects its final line.
-/// Fusing the line iterator alone is too late: it still yields a line after observing EOF.
-pub(crate) struct FirstEofReader<R> {
-    inner: R,
-    finished: bool,
-}
-
-impl<R> FirstEofReader<R> {
-    pub(crate) const fn new(inner: R) -> Self {
-        Self {
-            inner,
-            finished: false,
-        }
-    }
-}
-
-impl<R: BufRead> io::Read for FirstEofReader<R> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        // An empty read says nothing about the input's readiness or EOF state.
-        if output.is_empty() {
-            return Ok(0);
-        }
-        let available = self.fill_buf()?;
-        let count = output.len().min(available.len());
-        output[..count].copy_from_slice(&available[..count]);
-        self.consume(count);
-        Ok(count)
-    }
-}
-
-impl<R: BufRead> BufRead for FirstEofReader<R> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if self.finished {
-            return Ok(&[]);
-        }
-        let available = self.inner.fill_buf()?;
-        if available.is_empty() {
-            self.finished = true;
-        }
-        Ok(available)
-    }
-
-    fn consume(&mut self, count: usize) {
-        if count > 0 {
-            self.inner.consume(count);
-        }
-    }
 }
 
 /// Let the CLI attach the output filename without changing errors from the input source.
@@ -476,8 +408,9 @@ fn write_primitive(value: &crate::JsonPrimitive, output: &mut impl JsonOutput) -
 #[cfg(test)]
 mod reader_tests {
     use super::*;
+    use crate::decode::reader::FirstEofReader;
     use std::cell::Cell;
-    use std::io::Read;
+    use std::io::{self, Read};
     use std::rc::Rc;
 
     #[derive(Default)]

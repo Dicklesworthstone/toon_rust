@@ -825,3 +825,53 @@ fn reader_transcoding_streams_large_tables_and_stops_before_more_input_on_write_
         }
     }
 }
+
+#[test]
+fn reader_events_are_lazy_and_fuse_after_an_input_error() {
+    let input = b"[2]:\r\n  - 1\r\n  - \xff\nunread: 1\n";
+    let mut reader = io::Cursor::new(input.as_slice());
+    drop(toon::decode_stream_from_reader(&mut reader, None));
+    assert_eq!(reader.position(), 0);
+    let mut events = toon::decode_stream_from_reader(&mut reader, None);
+    assert_eq!(
+        events.next().unwrap().unwrap(),
+        JsonStreamEvent::StartArray { length: 2 }
+    );
+    assert!(matches!(
+        events.next().unwrap().unwrap(),
+        JsonStreamEvent::Primitive {
+            value: StringOrNumberOrBoolOrNull::Number(1.0)
+        }
+    ));
+    assert!(matches!(
+        events.next(),
+        Some(Err(ToonError::Io { source, .. })) if source.kind() == io::ErrorKind::InvalidData
+    ));
+    assert!(events.next().is_none());
+    drop(events);
+    assert_eq!(
+        &input[usize::try_from(reader.position()).unwrap()..],
+        b"unread: 1\n"
+    );
+}
+
+#[test]
+fn materialized_reader_resolves_paths_and_validates_the_whole_input() {
+    use toon::options::ExpandPathsMode;
+    let source = "\u{feff}config.port: 80\r\nconfig.host: local\r\n\"literal.dot\": true";
+    let reader = io::BufReader::with_capacity(1, source.as_bytes());
+    let options = toon::DecodeOptions {
+        expand_paths: Some(ExpandPathsMode::Safe),
+        ..Default::default()
+    };
+    let value = toon::try_decode_from_reader(reader, Some(options)).unwrap();
+    assert_eq!(
+        toon::json_stringify(&value, 0),
+        r#"{"config":{"port":80,"host":"local"},"literal.dot":true}"#
+    );
+    assert!(toon::try_decode_from_reader(b"[1]: 1\nextra: 2".as_slice(), None).is_err());
+    assert!(matches!(
+        toon::try_decode_from_reader(b"valid: true\nbad: \xff".as_slice(), None),
+        Err(ToonError::Io { source, .. }) if source.kind() == io::ErrorKind::InvalidData
+    ));
+}

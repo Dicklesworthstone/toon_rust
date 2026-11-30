@@ -1,10 +1,9 @@
 use crate::cli::json_stringify::json_stringify_lines;
-use crate::decode::decoders as decoder_impl;
-use crate::decode::event_builder::build_value_from_fallible_events;
-use crate::error::{Result, ToonError};
-use crate::options::{DecodeOptions, DecodeStreamOptions, EncodeOptions, resolve_decode_options};
-use crate::{JsonValue, StringOrNumberOrBoolOrNull};
+use crate::decode::decode_to_value;
 pub use crate::encode_json_reader;
+use crate::error::{Result, ToonError};
+use crate::options::{DecodeOptions, EncodeOptions, resolve_decode_options};
+use crate::{JsonValue, StringOrNumberOrBoolOrNull};
 
 /// Encode JSON input to TOON lines.
 ///
@@ -62,20 +61,6 @@ pub fn decode_toon_lines(
     options: Option<DecodeOptions>,
 ) -> Result<JsonValue> {
     decode_to_value(lines, &resolve_decode_options(options))
-}
-
-fn decode_to_value(
-    lines: impl IntoIterator<Item = Result<String>>,
-    options: &crate::options::ResolvedDecodeOptions,
-) -> Result<JsonValue> {
-    let events = decoder_impl::decode_stream_from_lines(
-        lines,
-        Some(DecodeStreamOptions {
-            indent: Some(options.indent),
-            strict: Some(options.strict),
-        }),
-    );
-    build_value_from_fallible_events(events, options)
 }
 
 #[must_use]

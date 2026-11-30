@@ -1,8 +1,8 @@
 //! JSON reader to TOON line and writer adapters, available with the `serde` feature.
 
+use crate::decode::reader::FirstEofReader;
 use crate::encode::EncodeLines;
 use crate::error::{Result, ToonError};
-use crate::json_stream::FirstEofReader;
 use crate::options::EncodeOptions;
 use std::io::{self, BufReader, Read, Write};
 
@@ -17,7 +17,10 @@ use std::io::{self, BufReader, Read, Write};
 /// # Errors
 ///
 /// Preserves reader I/O errors and returns an error for invalid JSON or encoding options.
-pub fn encode_json_reader(reader: impl Read, options: Option<EncodeOptions>) -> Result<EncodeLines> {
+pub fn encode_json_reader(
+    reader: impl Read,
+    options: Option<EncodeOptions>,
+) -> Result<EncodeLines> {
     let read_error = |error| ToonError::io("Failed to read JSON input", None, error);
     let mut reader = FirstEofReader::new(BufReader::new(reader));
     // Read at most one signature. Short reads, including a BOM split across reads, must

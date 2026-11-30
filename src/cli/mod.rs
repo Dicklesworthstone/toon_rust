@@ -3,6 +3,7 @@ pub mod conversion;
 pub use crate::json as json_stringify;
 pub use crate::json_stream;
 
+use crate::decode::reader::reader_lines;
 use crate::error::{Result, ToonError};
 use crate::json_input::write_encoded_lines;
 use crate::options::{
@@ -290,26 +291,6 @@ fn decode_reader(
     read_error: impl Fn(io::Error) -> ToonError,
 ) -> Result<crate::JsonValue> {
     conversion::decode_toon_lines(reader_lines(reader, read_error), Some(options))
-}
-
-fn reader_lines(
-    reader: impl BufRead,
-    read_error: impl Fn(io::Error) -> ToonError,
-) -> impl Iterator<Item = Result<String>> {
-    // Preserve the CR for the scanner to normalize exactly once. BufRead::lines would strip
-    // another CR and make malformed "-\r\r\n" list items valid only on this input path.
-    // Stop at the buffer's first EOF, including when split still has a final line to yield.
-    json_stream::FirstEofReader::new(reader)
-        .split(b'\n')
-        .enumerate()
-        .map(move |(index, line)| {
-            line.and_then(|bytes| {
-                String::from_utf8(bytes)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-            })
-            .map(|text| if index == 0 { strip_bom(text) } else { text })
-            .map_err(&read_error)
-        })
 }
 
 fn read_input(args: &Args) -> Result<String> {

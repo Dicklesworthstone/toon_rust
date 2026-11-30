@@ -490,12 +490,12 @@ fn main() -> toon::error::Result<()> {
 }
 ```
 
-For file or stdin readers, `decode_stream_from_lines` accepts `Result<String>` lines and
-propagates read failures without discarding them. Use `BufRead::split(b'\n')`, convert each
-byte line to UTF-8, and map input failures to `ToonError` before passing the iterator. This
-preserves trailing carriage returns for the decoder's own CRLF handling. Drain the decoder
-to validate the whole document: a count mismatch or unexpected trailing line can be
-discovered after earlier events have been emitted. After an error, the iterator ends.
+For buffered files or stdin, pass the reader directly to `decode_stream_from_reader`.
+The iterator reads on demand and preserves repeated keys in source order. Drain it to
+validate the whole document, including array counts and trailing input. To get a
+`JsonValue` with duplicate-key resolution and optional safe dotted-path expansion, use
+`try_decode_from_reader(reader, options)`. Both APIs are available in the zero-dependency
+core. For sources that already produce fallible UTF-8 lines, use `decode_stream_from_lines`.
 
 For buffered files or stdin, `write_json_from_toon` performs the line adaptation and event
 formatting without collecting JSON chunks or a complete value. It is available in the

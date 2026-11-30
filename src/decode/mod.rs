@@ -2,6 +2,7 @@ pub mod decoders;
 pub mod event_builder;
 pub mod expand;
 pub mod parser;
+pub(crate) mod reader;
 pub mod scanner;
 pub mod validation;
 
@@ -15,6 +16,7 @@ use crate::options::{DecodeOptions, DecodeStreamOptions, resolve_decode_options}
 use crate::{JsonStreamEvent, JsonValue};
 
 pub use decoders::{DecodeStream, decode_stream_from_lines, decode_stream_iter};
+pub use reader::{decode_stream_from_reader, try_decode_from_reader};
 
 #[cfg(feature = "async-stream")]
 pub use async_decode::{
@@ -58,16 +60,21 @@ pub fn try_decode_from_lines(
     lines: impl IntoIterator<Item = String>,
     options: Option<DecodeOptions>,
 ) -> Result<JsonValue> {
-    let resolved = resolve_decode_options(options);
-    let events = decode_stream_iter(
+    decode_to_value(lines.into_iter().map(Ok), &resolve_decode_options(options))
+}
+
+pub(crate) fn decode_to_value(
+    lines: impl IntoIterator<Item = Result<String>>,
+    options: &crate::options::ResolvedDecodeOptions,
+) -> Result<JsonValue> {
+    let events = decoder_impl::decode_stream_from_lines(
         lines,
         Some(DecodeStreamOptions {
-            indent: Some(resolved.indent),
-            strict: Some(resolved.strict),
+            indent: Some(options.indent),
+            strict: Some(options.strict),
         }),
     );
-
-    build_value_from_fallible_events(events, &resolved)
+    build_value_from_fallible_events(events, options)
 }
 
 #[must_use]
