@@ -1,5 +1,7 @@
+use std::io::{self, Read};
 use toon::cli::conversion::{
-    decode_to_json_chunks, decode_toon_lines, encode_to_toon_iter, encode_to_toon_lines,
+    decode_to_json_chunks, decode_toon_lines, encode_json_reader, encode_to_toon_iter,
+    encode_to_toon_lines,
 };
 use toon::options::{DecodeOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode};
 
@@ -42,11 +44,175 @@ fn encode_conversions_return_option_errors_without_panicking() {
     ] {
         let error = encode_to_toon_lines(input, Some(options.clone())).unwrap_err();
         assert!(error.to_string().contains(expected));
-        let Err(error) = encode_to_toon_iter(input, Some(options)) else {
+        let Err(error) = encode_to_toon_iter(input, Some(options.clone())) else {
             panic!("invalid options must not create an encoder");
         };
         assert!(error.to_string().contains(expected));
+        let Err(error) = encode_json_reader(input.as_bytes(), Some(options)) else {
+            panic!("invalid options must not create a reader encoder");
+        };
+        assert!(error.to_string().contains(expected));
     }
+}
+
+struct ShortReads<'a> {
+    bytes: &'a [u8],
+    chunk_size: usize,
+    interrupt: bool,
+}
+
+impl Read for ShortReads<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.interrupt {
+            self.interrupt = false;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.interrupt = true;
+        let count = self.bytes.len().min(buffer.len()).min(self.chunk_size);
+        buffer[..count].copy_from_slice(&self.bytes[..count]);
+        self.bytes = &self.bytes[count..];
+        Ok(count)
+    }
+}
+
+#[test]
+fn reader_encoding_matches_text_for_short_reads_bom_numbers_and_options() {
+    for input in [
+        "0",
+        "-0",
+        "true",
+        "false",
+        "null",
+        "{}",
+        r#""""#,
+        "\"\u{feff}🤖\u{feff}\"",
+        r#"["line\nfeed","\uD834\uDD1E",0.3333333333333333333333,1.7976931348623157e308]"#,
+        r#"{"data":{"items":[{"a":1,"b":"x|y"},{"b":"λ","a":2}]},"same":1,"same":2}"#,
+    ] {
+        for delimiter in [',', '\t', '|'] {
+            let options = EncodeOptions {
+                indent: Some(4),
+                delimiter: Some(delimiter),
+                key_folding: Some(KeyFoldingMode::Safe),
+                ..Default::default()
+            };
+            let expected = encode_to_toon_lines(input, Some(options.clone())).unwrap();
+            for bom in ["", "\u{feff}"] {
+                let text = format!("{bom}{input}\r\n ");
+                for chunk_size in [1, 2, 7] {
+                    let reader = ShortReads {
+                        bytes: text.as_bytes(),
+                        chunk_size,
+                        interrupt: true,
+                    };
+                    let actual = encode_json_reader(reader, Some(options.clone()))
+                        .unwrap()
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected, "input={input}, chunk={chunk_size}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reader_encoding_rejects_invalid_utf8_bom_and_trailing_data() {
+    for input in [
+        b"".as_slice(),
+        b"\xef",
+        b"\xef\xbb",
+        b"\xef\xbb\xbf",
+        b"\xef\xbb\xbf\xef\xbb\xbf{}",
+        b" \xef\xbb\xbf{}",
+        b"\"\xff\"",
+        b"{}\xff",
+        b"{} {}",
+        b"[1,2",
+    ] {
+        let reader = ShortReads {
+            bytes: input,
+            chunk_size: 1,
+            interrupt: false,
+        };
+        let Err(error) = encode_json_reader(reader, None) else {
+            panic!("invalid input must not create an encoder: {input:?}");
+        };
+        assert!(
+            matches!(error, toon::error::ToonError::Json { .. }),
+            "malformed JSON, including invalid UTF-8, is a parse error: {error}"
+        );
+    }
+}
+
+#[test]
+fn reader_encoding_preserves_original_io_errors_even_after_a_complete_value() {
+    #[derive(Debug)]
+    struct SourceFailure;
+
+    impl std::fmt::Display for SourceFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("source timed out")
+        }
+    }
+    impl std::error::Error for SourceFailure {}
+
+    struct FailingReader<'a>(&'a [u8]);
+    impl Read for FailingReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                Err(io::Error::new(io::ErrorKind::TimedOut, SourceFailure))
+            } else {
+                self.0.read(buffer)
+            }
+        }
+    }
+
+    for input in ["", "{", "\u{feff}{", "{}", "{}\n  "] {
+        let Err(error) = encode_json_reader(FailingReader(input.as_bytes()), None) else {
+            panic!("a reader failure must not create an encoder: {input:?}");
+        };
+        let toon::error::ToonError::Io {
+            operation, source, ..
+        } = error
+        else {
+            panic!("reader failure became a JSON parse error: {error}");
+        };
+        assert_eq!(operation, "Failed to read JSON input");
+        assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+        assert!(source.get_ref().unwrap().is::<SourceFailure>());
+    }
+}
+
+#[test]
+fn reader_encoding_validates_generated_trailing_input_before_returning_lines() {
+    struct EofProbe<R> {
+        reader: R,
+        eof: bool,
+        bytes: usize,
+    }
+    impl<R: Read> Read for EofProbe<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.reader.read(buffer)?;
+            self.eof |= count == 0 && !buffer.is_empty();
+            self.bytes += count;
+            Ok(count)
+        }
+    }
+
+    // Generate a large suffix rather than allocating an input document in this test.
+    // The encoder must verify the suffix and EOF before it can publish any lines.
+    let padding = 2 * 1024 * 1024;
+    let mut input = EofProbe {
+        reader: b"{\"first\":1}"
+            .as_slice()
+            .chain(io::repeat(b' ').take(padding)),
+        eof: false,
+        bytes: 0,
+    };
+    let lines = encode_json_reader(&mut input, None).unwrap();
+    assert!(input.eof);
+    assert_eq!(input.bytes, 11 + usize::try_from(padding).unwrap());
+    assert_eq!(lines.collect::<Vec<_>>(), ["first: 1"]);
 }
 
 #[test]

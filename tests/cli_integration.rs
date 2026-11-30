@@ -1171,3 +1171,65 @@ fn bom_string_data_roundtrips_through_all_cli_input_modes() {
         }
     }
 }
+
+#[test]
+fn reader_encoding_matches_stats_for_bom_json_input_and_large_values() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("input.json");
+    let text = format!("\u{feff}{}\nλ\u{feff}", "text".repeat(5_000));
+    let value = serde_json::json!({
+        "data": {"items": [{"id": 1, "text": text}, {"id": 2, "text": "a|b"}]},
+        "empty": {},
+        "array": []
+    });
+    let input = format!("\u{feff}{}\r\n ", serde_json::to_string(&value).unwrap());
+    fs::write(&path, &input).unwrap();
+    let mut expected_output = None;
+    for stats in [true, false] {
+        for from_file in [false, true] {
+            let mut command = toon_with_stats(stats);
+            command.args(["--encode", "--key-folding", "safe", "--delimiter", "pipe"]);
+            if from_file {
+                command.arg(&path);
+            } else {
+                command.write_stdin(input.clone());
+            }
+            let output = command.assert().success().get_output().stdout.clone();
+            if let Some(expected) = &expected_output {
+                assert_eq!(&output, expected);
+            } else {
+                expected_output = Some(output);
+            }
+        }
+    }
+}
+
+#[test]
+fn reader_encoding_rejects_late_invalid_input_before_publishing_output() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("input.json");
+    let valid_prefix = format!("{{\"first\":1}}{}", " ".repeat(20_000));
+    for tail in [b"{}".as_slice(), b"\xff"] {
+        let mut input = valid_prefix.as_bytes().to_vec();
+        input.extend_from_slice(tail);
+        toon()
+            .arg("--encode")
+            .write_stdin(input.clone())
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Failed to parse JSON"));
+
+        fs::write(&path, &input).unwrap();
+        toon()
+            .arg("--encode")
+            .arg(&path)
+            .arg("-o")
+            .arg(&path)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Encoded").not());
+        assert_eq!(fs::read(&path).unwrap(), input);
+    }
+}

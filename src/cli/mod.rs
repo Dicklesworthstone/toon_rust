@@ -52,9 +52,6 @@ fn run_encode(args: &Args) -> Result<()> {
         ));
     }
 
-    // Read input (JSON)
-    let input = read_input(args)?;
-
     // Build encode options
     let options = EncodeOptions {
         indent: Some(usize::from(args.indent)),
@@ -67,12 +64,14 @@ fn run_encode(args: &Args) -> Result<()> {
         replacer: None,
     };
 
-    let lines = conversion::encode_to_toon_iter(&input, Some(options))?;
     if args.stats {
+        let input = read_input(args)?;
+        let lines = conversion::encode_to_toon_iter(&input, Some(options))?;
         let toon_output = lines.collect::<Vec<_>>().join("\n");
         write_output(args, &toon_output)?;
         report_stats(&input, &toon_output);
     } else {
+        let lines = read_encoded_input(args, options)?;
         write_output_with(args, |writer| {
             for (index, line) in lines.enumerate() {
                 if index > 0 {
@@ -94,6 +93,32 @@ fn run_encode(args: &Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn read_encoded_input(args: &Args, options: EncodeOptions) -> Result<crate::encode::EncodeLines> {
+    if args.is_stdin() {
+        encode_reader(io::stdin().lock(), options, ToonError::stdin_read)
+    } else {
+        let path = args
+            .input
+            .as_ref()
+            .ok_or_else(|| ToonError::message("No input file specified"))?;
+        let file = File::open(path).map_err(|error| ToonError::file_read(path.clone(), error))?;
+        encode_reader(file, options, |error| {
+            ToonError::file_read(path.clone(), error)
+        })
+    }
+}
+
+fn encode_reader(
+    reader: impl Read,
+    options: EncodeOptions,
+    read_error: impl FnOnce(io::Error) -> ToonError,
+) -> Result<crate::encode::EncodeLines> {
+    conversion::encode_json_reader(reader, Some(options)).map_err(|error| match error {
+        ToonError::Io { source, .. } => read_error(source),
+        error => error,
+    })
 }
 
 fn run_decode(args: &Args) -> Result<()> {
@@ -461,6 +486,44 @@ fn estimate_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_reader_preserves_stdin_and_file_error_context() {
+        struct BrokenInput;
+        impl Read for BrokenInput {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(13))
+            }
+        }
+
+        for path in [None, Some(Path::new("input.json"))] {
+            let input = b"{\"first\":1}\n ".as_slice().chain(BrokenInput);
+            let Err(error) = encode_reader(input, EncodeOptions::default(), |error| match path {
+                Some(path) => ToonError::file_read(path.to_path_buf(), error),
+                None => ToonError::stdin_read(error),
+            }) else {
+                panic!("reader errors must prevent construction of an encoder");
+            };
+            let ToonError::Io {
+                operation,
+                path: actual_path,
+                source,
+            } = error
+            else {
+                panic!("reader error lost its I/O type: {error}");
+            };
+            assert_eq!(actual_path.as_deref(), path);
+            assert_eq!(source.raw_os_error(), Some(13));
+            assert_eq!(
+                operation,
+                if path.is_some() {
+                    "Failed to read file"
+                } else {
+                    "Failed to read stdin"
+                }
+            );
+        }
+    }
 
     #[test]
     fn streaming_reader_preserves_input_errors_and_stops_on_output_errors() {
