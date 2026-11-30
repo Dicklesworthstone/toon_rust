@@ -188,7 +188,31 @@ For a zero-dependency library build over `toon::JsonValue` (no `clap`, no `serde
 toon = { package = "tru", version = "0.3.0", default-features = false, features = ["lib"] }
 ```
 
-To also enable `serde_json::Value` conversions and `json_to_toon` / `toon_to_json` without pulling in the CLI (`clap`), enable `serde`:
+The core also exposes `toon_to_json`, `json_stringify`, and `write_json`. They format the
+native value directly, preserving object-entry order without rebuilding a serde value tree.
+Use `json_stringify(&value, indent)` for a complete string, or `write_json(&value, indent,
+writer)` to emit borrowed data to any `std::io::Write`, including trait objects:
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let value = toon::try_decode("count: 1\nready: true", None)?;
+    assert_eq!(toon::json_stringify(&value, 0), r#"{"count":1,"ready":true}"#);
+
+    let mut output = Vec::new();
+    toon::write_json(&value, 2, &mut output)?;
+    assert_eq!(toon::toon_to_json("count: 1")?, r#"{"count":1}"#);
+    Ok(())
+}
+```
+
+Indent zero selects compact JSON; positive values select spaces per level. The formatter
+adds no final newline and leaves flushing to the caller. The direct writer stops at the
+original I/O error and avoids collecting a complete output string. CLI, library, and WASM
+output share JSON escaping and JavaScript-compatible number text: `1.0` becomes `1`,
+negative zero becomes `0`, and exponent thresholds follow the existing CLI formatter.
+
+To also enable `serde_json::Value` conversions and JSON-text input through `json_to_toon`
+without pulling in the CLI (`clap`), enable `serde`:
 
 ```toml
 [dependencies]

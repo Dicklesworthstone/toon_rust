@@ -131,3 +131,67 @@ test('reports malformed input through the JavaScript error boundary', () => {
   assert.throws(() => toon.encode('{'), /Invalid JSON/);
   assert.throws(() => toon.decode('[2]: 1'), /Decode error/);
 });
+
+test('decodes numbers to the same exact JSON text as JavaScript', () => {
+  const values = [
+    0, -0, 1, -2, 1.5,
+    1e-7, 1e-6, 1.0000000000000002e-6,
+    1e20, 1e21, 1.5e21,
+    18446744073709551615,
+    Number.MIN_VALUE, Number.MAX_VALUE,
+    8404127852096713 / 4,
+  ];
+  const expected = JSON.stringify(values);
+  const encoded = toon.encode(expected);
+  assert.equal(toon.decode(encoded), expected);
+  assert.equal(toon.decode_with_options(encoded, { strict: true }), expected);
+  assert.equal(toon.decode_pretty(encoded), JSON.stringify(values, null, 2));
+  assert.equal(toon.decode('-0'), '0');
+  assert.equal(toon.decode('42'), '42');
+});
+
+test('escapes every control character while preserving Unicode and solidus', () => {
+  const controls = String.fromCharCode(...Array.from({ length: 32 }, (_, value) => value));
+  const text = controls + '"\\/\u007f\u0085\u2028\u2029\ufeffé😀';
+  const escapedKey = 'key:' + text;
+  const value = { [escapedKey]: text, after: 'plain' };
+  const expected = JSON.stringify(value);
+  const encoded = toon.encode(expected);
+  assert.equal(toon.decode(encoded), expected);
+  assert.equal(toon.decode_with_options(encoded, {}), expected);
+  assert.equal(toon.decode_pretty(encoded), JSON.stringify(value, null, 2));
+});
+
+test('preserves source object order and safe-expansion quotation in JSON text', () => {
+  // Integer-looking object keys must keep their TOON order; JSON.parse would hide this.
+  const input = '"10": ten\n"2": two\nlast: true\nfirst: null';
+  const expected = '{"10":"ten","2":"two","last":true,"first":null}';
+  assert.equal(toon.decode(input), expected);
+  assert.equal(toon.decode_with_options(input, { strict: true }), expected);
+  assert.equal(
+    toon.decode_pretty(input),
+    '{\n  "10": "ten",\n  "2": "two",\n  "last": true,\n  "first": null\n}',
+  );
+  assert.equal(
+    toon.decode_with_options(
+      'tail: 1\nitem.value: 2\n"item.value": literal\nlast[0]:',
+      { expandPaths: 'safe' },
+    ),
+    '{"tail":1,"item":{"value":2},"item.value":"literal","last":[]}',
+  );
+});
+
+test('pretty JSON uses two spaces, compact empty containers and no final newline', () => {
+  const value = {
+    items: [{}, [], { lines: 'line\nquote"', active: true }, [null, 1]],
+    empty: [],
+    last: {},
+  };
+  const encoded = toon.encode(JSON.stringify(value));
+  const pretty = toon.decode_pretty(encoded);
+  assert.equal(pretty, JSON.stringify(value, null, 2));
+  assert.equal(pretty.endsWith('\n'), false);
+  for (const empty of [{}, []]) {
+    assert.equal(toon.decode_pretty(toon.encode(JSON.stringify(empty))), JSON.stringify(empty));
+  }
+});

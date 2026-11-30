@@ -115,7 +115,7 @@ opt-level = 1
 default = ["lib", "serde", "cli"]
 # Minimal zero-dependency TOON encoder/decoder over `JsonValue`.
 lib = []
-# Optional `serde_json::Value` conversions and `json_to_toon` / `toon_to_json` helpers.
+# Optional `serde_json::Value` conversions and JSON-text input through `json_to_toon`.
 serde = ["lib", "dep:serde_json"]
 # CLI binary (`toon`) and `toon::cli` module.
 cli = ["lib", "serde", "dep:clap", "dep:tempfile"]

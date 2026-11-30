@@ -1032,14 +1032,15 @@ mod tests {
                 let source = std::iter::from_fn(|| {
                     assert!(!ended.get(), "source polled after its terminal result");
                     polls.set(polls.get() + 1);
-                    if let Some(line) = lines.next() {
-                        Some(Ok(line.to_string()))
-                    } else {
-                        ended.set(true);
-                        fail_at_end.then(|| {
-                            Err(ToonError::stdin_read(std::io::Error::other("reader tail")))
-                        })
-                    }
+                    lines.next().map_or_else(
+                        || {
+                            ended.set(true);
+                            fail_at_end.then(|| {
+                                Err(ToonError::stdin_read(std::io::Error::other("reader tail")))
+                            })
+                        },
+                        |line| Some(Ok(line.to_string())),
+                    )
                 });
                 let mut events = decode_stream_from_lines(source, None);
                 let mut delivered = Vec::new();

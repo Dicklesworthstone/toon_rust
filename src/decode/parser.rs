@@ -542,7 +542,10 @@ mod tests {
             assert_eq!(original.next(), Some("α"));
             let mut cloned = original.clone();
             assert_eq!(original.next(), Some(quoted.as_str()));
-            assert_eq!(cloned.by_ref().collect::<Vec<_>>(), [quoted.as_str(), "", ""]);
+            assert_eq!(
+                cloned.by_ref().collect::<Vec<_>>(),
+                [quoted.as_str(), "", ""]
+            );
             assert_eq!(original.by_ref().collect::<Vec<_>>(), ["", ""]);
             for mut tokens in [original, cloned] {
                 assert_eq!(tokens.size_hint(), (0, Some(0)));

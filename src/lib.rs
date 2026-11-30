@@ -5,6 +5,8 @@ pub mod cli;
 pub mod decode;
 pub mod encode;
 pub mod error;
+#[path = "cli/json_stringify.rs"]
+pub mod json;
 pub mod options;
 pub mod shared;
 
@@ -21,6 +23,7 @@ pub use encode::{
     encode_stream_events_iter, try_encode, try_encode_lines, try_encode_lines_iter,
     try_encode_stream_events, try_encode_stream_events_iter,
 };
+pub use json::{json_stringify, write_json};
 pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,
     ResolvedEncodeOptions,
@@ -42,14 +45,14 @@ pub fn json_to_toon(json: &str) -> crate::error::Result<String> {
 /// Convenience wrapper: decode TOON and return compact JSON text.
 ///
 /// For lower-level control, call [`try_decode`] and handle [`JsonValue`] directly.
+/// This helper is available without optional dependencies. It uses [`json_stringify`]
+/// directly over the decoded value, preserving object order and JavaScript number text.
 ///
 /// # Errors
 /// Returns an error if the TOON input is invalid.
-#[cfg(feature = "serde")]
 pub fn toon_to_json(toon: &str) -> crate::error::Result<String> {
     let value = try_decode(toon, None)?;
-    let value = serde_json::Value::from(value);
-    serde_json::to_string(&value).map_err(|e| crate::error::ToonError::json_stringify(&e))
+    Ok(json_stringify(&value, 0))
 }
 
 pub type JsonPrimitive = StringOrNumberOrBoolOrNull;
@@ -358,6 +361,29 @@ fn discard_serde_value(value: serde_json::Value) {
 mod tests {
     use super::*;
     use crate::options::{ExpandPathsMode, KeyFoldingMode};
+
+    #[test]
+    fn public_json_output_uses_canonical_numbers_and_preserves_order() {
+        for (toon, expected) in [
+            ("1", "1"),
+            ("-0", "0"),
+            ("0.0000001", "1e-7"),
+            ("100000000000000000000", "100000000000000000000"),
+            ("1e21", "1e+21"),
+            (
+                "z: 1\n\"2\": 2\n\"10\": 10\na: true",
+                r#"{"z":1,"2":2,"10":10,"a":true}"#,
+            ),
+        ] {
+            assert_eq!(toon_to_json(toon).unwrap(), expected);
+            let value = try_decode(toon, None).unwrap();
+            assert_eq!(json_stringify(&value, 0), expected);
+            let mut output = Vec::new();
+            let writer: &mut dyn std::io::Write = &mut output;
+            write_json(&value, 0, writer).unwrap();
+            assert_eq!(output, expected.as_bytes());
+        }
+    }
 
     #[test]
     fn minimal_value_model_encode_decode_roundtrip() {

@@ -99,7 +99,8 @@ pub fn encode_with_options(json: &str, options: JsValue) -> Result<String, JsErr
 ///
 /// # Returns
 ///
-/// A compact JSON string, or throws an error if the TOON is invalid.
+/// A compact JSON string with JavaScript number formatting, or throws an error if the
+/// TOON is invalid. Object entries retain their TOON order.
 ///
 /// # Example
 ///
@@ -111,8 +112,7 @@ pub fn encode_with_options(json: &str, options: JsValue) -> Result<String, JsErr
 pub fn decode(toon: &str) -> Result<String, JsError> {
     let value = crate::decode::try_decode(toon, None)
         .map_err(|e| JsError::new(&format!("Decode error: {e}")))?;
-    let serde_value: serde_json::Value = value.into();
-    Ok(serde_json::to_string(&serde_value).unwrap_or_default())
+    Ok(crate::json_stringify(&value, 0))
 }
 
 /// Decode a TOON string to JSON format with options.
@@ -131,14 +131,14 @@ pub fn decode(toon: &str) -> Result<String, JsError> {
 ///
 /// # Returns
 ///
-/// A compact JSON string, or throws an error if the TOON or options are invalid.
+/// A compact JSON string with JavaScript number formatting, or throws an error if the
+/// TOON or options are invalid. Object entries retain their decoded order.
 #[wasm_bindgen]
 pub fn decode_with_options(toon: &str, options: JsValue) -> Result<String, JsError> {
     let decode_options = parse_decode_options(options)?;
     let value = crate::decode::try_decode(toon, decode_options)
         .map_err(|e| JsError::new(&format!("Decode error: {e}")))?;
-    let serde_value: serde_json::Value = value.into();
-    Ok(serde_json::to_string(&serde_value).unwrap_or_default())
+    Ok(crate::json_stringify(&value, 0))
 }
 
 /// Decode a TOON string to a pretty-printed JSON format.
@@ -149,14 +149,12 @@ pub fn decode_with_options(toon: &str, options: JsValue) -> Result<String, JsErr
 ///
 /// # Returns
 ///
-/// A pretty-printed JSON string with 2-space indentation.
+/// A JSON string with 2-space indentation, JavaScript number formatting, and no final newline.
 #[wasm_bindgen]
 pub fn decode_pretty(toon: &str) -> Result<String, JsError> {
     let value = crate::decode::try_decode(toon, None)
         .map_err(|e| JsError::new(&format!("Decode error: {e}")))?;
-    let serde_value: serde_json::Value = value.into();
-    serde_json::to_string_pretty(&serde_value)
-        .map_err(|e| JsError::new(&format!("JSON stringify error: {e}")))
+    Ok(crate::json_stringify(&value, 2))
 }
 
 /// Get the library version.
@@ -348,14 +346,34 @@ mod tests {
     }
 
     #[test]
+    fn decode_uses_canonical_numbers_in_compact_and_pretty_output() {
+        let toon = "values[5]: 1,-0,1e-7,1e20,1e21";
+        assert_eq!(
+            decode(toon).unwrap(),
+            r#"{"values":[1,0,1e-7,100000000000000000000,1e+21]}"#
+        );
+        assert_eq!(
+            decode_pretty(toon).unwrap(),
+            "{\n  \"values\": [\n    1,\n    0,\n    1e-7,\n    100000000000000000000,\n    1e+21\n  ]\n}"
+        );
+    }
+
+    #[test]
     fn test_roundtrip() {
-        // Use floats in the original JSON since TOON uses f64 internally
+        // Integral floats have canonical integer text after decoding.
         let json = r#"{"users":[{"id":1.0,"name":"Alice"},{"id":2.0,"name":"Bob"}]}"#;
         let toon = encode(json).unwrap();
         let decoded = decode(&toon).unwrap();
-        // Parse both to compare values
+        assert_eq!(
+            decoded,
+            r#"{"users":[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]}"#
+        );
+        // Compare the binary64 data model independently of serde's number variants.
         let original: serde_json::Value = serde_json::from_str(json).unwrap();
         let roundtrip: serde_json::Value = serde_json::from_str(&decoded).unwrap();
-        assert_eq!(original, roundtrip);
+        assert_eq!(
+            crate::JsonValue::from(original),
+            crate::JsonValue::from(roundtrip)
+        );
     }
 }
