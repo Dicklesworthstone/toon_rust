@@ -70,15 +70,7 @@ fn run_encode(args: &Args) -> Result<()> {
         replacer: None,
     };
 
-    let (lines, json_tokens) = if args.stats {
-        let input = read_input(args)?;
-        let json_tokens = estimate_tokens(&input);
-        let lines = conversion::encode_to_toon_iter(&input, Some(options))?;
-        // The encoder owns its value; release raw input before writing output.
-        (lines, json_tokens)
-    } else {
-        (read_encoded_input(args, options)?, 0)
-    };
+    let (lines, json_tokens) = read_encoded_input(args, options)?;
     let mut output_count = TokenCounter::new(false);
     write_output_with(args, |writer| {
         if args.stats {
@@ -104,19 +96,13 @@ fn run_encode(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn read_encoded_input(args: &Args, options: EncodeOptions) -> Result<crate::encode::EncodeLines> {
-    if args.is_stdin() {
-        encode_reader(io::stdin().lock(), options, ToonError::stdin_read)
-    } else {
-        let path = args
-            .input
-            .as_ref()
-            .ok_or_else(|| ToonError::message("No input file specified"))?;
-        let file = File::open(path).map_err(|error| ToonError::file_read(path.clone(), error))?;
-        encode_reader(file, options, |error| {
-            ToonError::file_read(path.clone(), error)
-        })
-    }
+fn read_encoded_input(
+    args: &Args,
+    options: EncodeOptions,
+) -> Result<(crate::encode::EncodeLines, usize)> {
+    read_materialized_input(args, |reader, read_error| {
+        encode_reader(reader, options, read_error)
+    })
 }
 
 fn encode_reader(
@@ -150,15 +136,7 @@ fn run_decode(args: &Args) -> Result<()> {
     if args.stream {
         run_streaming_decode(args, json_indent)?;
     } else {
-        let (value, toon_tokens) = if args.stats {
-            let input = read_input(args)?;
-            let toon_tokens = estimate_tokens(&input);
-            let value = crate::try_decode(&input, Some(options)).map_err(decode_error)?;
-            // Preserve whole-input validation order, without retaining the text for output.
-            (value, toon_tokens)
-        } else {
-            (read_decoded_input(args, options).map_err(decode_error)?, 0)
-        };
+        let (value, toon_tokens) = read_decoded_input(args, options).map_err(decode_error)?;
         let mut output_count = TokenCounter::new(false);
         write_output_with(args, |writer| {
             if args.stats {
@@ -269,19 +247,72 @@ fn decode_error(err: ToonError) -> ToonError {
     }
 }
 
-fn read_decoded_input(args: &Args, options: DecodeOptions) -> Result<crate::JsonValue> {
+fn read_decoded_input(args: &Args, options: DecodeOptions) -> Result<(crate::JsonValue, usize)> {
+    read_materialized_input(args, |reader, read_error| {
+        decode_reader(reader, options, read_error)
+    })
+}
+
+/// Finish reading owned conversion input before opening its output, including same-path files.
+fn read_materialized_input<T>(
+    args: &Args,
+    convert: impl FnOnce(&mut dyn BufRead, &dyn Fn(io::Error) -> ToonError) -> Result<T>,
+) -> Result<(T, usize)> {
     if args.is_stdin() {
-        decode_reader(io::stdin().lock(), options, ToonError::stdin_read)
+        materialize_reader(io::stdin().lock(), args.stats, ToonError::stdin_read, convert)
     } else {
         let path = args
             .input
             .as_ref()
             .ok_or_else(|| ToonError::message("No input file specified"))?;
-        let file = File::open(path).map_err(|err| ToonError::file_read(path.clone(), err))?;
-        decode_reader(BufReader::new(file), options, |err| {
-            ToonError::file_read(path.clone(), err)
-        })
+        let file = File::open(path).map_err(|error| ToonError::file_read(path.clone(), error))?;
+        materialize_reader(
+            file,
+            args.stats,
+            |error| ToonError::file_read(path.clone(), error),
+            convert,
+        )
     }
+}
+
+/// Count the complete raw source without retaining it. Stats historically read and validated
+/// all input before parsing, so late I/O and UTF-8 errors must still outrank codec errors.
+fn materialize_reader<T>(
+    reader: impl Read,
+    stats: bool,
+    read_error: impl Fn(io::Error) -> ToonError,
+    convert: impl FnOnce(&mut dyn BufRead, &dyn Fn(io::Error) -> ToonError) -> Result<T>,
+) -> Result<(T, usize)> {
+    if !stats {
+        return convert(&mut BufReader::new(reader), &read_error).map(|value| (value, 0));
+    }
+
+    let mut reader = StatsReader::new(reader);
+    let result = convert(&mut BufReader::new(&mut reader), &read_error);
+    // A parser may stop at a syntax or line-encoding error. Prefetched bytes have already
+    // been observed; drain only the remaining raw source to retain input-error precedence.
+    if reader.error.is_none() {
+        let mut buffer = [0; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+    if let Some(error) = reader.error.take() {
+        // Some parsers read past a syntax error and then discard an I/O error. Recover
+        // it from the raw reader instead of relying on the parser's chosen diagnostic.
+        return Err(read_error(error));
+    }
+    if !reader.counter.is_valid_utf8() {
+        return Err(read_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )));
+    }
+    result.map(|value| (value, reader.counter.estimate()))
 }
 
 fn decode_reader(
@@ -292,40 +323,16 @@ fn decode_reader(
     conversion::decode_toon_lines(reader_lines(reader, read_error), Some(options))
 }
 
-fn read_input(args: &Args) -> Result<String> {
-    let text = if args.is_stdin() {
-        read_stdin()?
-    } else {
-        let path = args
-            .input
-            .as_ref()
-            .ok_or_else(|| ToonError::message("No input file specified"))?;
-        read_file(path)?
-    };
-    Ok(strip_bom(text))
-}
-
 /// Drop a leading UTF-8 byte order mark. It is an encoding signature, never data (RFC 8259 §8.1
 /// lets a JSON reader ignore it); without this, a BOM became part of the first TOON key and made
 /// BOM-prefixed JSON unreadable.
+#[cfg(test)]
 fn strip_bom(text: String) -> String {
     if text.starts_with('\u{feff}') {
         text['\u{feff}'.len_utf8()..].to_string()
     } else {
         text
     }
-}
-
-fn read_stdin() -> Result<String> {
-    let mut buffer = String::new();
-    io::stdin()
-        .read_to_string(&mut buffer)
-        .map_err(ToonError::stdin_read)?;
-    Ok(buffer)
-}
-
-fn read_file(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path).map_err(|e| ToonError::file_read(path.to_path_buf(), e))
 }
 
 /// Keep input/codec errors distinct from output errors while staging a streamed document.
@@ -496,6 +503,7 @@ fn percent_of(part: usize, whole: usize) -> String {
 }
 
 /// Simple token estimation heuristic (roughly 4 chars per token for English/code).
+#[cfg(test)]
 fn estimate_tokens(text: &str) -> usize {
     // Simple heuristic: count non-whitespace chars / 4, with minimum of word count
     let char_estimate = text.chars().filter(|c| !c.is_whitespace()).count() / 4;
@@ -504,7 +512,7 @@ fn estimate_tokens(text: &str) -> usize {
 }
 
 /// Incremental form of `estimate_tokens`, retaining at most one UTF-8 scalar.
-/// Invalid bytes remain the parser's responsibility and must never cause a counting error.
+/// Invalid bytes never interrupt counting; materialized stats check validity after reading.
 struct TokenCounter {
     non_whitespace: usize,
     words: usize,
@@ -513,6 +521,7 @@ struct TokenCounter {
     pending: [u8; 4],
     pending_len: u8,
     pending_width: u8,
+    invalid_utf8: bool,
 }
 
 impl TokenCounter {
@@ -525,6 +534,7 @@ impl TokenCounter {
             pending: [0; 4],
             pending_len: 0,
             pending_width: 0,
+            invalid_utf8: false,
         }
     }
 
@@ -546,6 +556,7 @@ impl TokenCounter {
                             self.observe_char(character);
                         } else {
                             self.skip_initial_bom = false;
+                            self.invalid_utf8 = true;
                         }
                     }
                     continue;
@@ -554,6 +565,7 @@ impl TokenCounter {
                 // must neither change the original bytes nor conceal a parser error.
                 self.pending_len = 0;
                 self.skip_initial_bom = false;
+                self.invalid_utf8 = true;
             }
 
             let width = match byte {
@@ -566,6 +578,7 @@ impl TokenCounter {
                 0xf0..=0xf4 => 4,
                 _ => {
                     self.skip_initial_bom = false;
+                    self.invalid_utf8 = true;
                     continue;
                 }
             };
@@ -592,6 +605,58 @@ impl TokenCounter {
 
     fn estimate(&self) -> usize {
         (self.non_whitespace / 4).max(self.words).max(1)
+    }
+
+    const fn is_valid_utf8(&self) -> bool {
+        !self.invalid_utf8 && self.pending_len == 0
+    }
+}
+
+/// Observe raw input before parser buffering, and never poll its source after EOF or failure.
+struct StatsReader<R> {
+    reader: R,
+    counter: TokenCounter,
+    finished: bool,
+    error: Option<io::Error>,
+}
+
+impl<R> StatsReader<R> {
+    const fn new(reader: R) -> Self {
+        Self {
+            reader,
+            counter: TokenCounter::new(true),
+            finished: false,
+            error: None,
+        }
+    }
+}
+
+impl<R: Read> Read for StatsReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() || self.finished {
+            return Ok(0);
+        }
+        match self.reader.read(buffer) {
+            Ok(0) => {
+                self.finished = true;
+                Ok(0)
+            }
+            Ok(count) => {
+                self.counter.observe(&buffer[..count]);
+                Ok(count)
+            }
+            Err(error) => {
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+                self.finished = true;
+                let kind = error.kind();
+                self.error = Some(error);
+                // Keep the original payload at the materialization boundary, even when
+                // the parser chooses an earlier syntax error over this internal proxy.
+                Err(kind.into())
+            }
+        }
     }
 }
 
@@ -1273,5 +1338,186 @@ mod tests {
             }
             assert_eq!(counter.estimate(), 2);
         }
+    }
+
+    fn stats_probe_reader(reader: impl Read, encode: bool) -> Result<(String, usize)> {
+        materialize_reader(reader, true, ToonError::stdin_read, |reader, read_error| {
+            if encode {
+                encode_reader(reader, EncodeOptions::default(), read_error)
+                    .map(|lines| lines.collect::<Vec<_>>().join("\n"))
+            } else {
+                decode_reader(reader, DecodeOptions::default(), read_error)
+                    .map(|value| json_stringify::json_stringify(&value, 0))
+            }
+        })
+    }
+
+    #[test]
+    fn materialized_stats_consume_large_generated_tails_with_bounded_reads() {
+        struct BoundedReader<R>(R);
+
+        impl<R: Read> Read for BoundedReader<R> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                assert!(output.len() <= 8192, "raw input reads must stay bounded");
+                self.0.read(output)
+            }
+        }
+
+        for (encode, input, expected) in [
+            (true, "\u{feff}{\"first\":1}", "first: 1"),
+            (false, "\u{feff}first: 1", r#"{"first":1}"#),
+        ] {
+            let reader = input
+                .as_bytes()
+                .chain(io::repeat(b'\n').take(2 * 1024 * 1024));
+            let (output, tokens) = stats_probe_reader(BoundedReader(reader), encode).unwrap();
+            assert_eq!(output, expected);
+            assert_eq!(
+                tokens,
+                estimate_tokens(input.strip_prefix('\u{feff}').unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn materialized_stats_stop_at_first_eof_even_after_a_parse_error() {
+        for encode in [false, true] {
+            for valid in [false, true] {
+                for suffix in ["", "\n", "\r\n"] {
+                    for ending in [ReaderEnding::Resumes, ReaderEnding::FailsAfterEof] {
+                        let prefix = match (encode, valid) {
+                            (true, true) => r#"{"first":1}"#,
+                            (true, false) => "{]",
+                            (false, true) => "first: 1",
+                            (false, false) => "[2]: 1",
+                        };
+                        let input = format!("{prefix}{suffix}");
+                        let polls_after_eof = Cell::new(0);
+                        let reader = EofProbeReader {
+                            remaining: input.as_bytes(),
+                            saw_eof: false,
+                            ending,
+                            polls_after_eof: &polls_after_eof,
+                        };
+                        let result = stats_probe_reader(reader, encode);
+                        assert_eq!(result.is_ok(), valid, "{input:?}: {result:?}");
+                        assert_eq!(polls_after_eof.get(), 0, "EOF must end stats input");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn materialized_stats_preserve_late_source_errors_over_codec_and_utf8_errors() {
+        struct InterruptedFailure<'a>(&'a Cell<usize>);
+
+        impl Read for InterruptedFailure<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if output.is_empty() {
+                    return Ok(0);
+                }
+                let attempt = self.0.get();
+                self.0.set(attempt + 1);
+                match attempt {
+                    0 => Err(io::ErrorKind::Interrupted.into()),
+                    1 => Err(io::Error::other(std::fmt::Error)),
+                    _ => panic!("a terminal source error must stop all reads"),
+                }
+            }
+        }
+
+        for encode in [false, true] {
+            let syntax_error = if encode {
+                b"{]".as_slice()
+            } else {
+                b"[2]: 1\n".as_slice()
+            };
+            for (prefix, padding) in [
+                (syntax_error, 20_000),
+                (b"\xff".as_slice(), 20_000),
+                (b"{\"bad\":\"\\x".as_slice(), 0),
+            ] {
+                let attempts = Cell::new(0);
+                let reader = prefix
+                    .chain(io::repeat(b' ').take(padding))
+                    .chain(InterruptedFailure(&attempts));
+                let error = stats_probe_reader(reader, encode).unwrap_err();
+                let ToonError::Io {
+                    operation, source, ..
+                } = error
+                else {
+                    panic!("late source error lost its I/O context: {error}");
+                };
+                assert_eq!(operation, "Failed to read stdin");
+                assert!(
+                    source
+                        .get_ref()
+                        .and_then(|payload| payload.downcast_ref::<std::fmt::Error>())
+                        .is_some()
+                );
+                assert_eq!(attempts.get(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn materialized_stats_validate_utf8_after_early_syntax_errors() {
+        for encode in [false, true] {
+            let prefix = if encode {
+                b"{]".as_slice()
+            } else {
+                b"[2]: 1\n".as_slice()
+            };
+            for tail in [b"\xff".as_slice(), b"\xf0\x9f".as_slice()] {
+                let reader = prefix.chain(io::repeat(b' ').take(20_000)).chain(tail);
+                let error = stats_probe_reader(reader, encode).unwrap_err();
+                let ToonError::Io {
+                    operation, source, ..
+                } = error
+                else {
+                    panic!("invalid UTF-8 must precede the codec error: {error}");
+                };
+                assert_eq!(operation, "Failed to read stdin");
+                assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn token_counter_utf8_validation_matches_standard_library_across_read_boundaries() {
+        for bytes in [
+            b"".as_slice(),
+            "a\u{feff}\u{3000}β🦀".as_bytes(),
+            b"\xc0\xaf",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xe2(\xa1",
+            b"\x80",
+            b"\xef\xbb",
+        ] {
+            for split in 0..=bytes.len() {
+                let mut counter = TokenCounter::new(true);
+                counter.observe(&bytes[..split]);
+                counter.observe(&[]);
+                counter.observe(&bytes[split..]);
+                assert_eq!(
+                    counter.is_valid_utf8(),
+                    std::str::from_utf8(bytes).is_ok(),
+                    "{bytes:?} split at {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stats_reader_empty_reads_do_not_end_input() {
+        let mut reader = StatsReader::new(&b"1"[..]);
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let mut byte = [0];
+        assert_eq!(reader.read(&mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"1");
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+        assert_eq!(reader.counter.estimate(), 1);
     }
 }

@@ -1597,3 +1597,48 @@ fn reader_encoding_rejects_late_invalid_input_before_publishing_output() {
         assert_eq!(fs::read(&path).unwrap(), input);
     }
 }
+
+#[test]
+fn materialized_stats_keep_late_utf8_errors_atomic_and_in_input_context() {
+    let tmp = TempDir::new().unwrap();
+    let input_path = tmp.path().join("input.data");
+    let output_path = tmp.path().join("output.data");
+    let sentinel = b"previous output\n";
+    for (mode, prefix) in [
+        ("--encode", "{\"value\":1}"),
+        ("--encode", "{]"),
+        ("--decode", "value: 1\n"),
+        ("--decode", "[2]: 1\n"),
+    ] {
+        let mut input = prefix.as_bytes().to_vec();
+        input.extend(std::iter::repeat_n(b' ', 20_000));
+        // An incomplete scalar at EOF must be classified as an input error even when
+        // the codec had already rejected the beginning of the document.
+        input.extend_from_slice(b"\xf0\x9f");
+        for from_file in [false, true] {
+            fs::write(&input_path, &input).unwrap();
+            fs::write(&output_path, sentinel).unwrap();
+            let mut command = toon_with_stats(true);
+            command.arg(mode).arg("-o").arg(&output_path);
+            let expected_error = if from_file {
+                command.arg(&input_path);
+                "Failed to read file"
+            } else {
+                command.write_stdin(input.clone());
+                "Failed to read stdin"
+            };
+            command
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(expected_error))
+                .stderr(predicate::str::contains("Failed to parse JSON").not())
+                .stderr(predicate::str::contains("Failed to decode TOON").not())
+                .stderr(predicate::str::contains("Encoded").not())
+                .stderr(predicate::str::contains("Decoded").not())
+                .stderr(predicate::str::contains("Token estimates").not());
+            assert_eq!(fs::read(&output_path).unwrap(), sentinel);
+            assert_eq!(fs::read(&input_path).unwrap(), input);
+        }
+    }
+}

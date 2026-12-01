@@ -415,12 +415,14 @@ for different output spacing. `--indent` continues to describe the TOON input; w
 override also works with ordinary decoding, `--stats`, and `--expand-paths safe`.
 
 Ordinary `--stats` reads and validates the complete input and materializes its value before
-writing output, preserving ordinary encoding and decoding behavior. It counts the input,
-releases the input text, and streams output through an incremental token counter without
-retaining an additional complete output string. With `--stream --stats`, both input and
-output estimates are counted incrementally; decoding retains only the current line, its
-pending events, open-container state, and fixed-size counter state. Estimates use the same
-Unicode-aware heuristic in both modes and reflect the selected JSON output indentation.
+writing output, preserving ordinary encoding and decoding behavior. Both input and output
+estimates are counted incrementally, without retaining a complete raw input or serialized
+output string. Input uses bounded buffers; the value tree and individual TOON lines still
+need to fit in memory. If parsing fails early, the remaining input is consumed so late read
+and UTF-8 errors retain their existing precedence. With `--stream --stats`, decoding retains
+only the current line, its pending events, open-container state, and fixed-size counter state;
+an error stops streaming immediately. Estimates use the same Unicode-aware heuristic in both
+modes and reflect the selected JSON output indentation.
 The statistics are printed only after conversion and output writing, flushing, and any
 atomic file replacement have succeeded.
 
@@ -755,7 +757,8 @@ The event iterator does not retain the full input or all emitted events. Value-r
 build a complete result tree. The CLI also keeps this tree so repeated object keys can merge,
 strict conflicts are reported consistently, and optional path expansion remains correct. Its
 normal decode path reads lines incrementally and writes JSON directly, without additional
-full-input, event-vector, or serialized-output buffers. `--stats` retains the texts for analysis.
+full-input, event-vector, or serialized-output buffers. `--stats` counts input and output
+incrementally using the same conversion paths.
 
 ---
 
