@@ -45,8 +45,8 @@ pub use options::{
 /// Returns an error if the JSON input is invalid.
 #[cfg(feature = "serde")]
 pub fn json_to_toon(json: &str) -> crate::error::Result<String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| crate::error::ToonError::json_parse(&e))?;
+    let value = json_input::parse_json_str(json)
+        .map_err(|error| crate::error::ToonError::json_parse(&error))?;
     Ok(encode(value, None))
 }
 
@@ -456,6 +456,20 @@ mod tests {
             encode(9_007_199_254_740_992.0_f64, None),
             "9007199254740992"
         );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_text_normalizes_overflow_without_changing_strings_or_finite_numbers() {
+        let input = r#"{"values":[1e400,-1e400,0e400,1e-400,1.7976931348623157e308],"text":"1e400","$serde_json::private::Number":"1e400"}"#;
+        let encoded = json_to_toon(input).unwrap();
+        assert_eq!(
+            toon_to_json(&encoded).unwrap(),
+            r#"{"values":[null,null,0,0,1.7976931348623157e+308],"text":"1e400","$serde_json::private::Number":"1e400"}"#
+        );
+        for invalid in ["01e400", "+1e400", "1e400.0", "1e+", "[1e400,]", "NaN"] {
+            assert!(json_to_toon(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

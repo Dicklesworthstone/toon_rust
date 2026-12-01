@@ -1642,3 +1642,54 @@ fn materialized_stats_keep_late_utf8_errors_atomic_and_in_input_context() {
         }
     }
 }
+
+#[test]
+fn json_overflow_encodes_from_files_and_stdin_with_original_input_statistics() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("overflow.json");
+    let input = format!("[1e{},-1e400,0e400,1e-400]", "9".repeat(512));
+    let framed = format!("\u{feff}{input}\r\n");
+    fs::write(&path, &framed).unwrap();
+    for stats in [false, true] {
+        for from_file in [false, true] {
+            let mut command = toon_with_stats(stats);
+            command.arg("--encode");
+            if from_file {
+                command.arg(&path);
+            } else {
+                command.write_stdin(framed.clone());
+            }
+            let assertion = command.assert().success().stdout("[4]: null,null,0,0\n");
+            if stats {
+                // Count the original long exponent, not the normalized null or its padding.
+                assertion.stderr(predicate::str::contains(format!(
+                    "Token estimates: ~{} (JSON)",
+                    input.len() / 4,
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_json_after_overflow_preserves_existing_output() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("output.toon");
+    let sentinel = b"previous output\n";
+    for stats in [false, true] {
+        for input in ["[1e400,]", "[1e400] trailing", "[01e400]", "[1e400.0]"] {
+            fs::write(&path, sentinel).unwrap();
+            toon_with_stats(stats)
+                .arg("--encode")
+                .arg("-o")
+                .arg(&path)
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Failed to parse JSON"))
+                .stderr(predicate::str::contains("Token estimates").not());
+            assert_eq!(fs::read(&path).unwrap(), sentinel);
+        }
+    }
+}

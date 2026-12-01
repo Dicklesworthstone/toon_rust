@@ -57,8 +57,8 @@ pub fn init_panic_hook() {
 /// ```
 #[wasm_bindgen]
 pub fn encode(json: &str) -> Result<String, JsError> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| JsError::new(&format!("Invalid JSON: {e}")))?;
+    let value = crate::json_input::parse_json_str(json)
+        .map_err(|error| JsError::new(&format!("Invalid JSON: {error}")))?;
     crate::encode::try_encode(value, None)
         .map_err(|error| JsError::new(&format!("Encode error: {error}")))
 }
@@ -83,8 +83,8 @@ pub fn encode(json: &str) -> Result<String, JsError> {
 /// A TOON-formatted string, or throws an error if the JSON or options are invalid.
 #[wasm_bindgen]
 pub fn encode_with_options(json: &str, options: JsValue) -> Result<String, JsError> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| JsError::new(&format!("Invalid JSON: {e}")))?;
+    let value = crate::json_input::parse_json_str(json)
+        .map_err(|error| JsError::new(&format!("Invalid JSON: {error}")))?;
 
     let encode_options = parse_encode_options(options)?;
     crate::encode::try_encode(value, encode_options)
@@ -337,6 +337,12 @@ mod tests {
     fn test_encode_simple() {
         let result = encode(r#"{"name": "Alice"}"#).unwrap();
         assert_eq!(result, "name: Alice");
+    }
+
+    #[test]
+    fn encode_normalizes_overflow_json_numbers() {
+        let result = encode("[1e400,-1e400,0e400,1e-400]").unwrap();
+        assert_eq!(result, "[4]: null,null,0,0");
     }
 
     #[test]

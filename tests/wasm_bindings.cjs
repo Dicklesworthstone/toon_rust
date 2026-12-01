@@ -150,6 +150,31 @@ test('decodes numbers to the same exact JSON text as JavaScript', () => {
   assert.equal(toon.decode('42'), '42');
 });
 
+test('normalizes overflowing JSON numbers through both encoding exports', () => {
+  const sources = [
+    '1e400',
+    '-1e400',
+    '[0e400,1e-400,1.7976931348623158e308,1.7976931348623159e308]',
+    '{"text":"1e400","$serde_json::private::Number":"1e400","value":1e400}',
+    `[1e${'9'.repeat(512)}]`,
+  ];
+  for (const source of sources) {
+    const expected = JSON.stringify(JSON.parse(source));
+    assert.equal(toon.decode(toon.encode(source)), expected);
+    assert.equal(
+      toon.decode_with_options(
+        toon.encode_with_options(source, { delimiter: '|', indent: 4 }),
+        { indent: 4 },
+      ),
+      expected,
+    );
+  }
+  for (const source of ['01e400', '+1e400', '1e400.0', '[1e400,]', 'NaN']) {
+    assert.throws(() => toon.encode(source), /Invalid JSON/);
+    assert.throws(() => toon.encode_with_options(source, {}), /Invalid JSON/);
+  }
+});
+
 test('escapes every control character while preserving Unicode and solidus', () => {
   const controls = String.fromCharCode(...Array.from({ length: 32 }, (_, value) => value));
   const text = controls + '"\\/\u007f\u0085\u2028\u2029\ufeffé😀';

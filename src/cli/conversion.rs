@@ -17,7 +17,7 @@ pub fn encode_to_toon_lines(
     Ok(encode_to_toon_iter(input_json, options)?.collect())
 }
 
-/// Parse JSON once and format TOON lines only as the caller requests them.
+/// Parse JSON and format TOON lines only as the caller requests them.
 ///
 /// # Errors
 ///
@@ -26,8 +26,8 @@ pub fn encode_to_toon_iter(
     input_json: &str,
     options: Option<EncodeOptions>,
 ) -> Result<crate::encode::EncodeLines> {
-    let value: serde_json::Value =
-        serde_json::from_str(input_json).map_err(|err| ToonError::json_parse(&err))?;
+    let value = crate::json_input::parse_json_str(input_json)
+        .map_err(|error| ToonError::json_parse(&error))?;
     let converted = JsonValue::from(value);
     crate::encode::try_encode_lines_iter(converted, options)
 }
