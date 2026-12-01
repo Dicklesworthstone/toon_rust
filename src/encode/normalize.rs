@@ -50,73 +50,174 @@ pub(crate) fn validate_nesting_depth(value: &JsonValue, ancestor_depth: usize) -
     }
 }
 
-/// Dispose of an invalid owned tree without recursively dropping its descendants.
-/// Returning an error alone would still overflow the stack for deeply nested inputs.
-pub(crate) fn discard_value(value: JsonValue) {
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        match value {
-            JsonValue::Primitive(_) => {}
-            JsonValue::Array(items) => pending.extend(items),
-            JsonValue::Object(entries) => {
-                pending.extend(entries.into_iter().map(|(_, value)| value));
-            }
+enum OwnedChildren {
+    Array(std::vec::IntoIter<JsonValue>),
+    Object(std::vec::IntoIter<(String, JsonValue)>),
+}
+
+impl OwnedChildren {
+    fn next(&mut self) -> Option<JsonValue> {
+        match self {
+            Self::Array(items) => items.next(),
+            Self::Object(entries) => entries.next().map(|(_, value)| value),
         }
     }
 }
 
+/// Dispose one node at a time, retaining only the iterators along its ancestry.
+/// Dropping a partially drained disposer also safely dismantles unchecked deep trees.
+pub(crate) struct DiscardValue {
+    current: Option<JsonValue>,
+    stack: Vec<OwnedChildren>,
+}
+
+impl DiscardValue {
+    pub(crate) const fn new(value: JsonValue) -> Self {
+        Self {
+            current: Some(value),
+            stack: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "async-stream")]
+    pub(crate) const fn is_finished(&self) -> bool {
+        self.current.is_none() && self.stack.is_empty()
+    }
+}
+
+impl Iterator for DiscardValue {
+    type Item = ();
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let value = if let Some(value) = self.current.take() {
+            value
+        } else {
+            let children = self.stack.last_mut()?;
+            let Some(value) = children.next() else {
+                self.stack.pop();
+                return Some(());
+            };
+            value
+        };
+        match value {
+            JsonValue::Primitive(_) => {}
+            JsonValue::Array(items) => self.stack.push(OwnedChildren::Array(items.into_iter())),
+            JsonValue::Object(entries) => {
+                self.stack.push(OwnedChildren::Object(entries.into_iter()));
+            }
+        }
+        Some(())
+    }
+}
+
+impl Drop for DiscardValue {
+    fn drop(&mut self) {
+        for () in self.by_ref() {}
+    }
+}
+
+/// Dispose of an invalid owned tree without recursively dropping its descendants.
+/// Returning an error alone would still overflow the stack for deeply nested inputs.
+pub(crate) fn discard_value(value: JsonValue) {
+    drop(DiscardValue::new(value));
+}
+
+enum MutableChildren<'a> {
+    Array(std::slice::IterMut<'a, JsonValue>),
+    Object(std::slice::IterMut<'a, (String, JsonValue)>),
+}
+
+impl<'a> MutableChildren<'a> {
+    fn next(&mut self) -> Option<&'a mut JsonValue> {
+        match self {
+            Self::Array(items) => items.next(),
+            Self::Object(entries) => entries.next().map(|(_, value)| value),
+        }
+    }
+}
+
+/// The shared normalization walk, with one node of work per iteration.
+/// The owner must guard unchecked input against recursive teardown while this is borrowed.
+pub(crate) struct NormalizationSteps<'a> {
+    current: Option<&'a mut JsonValue>,
+    stack: Vec<MutableChildren<'a>>,
+    ancestor_depth: Option<usize>,
+}
+
+impl<'a> NormalizationSteps<'a> {
+    pub(crate) const fn checked(value: &'a mut JsonValue, ancestor_depth: usize) -> Self {
+        Self::new(value, Some(ancestor_depth))
+    }
+
+    #[cfg(feature = "async-stream")]
+    pub(crate) const fn is_finished(&self) -> bool {
+        self.current.is_none()
+    }
+
+    const fn new(value: &'a mut JsonValue, ancestor_depth: Option<usize>) -> Self {
+        Self {
+            current: Some(value),
+            stack: Vec::new(),
+            ancestor_depth,
+        }
+    }
+}
+
+impl Iterator for NormalizationSteps<'_> {
+    type Item = Result<()>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.current.take()?;
+        if !matches!(current, JsonValue::Primitive(_))
+            && self.ancestor_depth.is_some_and(|ancestor_depth| {
+                ancestor_depth.saturating_add(self.stack.len()) >= MAX_NESTING_DEPTH
+            })
+        {
+            self.stack.clear();
+            return Some(Err(ToonError::message(format!(
+                "Nesting depth exceeds {MAX_NESTING_DEPTH} levels during encoding"
+            ))));
+        }
+        match current {
+            JsonValue::Primitive(primitive) => normalize_primitive_in_place(primitive),
+            JsonValue::Array(items) => self.stack.push(MutableChildren::Array(items.iter_mut())),
+            JsonValue::Object(entries) => {
+                self.stack.push(MutableChildren::Object(entries.iter_mut()));
+            }
+        }
+        while let Some(children) = self.stack.last_mut() {
+            if let Some(value) = children.next() {
+                self.current = Some(value);
+                break;
+            }
+            self.stack.pop();
+        }
+        Some(Ok(()))
+    }
+}
+
 pub(crate) fn try_normalize_json_value(
-    value: JsonValue,
+    mut value: JsonValue,
     ancestor_depth: usize,
 ) -> Result<JsonValue> {
-    if let Err(error) = validate_nesting_depth(&value, ancestor_depth) {
+    let result = NormalizationSteps::checked(&mut value, ancestor_depth)
+        .try_for_each(std::convert::identity);
+    if let Err(error) = result {
         discard_value(value);
         return Err(error);
     }
-    Ok(normalize_json_value(value))
+    Ok(value)
 }
 
 /// Normalize numbers in an owned tree while retaining its container and string storage.
 ///
 /// Traversal uses one mutable child iterator per ancestor instead of the call stack, so
 /// direct callers can normalize deeply nested values. Checked encoders still enforce their
-/// supported nesting depth before calling this function.
+/// supported nesting depth before exposing the normalized value to a replacer or formatter.
 #[must_use]
 pub fn normalize_json_value(mut value: JsonValue) -> JsonValue {
-    enum Children<'a> {
-        Array(std::slice::IterMut<'a, JsonValue>),
-        Object(std::slice::IterMut<'a, (String, JsonValue)>),
-    }
-
-    impl<'a> Children<'a> {
-        fn next(&mut self) -> Option<&'a mut JsonValue> {
-            match self {
-                Self::Array(items) => items.next(),
-                Self::Object(entries) => entries.next().map(|(_, value)| value),
-            }
-        }
-    }
-
-    let mut stack = Vec::new();
-    let mut current = &mut value;
-    loop {
-        match current {
-            JsonValue::Primitive(primitive) => normalize_primitive_in_place(primitive),
-            JsonValue::Array(items) => stack.push(Children::Array(items.iter_mut())),
-            JsonValue::Object(entries) => stack.push(Children::Object(entries.iter_mut())),
-        }
-
-        loop {
-            let Some(children) = stack.last_mut() else {
-                return value;
-            };
-            if let Some(value) = children.next() {
-                current = value;
-                break;
-            }
-            stack.pop();
-        }
-    }
+    for _ in NormalizationSteps::new(&mut value, None) {}
+    value
 }
 
 #[must_use]
@@ -345,6 +446,67 @@ mod tests {
             panic!("expected retained string");
         };
         assert_eq!((payload.as_ptr(), payload.capacity()), payload_storage);
+    }
+
+    #[test]
+    fn checked_normalization_steps_stop_before_unvisited_values_after_failure() {
+        let mut nested = n(f64::NAN);
+        for _ in 0..MAX_NESTING_DEPTH {
+            nested = JsonValue::Array(vec![nested]);
+        }
+        let mut value = JsonValue::Array(vec![n(f64::INFINITY), nested, n(-0.0)]);
+        {
+            let mut steps = NormalizationSteps::checked(&mut value, 0);
+            assert!(steps.next().unwrap().is_ok()); // root
+            assert!(steps.next().unwrap().is_ok()); // first number
+        }
+        let JsonValue::Array(items) = &value else {
+            panic!("expected retained root array");
+        };
+        assert_eq!(items[0], JsonValue::Primitive(JsonPrimitive::Null));
+        assert!(matches!(items[2], JsonValue::Primitive(JsonPrimitive::Number(number))
+            if number.to_bits() == (-0.0_f64).to_bits()));
+
+        let mut steps = NormalizationSteps::checked(&mut value, 0);
+        let error = steps.by_ref().find_map(std::result::Result::err).unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Nesting depth exceeds 127 levels during encoding"
+        );
+        assert!(steps.next().is_none());
+        assert!(steps.next().is_none());
+        drop(steps);
+        let JsonValue::Array(items) = &value else {
+            panic!("expected retained root array");
+        };
+        assert!(matches!(items[2], JsonValue::Primitive(JsonPrimitive::Number(number))
+            if number.to_bits() == (-0.0_f64).to_bits()));
+        discard_value(value);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn partial_disposal_is_safe_for_unchecked_deep_remaining_siblings() {
+        crate::encode::tests::assert_in_subprocess(
+            "encode::normalize::tests::partial_disposal_is_safe_for_unchecked_deep_remaining_siblings",
+            || {
+                for advanced in [0, 1, 65, 20_002] {
+                    let mut value = n(f64::NAN);
+                    for _ in 0..20_000 {
+                        value = JsonValue::Object(vec![("child".into(), value)]);
+                    }
+                    let mut steps = DiscardValue::new(JsonValue::Array(vec![
+                        JsonValue::from(true),
+                        value,
+                        JsonValue::Array(vec![JsonValue::from("tail")]),
+                    ]));
+                    for _ in 0..advanced {
+                        assert!(steps.next().is_some());
+                    }
+                    drop(steps);
+                }
+            },
+        );
     }
 
     #[test]

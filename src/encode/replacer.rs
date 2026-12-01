@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::encode::normalize::{try_normalize_json_value, validate_nesting_depth};
+use crate::encode::normalize::{discard_value, try_normalize_json_value, validate_nesting_depth};
 use crate::error::Result;
 use crate::options::{EncodeReplacer, PathSegment};
 use crate::{JsonArray, JsonObject, JsonValue};
@@ -46,70 +46,184 @@ fn transform_root(root: Cow<'_, JsonValue>, replacer: &EncodeReplacer) -> Result
         root.into_owned()
     };
 
-    transform_children(value, replacer, &mut Vec::new())
+    transform_children(value, replacer)
 }
 
-fn transform_children(
-    value: JsonValue,
-    replacer: &EncodeReplacer,
-    path: &mut Vec<PathSegment>,
-) -> Result<JsonValue> {
-    match value {
-        JsonValue::Object(entries) => {
-            transform_object(entries, replacer, path).map(JsonValue::Object)
+fn transform_children(value: JsonValue, replacer: &EncodeReplacer) -> Result<JsonValue> {
+    let mut walk = ReplacerWalk::new(value);
+    loop {
+        match walk.step() {
+            ReplacerStep::Visit(value) => {
+                let replacement = walk.replace(&value, replacer);
+                drop(value);
+                let normalized = replacement
+                    .map(|value| try_normalize_json_value(value, walk.path().len()))
+                    .transpose()?;
+                walk.accept(normalized);
+            }
+            ReplacerStep::Continue => {}
+            ReplacerStep::Done(value) => return Ok(value),
         }
-        JsonValue::Array(values) => transform_array(values, replacer, path).map(JsonValue::Array),
-        JsonValue::Primitive(value) => Ok(JsonValue::Primitive(value)),
     }
 }
 
-fn transform_object(
-    entries: JsonObject,
-    replacer: &EncodeReplacer,
-    path: &mut Vec<PathSegment>,
-) -> Result<JsonObject> {
-    let mut result = Vec::new();
-
-    for (key, value) in entries {
-        path.push(PathSegment::Key(key.clone()));
-
-        let replacement = replacer(&key, &value, path);
-        // Otherwise every active ancestor retains its original subtree while
-        // traversing the callback's owned replacement.
-        drop(value);
-        if let Some(next_value) = replacement {
-            let normalized = try_normalize_json_value(next_value, path.len())?;
-            let transformed = transform_children(normalized, replacer, path)?;
-            result.push((key, transformed));
-        }
-        path.pop();
-    }
-
-    Ok(result)
+enum ReplacerFrame {
+    Array {
+        remaining: std::iter::Enumerate<std::vec::IntoIter<JsonValue>>,
+        result: JsonArray,
+    },
+    Object {
+        remaining: std::vec::IntoIter<(String, JsonValue)>,
+        result: JsonObject,
+        key: Option<String>,
+    },
 }
 
-fn transform_array(
-    values: JsonArray,
-    replacer: &EncodeReplacer,
-    path: &mut Vec<PathSegment>,
-) -> Result<JsonArray> {
-    let mut result = Vec::new();
+/// One child visit or container completion in a replacement traversal.
+pub(crate) enum ReplacerStep {
+    Visit(JsonValue),
+    Continue,
+    Done(JsonValue),
+}
 
-    for (idx, value) in values.into_iter().enumerate() {
-        path.push(PathSegment::Index(idx));
+/// Shared traversal for synchronous and cooperative replacement drivers.
+///
+/// The root has already received its special root callback. Each visited child must be
+/// accepted or omitted before stepping again. Accepted trees must already be normalized
+/// and validated against `path().len()`; unchecked replacements belong to the driver.
+pub(crate) struct ReplacerWalk {
+    stack: Vec<ReplacerFrame>,
+    path: Vec<PathSegment>,
+    result: Option<JsonValue>,
+    awaiting_value: bool,
+}
 
-        let key = idx.to_string();
-        let replacement = replacer(&key, &value, path);
-        drop(value);
-        if let Some(next_value) = replacement {
-            let normalized = try_normalize_json_value(next_value, path.len())?;
-            let transformed = transform_children(normalized, replacer, path)?;
-            result.push(transformed);
-        }
-        path.pop();
+impl ReplacerWalk {
+    pub(crate) fn new(root: JsonValue) -> Self {
+        let mut walk = Self {
+            stack: Vec::new(),
+            path: Vec::new(),
+            result: None,
+            awaiting_value: false,
+        };
+        walk.enter(root);
+        walk
     }
 
-    Ok(result)
+    pub(crate) fn path(&self) -> &[PathSegment] {
+        &self.path
+    }
+
+    pub(crate) fn replace(
+        &self,
+        value: &JsonValue,
+        replacer: &EncodeReplacer,
+    ) -> Option<JsonValue> {
+        let key = match self.path.last() {
+            Some(PathSegment::Key(key)) => Cow::Borrowed(key.as_str()),
+            Some(PathSegment::Index(index)) => Cow::Owned(index.to_string()),
+            None => Cow::Borrowed(""),
+        };
+        replacer(key.as_ref(), value, &self.path)
+    }
+
+    pub(crate) fn step(&mut self) -> ReplacerStep {
+        debug_assert!(!self.awaiting_value, "accept a child before advancing");
+        if let Some(result) = self.result.take() {
+            return ReplacerStep::Done(result);
+        }
+        let value = match self.stack.last_mut().expect("unfinished replacement walk") {
+            ReplacerFrame::Array { remaining, .. } => remaining.next().map(|(index, value)| {
+                self.path.push(PathSegment::Index(index));
+                value
+            }),
+            ReplacerFrame::Object { remaining, key, .. } => {
+                remaining.next().map(|(name, value)| {
+                    self.path.push(PathSegment::Key(name.clone()));
+                    *key = Some(name);
+                    value
+                })
+            }
+        };
+        if let Some(value) = value {
+            self.awaiting_value = true;
+            return ReplacerStep::Visit(value);
+        }
+        let value = match self.stack.pop().expect("completed replacement container") {
+            ReplacerFrame::Array { result, .. } => JsonValue::Array(result),
+            ReplacerFrame::Object { result, .. } => JsonValue::Object(result),
+        };
+        self.finish(Some(value));
+        ReplacerStep::Continue
+    }
+
+    pub(crate) fn accept(&mut self, value: Option<JsonValue>) {
+        debug_assert!(self.awaiting_value, "replacement must follow a child visit");
+        self.awaiting_value = false;
+        if let Some(value) = value {
+            self.enter(value);
+        } else {
+            self.finish(None);
+        }
+    }
+
+    fn enter(&mut self, value: JsonValue) {
+        match value {
+            JsonValue::Array(values) => self.stack.push(ReplacerFrame::Array {
+                remaining: values.into_iter().enumerate(),
+                result: Vec::new(),
+            }),
+            JsonValue::Object(entries) => self.stack.push(ReplacerFrame::Object {
+                remaining: entries.into_iter(),
+                result: Vec::new(),
+                key: None,
+            }),
+            JsonValue::Primitive(_) => self.finish(Some(value)),
+        }
+    }
+
+    fn finish(&mut self, value: Option<JsonValue>) {
+        match self.stack.last_mut() {
+            Some(ReplacerFrame::Array { result, .. }) => result.extend(value),
+            Some(ReplacerFrame::Object { result, key, .. }) => {
+                let key = key.take().expect("visited object child has its original key");
+                if let Some(value) = value {
+                    result.push((key, value));
+                }
+            }
+            None => self.result = value,
+        }
+        self.path.pop();
+    }
+}
+
+impl Drop for ReplacerWalk {
+    fn drop(&mut self) {
+        if let Some(value) = self.result.take() {
+            discard_value(value);
+        }
+        for frame in self.stack.drain(..) {
+            match frame {
+                ReplacerFrame::Array {
+                    remaining, result, ..
+                } => {
+                    for (_, value) in remaining {
+                        discard_value(value);
+                    }
+                    for value in result {
+                        discard_value(value);
+                    }
+                }
+                ReplacerFrame::Object {
+                    remaining, result, ..
+                } => {
+                    for (_, value) in remaining.chain(result) {
+                        discard_value(value);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +369,43 @@ mod tests {
         let root = JsonValue::Object(vec![("a".into(), n(1.0))]);
         let out = apply_replacer(&root, &replacer);
         assert_eq!(out, root);
+    }
+
+    #[test]
+    fn borrowed_root_fallback_keeps_original_numbers_visible_to_callbacks() {
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&observations);
+        let replacer: EncodeReplacer = Arc::new(move |key, value, path| {
+            if path.is_empty() {
+                let JsonValue::Object(entries) = value else {
+                    panic!("expected original root object");
+                };
+                assert!(matches!(entries[1].1, JsonValue::Primitive(
+                    StringOrNumberOrBoolOrNull::Number(value)) if value.is_nan()));
+                None
+            } else {
+                let JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(number)) = value
+                else {
+                    panic!("callback must see the original child number");
+                };
+                observed.lock().unwrap().push((key.to_string(), number.to_bits()));
+                Some(value.clone())
+            }
+        });
+        let value = JsonValue::Object(vec![("zero".into(), n(-0.0)), ("nan".into(), n(f64::NAN))]);
+        let result = try_apply_replacer(&value, &replacer).unwrap();
+        let observations = observations.lock().unwrap().clone();
+        assert_eq!(
+            observations,
+            [("zero".into(), (-0.0_f64).to_bits()), ("nan".into(), f64::NAN.to_bits())]
+        );
+        assert_eq!(
+            result,
+            JsonValue::Object(vec![
+                ("zero".into(), n(0.0)),
+                ("nan".into(), JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null)),
+            ])
+        );
     }
 
     #[test]

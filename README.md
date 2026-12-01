@@ -417,9 +417,10 @@ override also works with ordinary decoding, `--stats`, and `--expand-paths safe`
 Ordinary `--stats` reads and validates the complete input and materializes its value before
 writing output, preserving ordinary encoding and decoding behavior. Both input and output
 estimates are counted incrementally, without retaining a complete raw input or serialized
-output string. Input uses bounded buffers; the value tree and individual TOON lines still
-need to fit in memory. If parsing fails early, the remaining input is consumed so late read
-and UTF-8 errors retain their existing precedence. With `--stream --stats`, decoding retains
+output string. Input uses a bounded reader buffer plus scratch for the current JSON number;
+the value tree and individual TOON lines still need to fit in memory. If parsing fails early,
+the remaining input is consumed so late read and UTF-8 errors retain their existing precedence.
+With `--stream --stats`, decoding retains
 only the current line, its pending events, open-container state, and fixed-size counter state;
 an error stops streaming immediately. Estimates use the same Unicode-aware heuristic in both
 modes and reflect the selected JSON output indentation.
@@ -595,9 +596,18 @@ fn main() -> toon::error::Result<()> {
 
 With the `serde` feature, `write_toon_from_json(reader, options, writer)` converts in the other
 direction. It validates the complete JSON value before writing and retains that value to choose
-array layouts and lengths. It reads the source through a bounded buffer and writes one formatted
-TOON line at a time. Use `encode_json_reader` to consume those lines as an iterator. Both APIs
-accept one leading UTF-8 BOM. The writer leaves flushing and any final newline to the caller.
+array layouts and lengths. It reads the source through a bounded buffer, retains scratch for
+the current numeric token, and writes one formatted TOON line at a time. Use `encode_json_reader`
+to consume those lines as an iterator. Both APIs accept one leading UTF-8 BOM. The writer leaves
+flushing and any final newline to the caller.
+
+JSON text inputs use JavaScript's binary64 number model across library, reader, CLI, and
+WebAssembly encoding. Valid numbers that overflow, such as `1e400` and `-1e400`, normalize to
+`null`; underflow and negative zero normalize to `0`. Finite number text retains the existing
+round-trip parsing precision. Quoted strings and object keys are never rewritten. Malformed
+numeric syntax still fails. Reader diagnostics retain source byte positions after overflow
+normalization, and `--stats` counts the original input text. Ordinary valid string input uses the existing direct
+parser; only rejected string input is retried through the compatibility adapter.
 
 If you already have structural events, connect them directly to a JSON output writer:
 
@@ -626,12 +636,21 @@ collect their results. With `--features async-stream`, `AsyncEncodeStream` and
 same encoding and decoding engines as the synchronous APIs. Their inputs are synchronous
 values or line iterators; they do not turn blocking input reads into asynchronous I/O.
 
-Async encoding convenience functions convert input to `JsonValue` when called. Option and
-depth checks, normalization, any replacer, and output generation run when the returned future
-is polled, with cooperative scheduler handoffs during collection. Dropping it before its
-first poll safely discards converted input, including trees beyond the supported depth.
-Checked futures return preparation errors; the matching functions without `try_` panic on
-those errors when polled.
+Async encoding convenience functions convert input to `JsonValue` when called. Their futures
+yield during input validation, normalization, replacement traversal, disposal of replaced
+trees, and output collection. These preparation phases share a work budget so moving between
+phases does not restart an unbounded batch. Options are checked before normalization or any
+replacer callback, and the full initial input is validated before the root callback runs.
+
+For cooperative preparation without collecting output, await
+`AsyncEncodeStream::try_new_async(input, options)` or
+`AsyncEncodeEventStream::try_new_async(input, options)`, then consume the resulting stream.
+The synchronous `new` and `try_new` constructors still prepare input immediately. Dropping
+a preparation future stops later callbacks and safely discards its input and replacement
+trees iteratively, including unchecked trees beyond the supported depth. Checked futures
+return preparation errors; the matching functions without `try_` panic on those errors when
+polled. Custom input conversion, each user callback, and formatting an individual output
+line remain synchronous operations.
 
 For a nonblocking source implementing `asupersync::stream::Stream<Item = Result<String>>`,
 use `toon::decode::AsyncDecodeLineStream`. It waits for input readiness, emits each line's
