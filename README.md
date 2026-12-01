@@ -652,6 +652,39 @@ return preparation errors; the matching functions without `try_` panic on those 
 polled. Custom input conversion, each user callback, and formatting an individual output
 line remain synchronous operations.
 
+For an asynchronous row source with a known schema and count, use
+`toon::encode::AsyncEncodeRowStream`. It accepts
+`asupersync::stream::Stream<Item = Result<R>>` where `R: AsRef<[JsonPrimitive]>`, so rows can
+own their cells or borrow slices. It emits the header without polling the source, then
+formats one row at a time without building a `JsonValue` or collecting the rows.
+
+```rust
+use asupersync::stream::{Stream, StreamExt};
+use toon::encode::AsyncEncodeRowStream;
+use toon::error::Result;
+use toon::JsonPrimitive;
+
+async fn encode_rows<S>(rows: S, length: usize) -> Result<()>
+where
+    S: Stream<Item = Result<Vec<JsonPrimitive>>>,
+{
+    let mut lines = AsyncEncodeRowStream::try_new(&["id", "name"], length, rows, None)?;
+    while let Some(line) = lines.next().await {
+        println!("{}", line?);
+    }
+    Ok(())
+}
+```
+
+The row stream waits for source readiness and also yields between batches of immediately
+ready lines. Sources need not implement `Unpin`. Schema, options, quoting, and primitive
+normalization follow `write_toon_from_rows`; replacers are rejected because the schema and
+row count are explicit. Drain the stream to validate the final count: it polls once more
+after the declared last row to check for excess rows or a source error. Width, count, and
+source errors appear once, then the stream stays exhausted and releases its source.
+Dropping it also releases the source without further polling. Each item is one complete
+line without a newline; source polling and formatting one row remain synchronous.
+
 For a nonblocking source implementing `asupersync::stream::Stream<Item = Result<String>>`,
 use `toon::decode::AsyncDecodeLineStream`. It waits for input readiness, emits each line's
 events before polling for another line, and supports sources that do not implement `Unpin`.

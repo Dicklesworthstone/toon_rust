@@ -11,8 +11,8 @@ pub mod async_encode;
 
 #[cfg(feature = "async-stream")]
 pub use async_encode::{
-    AsyncEncodeEventStream, AsyncEncodeStream, encode_async, encode_events_async,
-    encode_lines_async,
+    AsyncEncodeEventStream, AsyncEncodeRowStream, AsyncEncodeStream, encode_async,
+    encode_events_async, encode_lines_async,
 };
 
 use crate::encode::normalize::{discard_value, try_normalize_json_value};
@@ -244,17 +244,8 @@ where
         }
         let indent = self.indent;
         let delimiter = self.delimiter;
-        self.rows.next_with(|values| {
-            let mut line = String::new();
-            line.extend(std::iter::repeat_n(' ', indent));
-            for (column, value) in values.iter().enumerate() {
-                if column > 0 {
-                    line.push(delimiter);
-                }
-                line.push_str(&primitives::encode_primitive(value, delimiter));
-            }
-            Ok(line)
-        })
+        self.rows
+            .next_with(|values| Ok(format_row_line(values, indent, delimiter)))
     }
 }
 
@@ -263,6 +254,18 @@ where
     I: Iterator<Item = Result<R>>,
     R: AsRef<[crate::JsonPrimitive]>,
 {
+}
+
+fn format_row_line(values: &[crate::JsonPrimitive], indent: usize, delimiter: char) -> String {
+    let mut line = String::new();
+    line.extend(std::iter::repeat_n(' ', indent));
+    for (column, value) in values.iter().enumerate() {
+        if column > 0 {
+            line.push(delimiter);
+        }
+        line.push_str(&primitives::encode_primitive(value, delimiter));
+    }
+    line
 }
 
 struct RowEncoding {
@@ -320,23 +323,16 @@ fn prepare_row_encoding<S: AsRef<str>>(
     })
 }
 
-/// Share count, width, EOF, and error handling without copying or revisiting a row.
 struct ValidatedRows<I: Iterator> {
     source: I,
-    columns: usize,
-    length: usize,
-    emitted: usize,
-    finished: bool,
+    validation: RowValidation,
 }
 
 impl<I: Iterator> ValidatedRows<I> {
     const fn new(source: I, columns: usize, length: usize) -> Self {
         Self {
             source,
-            columns,
-            length,
-            emitted: 0,
-            finished: false,
+            validation: RowValidation::new(columns, length),
         }
     }
 
@@ -348,12 +344,45 @@ impl<I: Iterator> ValidatedRows<I> {
         I: Iterator<Item = Result<R>>,
         R: AsRef<[crate::JsonPrimitive]>,
     {
+        if self.validation.finished {
+            return None;
+        }
+        self.validation.accept_with(self.source.next(), consume)
+    }
+}
+
+/// Share count, width, EOF, and error handling across sync and async row sources.
+struct RowValidation {
+    columns: usize,
+    length: usize,
+    emitted: usize,
+    finished: bool,
+}
+
+impl RowValidation {
+    const fn new(columns: usize, length: usize) -> Self {
+        Self {
+            columns,
+            length,
+            emitted: 0,
+            finished: false,
+        }
+    }
+
+    fn accept_with<R, T>(
+        &mut self,
+        row: Option<Result<R>>,
+        consume: impl FnOnce(&[crate::JsonPrimitive]) -> Result<T>,
+    ) -> Option<Result<T>>
+    where
+        R: AsRef<[crate::JsonPrimitive]>,
+    {
         use crate::error::ToonError;
 
         if self.finished {
             return None;
         }
-        let Some(row) = self.source.next() else {
+        let Some(row) = row else {
             self.finished = true;
             return (self.emitted != self.length).then(|| {
                 Err(ToonError::message(format!(
