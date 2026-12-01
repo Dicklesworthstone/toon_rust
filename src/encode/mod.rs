@@ -153,11 +153,133 @@ where
     S: AsRef<str>,
     R: AsRef<[crate::JsonPrimitive]>,
 {
-    use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH;
-    use crate::encode::primitives::{encode_key, encode_primitive, format_header};
-    use crate::error::ToonError;
+    use crate::encode::primitives::encode_primitive;
 
     const SPACES: [u8; 64] = [b' '; 64];
+
+    let prepared = prepare_row_encoding(fields, length, options)?;
+    writer.write_all(prepared.header.as_bytes())?;
+    let delimiter = prepared.delimiter.to_string();
+    let mut rows = ValidatedRows::new(rows.into_iter(), prepared.columns, length);
+    while let Some(result) = rows.next_with(|values| {
+        writer.write_all(b"\n")?;
+        for _ in 0..prepared.indent / SPACES.len() {
+            writer.write_all(&SPACES)?;
+        }
+        let remainder = prepared.indent % SPACES.len();
+        if remainder > 0 {
+            writer.write_all(&SPACES[..remainder])?;
+        }
+        for (column, value) in values.iter().enumerate() {
+            if column > 0 {
+                writer.write_all(delimiter.as_bytes())?;
+            }
+            writer.write_all(encode_primitive(value, prepared.delimiter).as_bytes())?;
+        }
+        Ok(())
+    }) {
+        result?;
+    }
+    Ok(())
+}
+
+/// A lazy, fallible iterator of root-table TOON lines, without newline separators.
+///
+/// Construct this with [`try_encode_rows_lines`]. The first call returns the prepared
+/// header without polling the row source. Later calls format at most one source row.
+/// Dropping the iterator stops requesting rows; errors appear once and exhaust it.
+///
+/// Drain the iterator to validate the full document, including its declared length and
+/// terminal source errors. This iterator builds one complete formatted line at a time.
+/// Use [`write_toon_from_rows`] to write each cell directly without that line buffer.
+pub struct EncodeRowLines<I: Iterator> {
+    rows: ValidatedRows<I>,
+    header: Option<String>,
+    indent: usize,
+    delimiter: char,
+}
+
+/// Prepare a lazy root-table line encoder from an explicit schema and fallible rows.
+///
+/// Schema, options, and normalization follow [`write_toon_from_rows`]. Construction
+/// validates the schema and options before converting the source into an iterator, and
+/// does not request any rows. Field names are captured in the header, so the caller may
+/// release the schema immediately. Row slices are borrowed only while formatting them.
+///
+/// # Errors
+///
+/// Returns an error for invalid options, a replacer, an empty or duplicate schema, or an
+/// excessive declared length. Row widths, actual counts, and source errors are checked
+/// during iteration. Those errors are yielded once, after which the iterator stays empty.
+pub fn try_encode_rows_lines<S, R, I>(
+    fields: &[S],
+    length: usize,
+    rows: I,
+    options: Option<EncodeOptions>,
+) -> Result<EncodeRowLines<I::IntoIter>>
+where
+    S: AsRef<str>,
+    R: AsRef<[crate::JsonPrimitive]>,
+    I: IntoIterator<Item = Result<R>>,
+{
+    let prepared = prepare_row_encoding(fields, length, options)?;
+    Ok(EncodeRowLines {
+        rows: ValidatedRows::new(rows.into_iter(), prepared.columns, length),
+        header: Some(prepared.header),
+        indent: prepared.indent,
+        delimiter: prepared.delimiter,
+    })
+}
+
+impl<I, R> Iterator for EncodeRowLines<I>
+where
+    I: Iterator<Item = Result<R>>,
+    R: AsRef<[crate::JsonPrimitive]>,
+{
+    type Item = Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(header) = self.header.take() {
+            return Some(Ok(header));
+        }
+        let indent = self.indent;
+        let delimiter = self.delimiter;
+        self.rows.next_with(|values| {
+            let mut line = String::new();
+            line.extend(std::iter::repeat_n(' ', indent));
+            for (column, value) in values.iter().enumerate() {
+                if column > 0 {
+                    line.push(delimiter);
+                }
+                line.push_str(&primitives::encode_primitive(value, delimiter));
+            }
+            Ok(line)
+        })
+    }
+}
+
+impl<I, R> FusedIterator for EncodeRowLines<I>
+where
+    I: Iterator<Item = Result<R>>,
+    R: AsRef<[crate::JsonPrimitive]>,
+{
+}
+
+struct RowEncoding {
+    header: String,
+    columns: usize,
+    indent: usize,
+    delimiter: char,
+}
+
+fn prepare_row_encoding<S: AsRef<str>>(
+    fields: &[S],
+    length: usize,
+    options: Option<EncodeOptions>,
+) -> Result<RowEncoding> {
+    use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH;
+    use crate::encode::primitives::{encode_key, format_header};
+    use crate::error::ToonError;
 
     let resolved = try_resolve_encode_options(options)?;
     if resolved.replacer.is_some() {
@@ -175,66 +297,97 @@ where
             "Tabular encoding requires at least one field",
         ));
     }
-    let mut names = std::collections::HashSet::with_capacity(fields.len());
-    for field in fields {
-        if !names.insert(field.as_ref()) {
-            return Err(ToonError::message(format!(
-                "Duplicate tabular field {:?}",
-                field.as_ref()
-            )));
+    // Capture each user-defined conversion once, then validate and encode that same name.
+    let names: Vec<&str> = fields.iter().map(AsRef::as_ref).collect();
+    let mut unique = std::collections::HashSet::with_capacity(names.len());
+    for &name in &names {
+        if !unique.insert(name) {
+            return Err(ToonError::message(format!("Duplicate tabular field {name:?}")));
         }
     }
-    let encoded_fields: Vec<String> = fields
-        .iter()
-        .map(|field| encode_key(field.as_ref()))
-        .collect();
+    let encoded_fields: Vec<String> = names.iter().map(|name| encode_key(name)).collect();
     let header = format_header(
         length,
         None,
         (length > 0).then_some(encoded_fields.as_slice()),
         resolved.delimiter,
     );
-    writer.write_all(header.as_bytes())?;
-    let delimiter = resolved.delimiter.to_string();
-    let mut rows = rows.into_iter();
-    for index in 0..length {
-        let Some(row) = rows.next() else {
-            return Err(ToonError::message(format!(
-                "Expected {length} tabular rows, but got {index}"
-            )));
+    Ok(RowEncoding {
+        header,
+        columns: fields.len(),
+        indent: resolved.indent,
+        delimiter: resolved.delimiter,
+    })
+}
+
+/// Share count, width, EOF, and error handling without copying or revisiting a row.
+struct ValidatedRows<I: Iterator> {
+    source: I,
+    columns: usize,
+    length: usize,
+    emitted: usize,
+    finished: bool,
+}
+
+impl<I: Iterator> ValidatedRows<I> {
+    const fn new(source: I, columns: usize, length: usize) -> Self {
+        Self {
+            source,
+            columns,
+            length,
+            emitted: 0,
+            finished: false,
+        }
+    }
+
+    fn next_with<R, T>(
+        &mut self,
+        consume: impl FnOnce(&[crate::JsonPrimitive]) -> Result<T>,
+    ) -> Option<Result<T>>
+    where
+        I: Iterator<Item = Result<R>>,
+        R: AsRef<[crate::JsonPrimitive]>,
+    {
+        use crate::error::ToonError;
+
+        if self.finished {
+            return None;
+        }
+        let Some(row) = self.source.next() else {
+            self.finished = true;
+            return (self.emitted != self.length).then(|| {
+                Err(ToonError::message(format!(
+                    "Expected {} tabular rows, but got {}",
+                    self.length, self.emitted
+                )))
+            });
         };
-        let row = row?;
-        let values = row.as_ref();
-        if values.len() != fields.len() {
-            return Err(ToonError::message(format!(
-                "Tabular row {} has {} values; expected {}",
-                index + 1,
-                values.len(),
-                fields.len()
-            )));
-        }
-        writer.write_all(b"\n")?;
-        for _ in 0..resolved.indent / SPACES.len() {
-            writer.write_all(&SPACES)?;
-        }
-        let remainder = resolved.indent % SPACES.len();
-        if remainder > 0 {
-            writer.write_all(&SPACES[..remainder])?;
-        }
-        for (column, value) in values.iter().enumerate() {
-            if column > 0 {
-                writer.write_all(delimiter.as_bytes())?;
+        let result = row.and_then(|row| {
+            if self.emitted == self.length {
+                return Err(ToonError::message(format!(
+                    "Expected {} tabular rows, but found more",
+                    self.length
+                )));
             }
-            writer.write_all(encode_primitive(value, resolved.delimiter).as_bytes())?;
+            // AsRef may be stateful. Validate and consume exactly the same borrowed view.
+            let values = row.as_ref();
+            if values.len() != self.columns {
+                return Err(ToonError::message(format!(
+                    "Tabular row {} has {} values; expected {}",
+                    self.emitted + 1,
+                    values.len(),
+                    self.columns
+                )));
+            }
+            consume(values)
+        });
+        if result.is_ok() {
+            self.emitted += 1;
+        } else {
+            self.finished = true;
         }
+        Some(result)
     }
-    if let Some(row) = rows.next() {
-        row?;
-        return Err(ToonError::message(format!(
-            "Expected {length} tabular rows, but found more"
-        )));
-    }
-    Ok(())
 }
 
 /// Encode the normalized, replaced JSON input into structural events.
@@ -1467,6 +1620,347 @@ mod tests {
             );
             assert_eq!(polls, usize::from(limit >= header.len()));
             assert_eq!(writer.output, first_row.as_bytes()[..limit]);
+        }
+    }
+
+    struct UnusedRowConversion;
+
+    impl IntoIterator for UnusedRowConversion {
+        type Item = Result<[JsonPrimitive; 1]>;
+        type IntoIter = std::iter::Empty<Self::Item>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            panic!("the row source must not be converted");
+        }
+    }
+
+    #[test]
+    fn row_writer_header_failure_does_not_convert_the_source() {
+        struct HeaderFailure;
+        impl std::io::Write for HeaderFailure {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other(RowWriterFailure(21)))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("flushing belongs to the caller");
+            }
+        }
+
+        let error =
+            write_toon_from_rows(&["ok"], 1, UnusedRowConversion, None, &mut HeaderFailure)
+                .unwrap_err();
+        let crate::error::ToonError::Io { source, .. } = error else {
+            panic!("expected the original header-write error");
+        };
+        assert_eq!(
+            source
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<RowWriterFailure>()
+                .unwrap()
+                .0,
+            21,
+        );
+    }
+
+    #[test]
+    fn row_line_configuration_errors_precede_source_conversion() {
+        for (fields, options) in [
+            (Vec::<&str>::new(), None),
+            (vec!["id", "id"], None),
+            (
+                vec!["id"],
+                Some(EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                }),
+            ),
+            (
+                vec!["id"],
+                Some(EncodeOptions {
+                    replacer: Some(Arc::new(|_, _, _| {
+                        panic!("unsupported replacer must not run")
+                    })),
+                    ..Default::default()
+                }),
+            ),
+        ] {
+            assert!(try_encode_rows_lines(&fields, 1, UnusedRowConversion, options).is_err());
+        }
+    }
+
+    #[test]
+    fn row_lines_capture_schema_and_stop_source_polling_when_dropped() {
+        use std::cell::Cell;
+
+        struct Rows<'a> {
+            polls: &'a Cell<usize>,
+            dropped: &'a Cell<bool>,
+        }
+        impl Iterator for Rows<'_> {
+            type Item = Result<[JsonPrimitive; 1]>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                self.polls.set(self.polls.get() + 1);
+                Some(Ok([JsonPrimitive::Bool(true)]))
+            }
+        }
+        impl Drop for Rows<'_> {
+            fn drop(&mut self) {
+                self.dropped.set(true);
+            }
+        }
+
+        for consumed in [0, 2] {
+            let polls = Cell::new(0);
+            let dropped = Cell::new(false);
+            let fields = ["ok".to_string()];
+            let rows = Rows {
+                polls: &polls,
+                dropped: &dropped,
+            };
+            let mut lines = try_encode_rows_lines(&fields, 4, rows, None).unwrap();
+            drop(fields);
+            assert_eq!(polls.get(), 0);
+            assert_eq!(lines.next().unwrap().unwrap(), "[4]{ok}:");
+            assert_eq!(polls.get(), 0);
+            for index in 0..consumed {
+                assert_eq!(lines.next().unwrap().unwrap(), "  true");
+                assert_eq!(polls.get(), index + 1);
+            }
+            drop(lines);
+            assert!(dropped.get());
+            assert_eq!(polls.get(), consumed);
+        }
+    }
+
+    #[test]
+    fn row_lines_fuse_completion_and_every_late_failure() {
+        use std::cell::Cell;
+
+        fn assert_fused<I: FusedIterator>(_: &I) {}
+
+        for (kind, length, expected) in [
+            ("complete", 1, None),
+            ("short", 2, Some("Expected 2 tabular rows, but got 1")),
+            ("width", 2, Some("Tabular row 2 has 0 values; expected 1")),
+            (
+                "excess",
+                1,
+                Some("Expected 1 tabular rows, but found more"),
+            ),
+            (
+                "source",
+                2,
+                Some("read row: row writer failure 11"),
+            ),
+            (
+                "late source",
+                1,
+                Some("read row: row writer failure 11"),
+            ),
+        ] {
+            let polls = Cell::new(0);
+            let rows = std::iter::from_fn(|| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 2 {
+                    return match kind {
+                        "complete" | "short" => None,
+                        "width" | "excess" => Some(Ok(Vec::new())),
+                        _ => Some(Err(crate::error::ToonError::io(
+                            "read row",
+                            None,
+                            std::io::Error::other(RowWriterFailure(11)),
+                        ))),
+                    };
+                }
+                // This deliberately non-fused source would resume if polled again.
+                Some(Ok(vec![JsonPrimitive::Bool(true)]))
+            });
+            let mut lines = try_encode_rows_lines(&["ok"], length, rows, None).unwrap();
+            assert_fused(&lines);
+            assert_eq!(lines.next().unwrap().unwrap(), format!("[{length}]{{ok}}:"));
+            assert_eq!(polls.get(), 0);
+            assert_eq!(lines.next().unwrap().unwrap(), "  true");
+            assert_eq!(polls.get(), 1);
+            let terminal = lines.next();
+            if let Some(message) = expected {
+                let error = terminal.unwrap().unwrap_err();
+                assert_eq!(error.to_string(), message);
+                if kind.contains("source") {
+                    let crate::error::ToonError::Io { source, .. } = error else {
+                        panic!("expected original row-source error");
+                    };
+                    assert_eq!(
+                        source
+                            .get_ref()
+                            .unwrap()
+                            .downcast_ref::<RowWriterFailure>()
+                            .unwrap()
+                            .0,
+                        11,
+                    );
+                }
+            } else {
+                assert!(terminal.is_none());
+            }
+            for _ in 0..3 {
+                assert!(lines.next().is_none());
+            }
+            assert_eq!(polls.get(), 2);
+        }
+    }
+
+    #[test]
+    fn row_lines_match_direct_writes_and_compose_with_streaming_decode() {
+        let fields = ["id", "name"];
+        let rows = [
+            [
+                JsonPrimitive::Number(1.0),
+                JsonPrimitive::String("a|b\tc,\n".into()),
+            ],
+            [
+                JsonPrimitive::Number(-0.0),
+                JsonPrimitive::String(String::new()),
+            ],
+        ];
+        for delimiter in [',', '\t', '|'] {
+            for indent in [1, 65] {
+                for length in [0, rows.len()] {
+                    let options = EncodeOptions {
+                        delimiter: Some(delimiter),
+                        indent: Some(indent),
+                        ..Default::default()
+                    };
+                    let lines = try_encode_rows_lines(
+                        &fields,
+                        length,
+                        rows[..length].iter().map(|row| Ok(&row[..])),
+                        Some(options.clone()),
+                    )
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                    let mut written = Vec::new();
+                    write_toon_from_rows(
+                        &fields,
+                        length,
+                        rows[..length].iter().map(|row| Ok(&row[..])),
+                        Some(options.clone()),
+                        &mut written,
+                    )
+                    .unwrap();
+                    assert_eq!(written, lines.join("\n").as_bytes());
+
+                    let lines = try_encode_rows_lines(
+                        &fields,
+                        length,
+                        rows[..length].iter().map(|row| Ok(&row[..])),
+                        Some(options),
+                    )
+                    .unwrap();
+                    let events = crate::decode_stream_from_lines(
+                        lines,
+                        Some(crate::options::DecodeStreamOptions {
+                            indent: Some(indent),
+                            strict: Some(true),
+                        }),
+                    );
+                    let node = crate::decode::event_builder::build_node_from_fallible_events(
+                        events, true,
+                    )
+                    .unwrap();
+                    let expected = JsonValue::Array(
+                        rows[..length]
+                            .iter()
+                            .map(|row| {
+                                JsonValue::Object(
+                                    fields
+                                        .iter()
+                                        .zip(row)
+                                        .map(|(key, value)| {
+                                            (
+                                                (*key).to_string(),
+                                                JsonValue::Primitive(value.clone()),
+                                            )
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    );
+                    assert_eq!(crate::decode::event_builder::node_to_json(node), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_encoders_use_each_schema_and_row_view_exactly_once() {
+        use std::cell::Cell;
+
+        struct Name {
+            value: &'static str,
+            calls: Cell<usize>,
+        }
+        impl AsRef<str> for Name {
+            fn as_ref(&self) -> &str {
+                let previous = self.calls.get();
+                self.calls.set(previous + 1);
+                if previous == 0 {
+                    self.value
+                } else {
+                    "changed"
+                }
+            }
+        }
+
+        struct Row<'a> {
+            calls: &'a Cell<usize>,
+            original: [JsonPrimitive; 2],
+            changed: [JsonPrimitive; 1],
+        }
+        impl AsRef<[JsonPrimitive]> for Row<'_> {
+            fn as_ref(&self) -> &[JsonPrimitive] {
+                let previous = self.calls.get();
+                self.calls.set(previous + 1);
+                if previous == 0 {
+                    &self.original
+                } else {
+                    &self.changed
+                }
+            }
+        }
+
+        for line_mode in [false, true] {
+            let fields = ["first", "second"].map(|value| Name {
+                value,
+                calls: Cell::new(0),
+            });
+            let row_calls = Cell::new(0);
+            let rows = [Ok(Row {
+                calls: &row_calls,
+                original: [JsonPrimitive::Bool(true), JsonPrimitive::Bool(false)],
+                changed: [JsonPrimitive::Null],
+            })];
+            let output = if line_mode {
+                try_encode_rows_lines(&fields, 1, rows, None)
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap()
+                    .join("\n")
+                    .into_bytes()
+            } else {
+                let mut output = Vec::new();
+                write_toon_from_rows(&fields, 1, rows, None, &mut output).unwrap();
+                output
+            };
+            assert_eq!(output, b"[1]{first,second}:\n  true,false");
+            assert_eq!(row_calls.get(), 1);
+            for field in fields {
+                assert_eq!(field.calls.get(), 1);
+            }
         }
     }
 }

@@ -564,6 +564,35 @@ validate the count, stops requesting rows after any error, and leaves flushing a
 newline to the caller. A late source, shape, count, or output error can leave a partial TOON
 document in the destination.
 
+For caller-controlled consumption, `try_encode_rows_lines` returns an `EncodeRowLines`
+iterator of fallible TOON lines without trailing newlines. The first call yields the header
+without requesting a row; each later call validates and formats one row. Dropping the
+iterator stops source polling. Drain it completely to validate the declared count and catch
+late source errors. EOF and errors permanently exhaust the iterator, even if its source
+would otherwise resume.
+
+The line iterator builds one complete formatted row at a time. The direct writer above keeps
+its smaller, one-cell formatting buffer. Both APIs share schema, option, width, and count
+validation. Fallible lines compose directly with the streaming decoder:
+
+```rust
+use toon::{
+    JsonPrimitive, decode_stream_from_lines, try_encode_rows_lines, write_json_from_events,
+};
+
+fn main() -> toon::error::Result<()> {
+    let rows = [
+        Ok([JsonPrimitive::Bool(true)]),
+        Ok([JsonPrimitive::Bool(false)]),
+    ];
+    let lines = try_encode_rows_lines(&["active"], 2, rows, None)?;
+    let mut output = Vec::new();
+    write_json_from_events(decode_stream_from_lines(lines, None), 0, &mut output)?;
+    assert_eq!(output, br#"[{"active":true},{"active":false}]"#);
+    Ok(())
+}
+```
+
 With the `serde` feature, `write_toon_from_json(reader, options, writer)` converts in the other
 direction. It validates the complete JSON value before writing and retains that value to choose
 array layouts and lengths. It reads the source through a bounded buffer and writes one formatted
