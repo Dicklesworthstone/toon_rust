@@ -27,6 +27,7 @@
 //! }
 //! ```
 
+use crate::encode::encoders::EncodeStep;
 use crate::encode::normalize::{DiscardValue, NormalizationSteps, discard_value};
 use crate::encode::replacer::{ReplacerStep, ReplacerWalk};
 use crate::encode::{
@@ -179,8 +180,9 @@ async fn prepare_input_async(
 /// Async stream that yields TOON output lines from a JSON value.
 ///
 /// This stream processes JSON input and yields TOON lines as they are
-/// encoded. Dropping the stream stops further encoding; delivery yields
-/// cooperatively between batches through asupersync's stream interface.
+/// encoded. Array-layout checks, folding indexes, metadata retirement, and line
+/// delivery share a cooperative work budget through asupersync's stream interface.
+/// Dropping the stream stops further encoding.
 pub struct AsyncEncodeStream {
     /// Unconsumed input and incremental encoder state.
     lines: EncodeLines,
@@ -264,17 +266,21 @@ impl Stream for AsyncEncodeStream {
     type Item = String;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.since_yield == ITEMS_PER_YIELD && !self.lines.is_empty() {
-            self.since_yield = 0;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        if let Some(line) = self.lines.next() {
-            self.index += 1;
-            self.since_yield += 1;
-            Poll::Ready(Some(line))
-        } else {
-            Poll::Ready(None)
+        loop {
+            if self.since_yield == ITEMS_PER_YIELD && self.lines.has_pending_work() {
+                self.since_yield = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            match self.lines.step() {
+                EncodeStep::Continue => self.since_yield += 1,
+                EncodeStep::Line(line) => {
+                    self.index += 1;
+                    self.since_yield += 1;
+                    return Poll::Ready(Some(line));
+                }
+                EncodeStep::Done => return Poll::Ready(None),
+            }
         }
     }
 }
@@ -1069,6 +1075,183 @@ mod tests {
         assert_eq!(
             Pin::new(&mut stream).poll_next(&mut context),
             Poll::Ready(None)
+        );
+    }
+
+    fn assert_layout_handoff(value: JsonValue, expected: &[String], immediate_lines: usize) {
+        let mut stream = AsyncEncodeStream::new(value, None);
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        let mut output = Vec::new();
+        for expected_line in expected.iter().take(immediate_lines) {
+            let Poll::Ready(Some(line)) = Pin::new(&mut stream).poll_next(&mut context) else {
+                panic!("short outer layout should produce its header immediately");
+            };
+            assert_eq!(&line, expected_line);
+            output.push(line);
+        }
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(stream.index, immediate_lines);
+        assert_eq!(
+            stream.len(),
+            expected.len(),
+            "counting a clone preserves progress"
+        );
+        let mut yields = 1;
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Ready(Some(line)) => output.push(line),
+                Poll::Ready(None) => break,
+                Poll::Pending => {
+                    yields += 1;
+                    assert_eq!(counter.0.load(Ordering::Relaxed), yields);
+                }
+            }
+        }
+        assert_eq!(output.as_slice(), expected);
+        assert_eq!(stream.len(), expected.len());
+        for _ in 0..2 {
+            assert_eq!(
+                Pin::new(&mut stream).poll_next(&mut context),
+                Poll::Ready(None)
+            );
+        }
+        assert_eq!(counter.0.load(Ordering::Relaxed), yields);
+    }
+
+    #[test]
+    fn async_table_layout_yields_at_every_array_entry_point() {
+        let width = 130_i64;
+        let table = JsonValue::Array(vec![
+            JsonValue::Object(
+                (0..width)
+                    .map(|column| (format!("k{column}"), JsonValue::from(column)))
+                    .collect(),
+            ),
+            JsonValue::Object(
+                (0..width)
+                    .rev()
+                    .map(|column| (format!("k{column}"), JsonValue::from(width + column)))
+                    .collect(),
+            ),
+        ]);
+        let fields = (0..width)
+            .map(|column| format!("k{column}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let first = (0..width)
+            .map(|column| column.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let second = (width..2 * width)
+            .map(|column| column.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_layout_handoff(
+            table.clone(),
+            &[
+                format!("[2]{{{fields}}}:"),
+                format!("  {first}"),
+                format!("  {second}"),
+            ],
+            0,
+        );
+        assert_layout_handoff(
+            JsonValue::Object(vec![("rows".into(), table.clone())]),
+            &[
+                format!("rows[2]{{{fields}}}:"),
+                format!("  {first}"),
+                format!("  {second}"),
+            ],
+            0,
+        );
+        assert_layout_handoff(
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                ("rows".into(), table),
+                ("tail".into(), JsonValue::from(true)),
+            ])]),
+            &[
+                "[1]:".into(),
+                format!("  - rows[2]{{{fields}}}:"),
+                format!("      {first}"),
+                format!("      {second}"),
+                "    tail: true".into(),
+            ],
+            1,
+        );
+    }
+
+    #[test]
+    fn async_inline_layout_yields_before_its_single_output_line() {
+        let values = (0_i64..256).map(JsonValue::from).collect();
+        let body = (0..256)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_layout_handoff(JsonValue::Array(values), &[format!("[256]: {body}")], 0);
+    }
+
+    #[test]
+    fn async_folding_index_build_and_retirement_yield() {
+        let length = 130_i64;
+        let value = JsonValue::Object(
+            (0..length)
+                .map(|index| (format!("key_{index}"), JsonValue::from(index)))
+                .collect(),
+        );
+        let expected: Vec<_> = (0..length)
+            .map(|index| format!("key_{index}: {index}"))
+            .collect();
+        let mut stream = AsyncEncodeStream::new(
+            value,
+            Some(EncodeOptions {
+                key_folding: Some(crate::options::KeyFoldingMode::Safe),
+                ..Default::default()
+            }),
+        );
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(stream.index, 0);
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        let mut output = Vec::new();
+        while output.len() < expected.len() {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Ready(Some(line)) => output.push(line),
+                Poll::Pending => {}
+                Poll::Ready(None) => panic!("folding index must preserve every field"),
+            }
+        }
+        assert_eq!(output, expected);
+        assert!(stream.lines.is_empty(), "no output lines remain");
+        assert!(
+            stream.lines.has_pending_work(),
+            "index retirement is still pending"
+        );
+        let before_retirement = counter.0.load(Ordering::Relaxed);
+        let mut retirement_yields = 0;
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut context) {
+                Poll::Ready(None) => break,
+                Poll::Pending => retirement_yields += 1,
+                Poll::Ready(Some(_)) => panic!("metadata retirement must not emit output"),
+            }
+        }
+        assert!(retirement_yields > 0, "wide index retirement must cooperate");
+        assert_eq!(
+            counter.0.load(Ordering::Relaxed),
+            before_retirement + retirement_yields
+        );
+        assert_eq!(
+            Pin::new(&mut stream).poll_next(&mut context),
+            Poll::Ready(None)
+        );
+        assert_eq!(
+            counter.0.load(Ordering::Relaxed),
+            before_retirement + retirement_yields
         );
     }
 

@@ -652,6 +652,16 @@ return preparation errors; the matching functions without `try_` panic on those 
 polled. Custom input conversion, each user callback, and formatting an individual output
 line remain synchronous operations.
 
+Output traversal also cooperates before a line is available. `AsyncEncodeStream` yields
+while checking primitive-array eligibility, validating tabular schemas and row cells,
+building safe-folding key indexes, and retiring those indexes and table metadata. These
+steps and emitted lines share a 64-step budget. The synchronous iterator drains the same
+layout state, preserving primitive, tabular, and list representations, first-row column
+order, and safe-folding collision checks. A table still requires complete eligibility
+checking before its header can be emitted. Individual keys, allocation operations, output
+line formatting, and cancellation cleanup remain synchronous; the budget bounds traversal
+units rather than elapsed time.
+
 For an asynchronous row source with a known schema and count, use
 `toon::encode::AsyncEncodeRowStream`. It accepts
 `asupersync::stream::Stream<Item = Result<R>>` where `R: AsRef<[JsonPrimitive]>`, so rows can

@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::iter::FusedIterator;
 use std::sync::Arc;
 
 use crate::encode::folding::try_fold_key_chain_with_siblings;
-use crate::encode::normalize::{is_array_of_primitives, is_json_primitive, validate_nesting_depth};
+use crate::encode::normalize::{is_json_primitive, validate_nesting_depth};
 use crate::encode::primitives::{encode_key, encode_primitive, format_header};
 use crate::options::{KeyFoldingMode, ResolvedEncodeOptions};
 use crate::shared::constants::{DOT, LIST_ITEM_MARKER, LIST_ITEM_PREFIX};
@@ -33,31 +33,175 @@ pub struct EncodeLines {
     stack: Vec<EncodeFrame>,
 }
 
+/// One traversal or layout-inspection unit shared by synchronous and async drivers.
+pub(crate) enum EncodeStep {
+    Continue,
+    Line(String),
+    Done,
+}
+
 #[derive(Clone)]
 enum EncodeFrame {
     Root(JsonValue),
+    ObjectKeys(ObjectPreparation),
     Object {
         entries: std::vec::IntoIter<(String, JsonValue)>,
         context: ObjectContext,
+        first_list_item_depth: Option<usize>,
     },
+    ArrayLayout(ArrayLayout),
     List {
         items: std::vec::IntoIter<JsonValue>,
         depth: usize,
     },
     Tabular {
         rows: std::vec::IntoIter<JsonValue>,
-        header: Arc<[String]>,
+        header: Arc<Vec<String>>,
         depth: usize,
     },
+    RetireKeys(KeyIndex),
+    RetireStrings(Vec<String>),
+}
+
+/// Keep a removal order alongside the lookup so teardown can also advance one key
+/// at a time. Owned indexes remain independently cloneable during preparation.
+#[derive(Clone, Default)]
+struct KeyIndex {
+    lookup: HashSet<String>,
+    keys: Vec<String>,
+}
+
+impl KeyIndex {
+    fn insert(&mut self, key: &str) {
+        if self.lookup.insert(key.to_string()) {
+            self.keys.push(key.to_string());
+        }
+    }
+
+    fn retire_one(&mut self) -> bool {
+        if let Some(key) = self.keys.pop() {
+            self.lookup.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Clone)]
 struct ObjectContext {
     depth: usize,
-    siblings: Arc<HashSet<String>>,
-    root_literal_keys: Option<Arc<HashSet<String>>>,
+    siblings: Arc<KeyIndex>,
+    root_literal_keys: Option<Arc<KeyIndex>>,
     path_prefix: Option<String>,
     flatten_depth: usize,
+}
+
+#[derive(Clone)]
+struct ObjectPreparation {
+    entries: JsonObject,
+    context: ObjectContext,
+    next: usize,
+    siblings: KeyIndex,
+    root_literal_keys: Option<KeyIndex>,
+    first_list_item_depth: Option<usize>,
+}
+
+#[derive(Clone)]
+struct ArrayLayout {
+    items: JsonArray,
+    key: Option<String>,
+    depth: usize,
+    list_item: bool,
+    child_depth: usize,
+    allow_tabular: bool,
+    scan: ArrayScan,
+}
+
+#[derive(Clone)]
+enum ArrayScan {
+    Start,
+    Primitives(usize),
+    Tabular {
+        row: usize,
+        column: usize,
+        header: Vec<String>,
+        // The value records the last row in which this key was encountered.
+        // Equal widths and one visit per schema key establish full row coverage.
+        seen: HashMap<String, usize>,
+    },
+    Retire {
+        header: Vec<String>,
+        seen: HashMap<String, usize>,
+        next: usize,
+        tabular: bool,
+    },
+}
+
+fn inspect_tabular_cell(
+    items: &JsonArray,
+    row: usize,
+    column: usize,
+    mut header: Vec<String>,
+    mut seen: HashMap<String, usize>,
+) -> ArrayScan {
+    if row == items.len() {
+        return ArrayScan::Retire {
+            header,
+            seen,
+            next: 0,
+            tabular: true,
+        };
+    }
+    let mut next_row = row;
+    let mut next_column = column;
+    let eligible = if let JsonValue::Object(entries) = &items[row]
+        && (row == 0 || entries.len() == header.len())
+    {
+        if let Some((key, value)) = entries.get(column) {
+            if !is_json_primitive(value) {
+                false
+            } else if row == 0 {
+                if let Entry::Vacant(entry) = seen.entry(key.clone()) {
+                    entry.insert(0);
+                    header.push(key.clone());
+                    next_column += 1;
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(previous_row) = seen.get_mut(key)
+                && *previous_row != row
+            {
+                *previous_row = row;
+                next_column += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            next_row += 1;
+            next_column = 0;
+            true
+        }
+    } else {
+        false
+    };
+    if eligible {
+        ArrayScan::Tabular {
+            row: next_row,
+            column: next_column,
+            header,
+            seen,
+        }
+    } else {
+        ArrayScan::Retire {
+            header,
+            seen,
+            next: 0,
+            tabular: false,
+        }
+    }
 }
 
 impl EncodeLines {
@@ -94,55 +238,102 @@ impl EncodeLines {
         self.stack.iter().all(|frame| match frame {
             EncodeFrame::Root(JsonValue::Object(entries)) => entries.is_empty(),
             EncodeFrame::Root(_) => false,
+            EncodeFrame::ObjectKeys(preparation) => preparation.entries.is_empty(),
             EncodeFrame::Object { entries, .. } => entries.len() == 0,
+            EncodeFrame::ArrayLayout(_) => false,
             EncodeFrame::List { items, .. } => items.len() == 0,
             EncodeFrame::Tabular { rows, .. } => rows.len() == 0,
+            EncodeFrame::RetireKeys(_) | EncodeFrame::RetireStrings(_) => true,
         })
     }
 
-    fn object_context(&self, entries: &JsonObject, depth: usize) -> ObjectContext {
-        let siblings: HashSet<String> = if self.options.key_folding == KeyFoldingMode::Safe {
-            entries.iter().map(|(key, _)| key.clone()).collect()
-        } else {
-            HashSet::new()
-        };
-        let root_literal_keys = (depth == 0).then(|| {
-            Arc::new(
-                siblings
-                    .iter()
-                    .filter(|key| key.contains(DOT))
-                    .cloned()
-                    .collect(),
-            )
-        });
+    /// Unlike `is_empty`, include deferred metadata retirement after the final line.
+    #[cfg(any(feature = "async-stream", test))]
+    pub(crate) const fn has_pending_work(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    fn object_context(&self, depth: usize) -> ObjectContext {
         ObjectContext {
             depth,
-            siblings: Arc::new(siblings),
-            root_literal_keys,
+            siblings: Arc::new(KeyIndex::default()),
+            root_literal_keys: (depth == 0).then(|| Arc::new(KeyIndex::default())),
             path_prefix: None,
             flatten_depth: self.options.flatten_depth,
         }
     }
 
     fn push_object(&mut self, entries: JsonObject, context: ObjectContext) {
+        self.push_object_with_first(entries, context, None);
+    }
+
+    fn push_object_with_first(
+        &mut self,
+        entries: JsonObject,
+        mut context: ObjectContext,
+        first_list_item_depth: Option<usize>,
+    ) {
+        if self.options.key_folding == KeyFoldingMode::Safe && !entries.is_empty() {
+            let mut siblings = KeyIndex::default();
+            let mut root_literal_keys = (context.depth == 0).then(KeyIndex::default);
+            if entries.len() > 1 {
+                self.stack.push(EncodeFrame::ObjectKeys(ObjectPreparation {
+                    entries,
+                    context,
+                    next: 0,
+                    siblings,
+                    root_literal_keys,
+                    first_list_item_depth,
+                }));
+                return;
+            }
+            // A single key is already one bounded inspection unit. Keeping this
+            // case immediate also preserves lazy ownership of folded descendants.
+            let key = &entries[0].0;
+            siblings.insert(key);
+            if let Some(keys) = &mut root_literal_keys
+                && key.contains(DOT)
+            {
+                keys.insert(key);
+            }
+            context.siblings = Arc::new(siblings);
+            if let Some(keys) = root_literal_keys {
+                context.root_literal_keys = Some(Arc::new(keys));
+            }
+        }
         self.stack.push(EncodeFrame::Object {
             entries: entries.into_iter(),
             context,
+            first_list_item_depth,
         });
     }
 
-    fn field_line(
+    fn retire_context(&mut self, context: ObjectContext) {
+        if let Ok(index) = Arc::try_unwrap(context.siblings)
+            && !index.keys.is_empty()
+        {
+            self.stack.push(EncodeFrame::RetireKeys(index));
+        }
+        if let Some(keys) = context.root_literal_keys
+            && let Ok(index) = Arc::try_unwrap(keys)
+            && !index.keys.is_empty()
+        {
+            self.stack.push(EncodeFrame::RetireKeys(index));
+        }
+    }
+
+    fn field_step(
         &mut self,
         mut key: String,
         mut value: JsonValue,
         mut context: ObjectContext,
-    ) -> String {
+    ) -> EncodeStep {
         if let Some(folded) = try_fold_key_chain_with_siblings(
             &key,
             &value,
-            |candidate| context.siblings.contains(candidate),
+            |candidate| context.siblings.lookup.contains(candidate),
             &self.options,
-            context.root_literal_keys.as_deref(),
+            context.root_literal_keys.as_ref().map(|keys| &keys.lookup),
             context.path_prefix.as_deref(),
             context.flatten_depth,
         ) {
@@ -164,18 +355,23 @@ impl EncodeLines {
         let depth = context.depth;
         let encoded_key = encode_key(&key);
         match value {
-            JsonValue::Primitive(primitive) => indented_key_value_line(
+            JsonValue::Primitive(primitive) => EncodeStep::Line(indented_key_value_line(
                 depth,
                 &encoded_key,
                 &encode_primitive(&primitive, self.options.delimiter),
                 self.options.indent,
+            )),
+            JsonValue::Array(items) => self.begin_array(
+                Some(encoded_key),
+                items,
+                depth,
+                false,
+                depth + 1,
+                true,
             ),
-            JsonValue::Array(items) => {
-                self.array_line(Some(&encoded_key), items, depth, false, depth + 1, true)
-            }
             JsonValue::Object(entries) => {
                 if !entries.is_empty() {
-                    let mut child_context = self.object_context(&entries, depth + 1);
+                    let mut child_context = self.object_context(depth + 1);
                     child_context.root_literal_keys = context.root_literal_keys;
                     child_context.path_prefix = Some(
                         context
@@ -185,127 +381,277 @@ impl EncodeLines {
                     child_context.flatten_depth = context.flatten_depth;
                     self.push_object(entries, child_context);
                 }
-                indented_key_colon_line(depth, &encoded_key, self.options.indent)
+                EncodeStep::Line(indented_key_colon_line(
+                    depth,
+                    &encoded_key,
+                    self.options.indent,
+                ))
             }
         }
     }
 
-    fn array_line(
+    fn begin_array(
         &mut self,
-        key: Option<&str>,
+        key: Option<String>,
         items: JsonArray,
         depth: usize,
         list_item: bool,
         child_depth: usize,
         allow_tabular: bool,
-    ) -> String {
-        let line = if is_array_of_primitives(&items) {
-            encode_inline_array_line(&items, self.options.delimiter, key)
-        } else if let Some(header) = allow_tabular
-            .then(|| extract_tabular_header(&items))
-            .flatten()
-        {
+    ) -> EncodeStep {
+        self.stack.push(EncodeFrame::ArrayLayout(ArrayLayout {
+            items,
+            key,
+            depth,
+            list_item,
+            child_depth,
+            allow_tabular,
+            scan: ArrayScan::Start,
+        }));
+        EncodeStep::Continue
+    }
+
+    fn finish_array(&mut self, layout: ArrayLayout, header: Option<Vec<String>>) -> EncodeStep {
+        let line = if let Some(header) = header {
             let fields: Vec<String> = header.iter().map(|field| encode_key(field)).collect();
-            let line = format_header(items.len(), key, Some(&fields), self.options.delimiter);
+            let line = format_header(
+                layout.items.len(),
+                layout.key.as_deref(),
+                Some(&fields),
+                self.options.delimiter,
+            );
             self.stack.push(EncodeFrame::Tabular {
-                rows: items.into_iter(),
-                header: header.into(),
-                depth: child_depth,
+                rows: layout.items.into_iter(),
+                header: Arc::new(header),
+                depth: layout.child_depth,
             });
             line
+        } else if matches!(layout.scan, ArrayScan::Primitives(_)) || layout.items.is_empty() {
+            encode_inline_array_line(
+                &layout.items,
+                self.options.delimiter,
+                layout.key.as_deref(),
+            )
         } else {
-            let line = format_header(items.len(), key, None, self.options.delimiter);
+            let line = format_header(
+                layout.items.len(),
+                layout.key.as_deref(),
+                None,
+                self.options.delimiter,
+            );
             self.stack.push(EncodeFrame::List {
-                items: items.into_iter(),
-                depth: child_depth,
+                items: layout.items.into_iter(),
+                depth: layout.child_depth,
             });
             line
         };
-        if list_item {
-            indented_list_item(depth, &line, self.options.indent)
+        EncodeStep::Line(if layout.list_item {
+            indented_list_item(layout.depth, &line, self.options.indent)
         } else {
-            indented_line(depth, &line, self.options.indent)
-        }
+            indented_line(layout.depth, &line, self.options.indent)
+        })
     }
 
-    fn list_item_line(&mut self, value: JsonValue, depth: usize) -> String {
+    fn array_step(&mut self, mut layout: ArrayLayout) -> EncodeStep {
+        let scan = std::mem::replace(&mut layout.scan, ArrayScan::Start);
+        layout.scan = match scan {
+            ArrayScan::Start => match layout.items.first() {
+                None => return self.finish_array(layout, None),
+                Some(JsonValue::Primitive(_)) => ArrayScan::Primitives(1),
+                Some(JsonValue::Object(entries))
+                    if layout.allow_tabular && !entries.is_empty() =>
+                {
+                    ArrayScan::Tabular {
+                        row: 0,
+                        column: 0,
+                        header: Vec::new(),
+                        seen: HashMap::new(),
+                    }
+                }
+                Some(_) => return self.finish_array(layout, None),
+            },
+            ArrayScan::Primitives(next) => {
+                if next == layout.items.len() {
+                    layout.scan = ArrayScan::Primitives(next);
+                    return self.finish_array(layout, None);
+                }
+                if !is_json_primitive(&layout.items[next]) {
+                    return self.finish_array(layout, None);
+                }
+                ArrayScan::Primitives(next + 1)
+            }
+            ArrayScan::Tabular {
+                row,
+                column,
+                header,
+                seen,
+            } => inspect_tabular_cell(&layout.items, row, column, header, seen),
+            ArrayScan::Retire {
+                mut header,
+                mut seen,
+                mut next,
+                tabular,
+            } => {
+                if tabular {
+                    if let Some(key) = header.get(next) {
+                        seen.remove(key);
+                        next += 1;
+                    } else {
+                        debug_assert!(seen.is_empty());
+                        return self.finish_array(layout, Some(header));
+                    }
+                } else if let Some(key) = header.pop() {
+                    seen.remove(&key);
+                } else {
+                    debug_assert!(seen.is_empty());
+                    return self.finish_array(layout, None);
+                }
+                ArrayScan::Retire {
+                    header,
+                    seen,
+                    next,
+                    tabular,
+                }
+            }
+        };
+        self.stack.push(EncodeFrame::ArrayLayout(layout));
+        EncodeStep::Continue
+    }
+
+    fn list_item_step(&mut self, value: JsonValue, depth: usize) -> EncodeStep {
         match value {
-            JsonValue::Primitive(primitive) => indented_list_item(
+            JsonValue::Primitive(primitive) => EncodeStep::Line(indented_list_item(
                 depth,
                 &encode_primitive(&primitive, self.options.delimiter),
                 self.options.indent,
-            ),
-            JsonValue::Array(items) => self.array_line(None, items, depth, true, depth + 1, false),
-            JsonValue::Object(entries) => self.object_list_item_line(entries, depth),
+            )),
+            JsonValue::Array(items) => self.begin_array(None, items, depth, true, depth + 1, false),
+            JsonValue::Object(entries) => {
+                if entries.is_empty() {
+                    return EncodeStep::Line(indented_line(
+                        depth,
+                        LIST_ITEM_MARKER,
+                        self.options.indent,
+                    ));
+                }
+                // Include the first key in the sibling index for later folds.
+                let context = self.object_context(depth + 1);
+                self.push_object_with_first(entries, context, Some(depth));
+                EncodeStep::Continue
+            }
         }
     }
 
-    fn object_list_item_line(&mut self, entries: JsonObject, depth: usize) -> String {
-        if entries.is_empty() {
-            return indented_line(depth, LIST_ITEM_MARKER, self.options.indent);
-        }
-        // All sibling keys must remain visible when folding the remaining fields,
-        // including the first field written on the hyphen line.
-        let context = self.object_context(&entries, depth + 1);
-        let mut entries = entries.into_iter();
-        let (key, value) = entries.next().expect("nonempty list-item object");
-        self.stack.push(EncodeFrame::Object { entries, context });
+    fn first_object_field_step(
+        &mut self,
+        key: String,
+        value: JsonValue,
+        depth: usize,
+    ) -> EncodeStep {
         let encoded_key = encode_key(&key);
         match value {
-            JsonValue::Primitive(primitive) => indented_list_item_key_value(
+            JsonValue::Primitive(primitive) => EncodeStep::Line(indented_list_item_key_value(
                 depth,
                 &encoded_key,
                 &encode_primitive(&primitive, self.options.delimiter),
                 self.options.indent,
+            )),
+            JsonValue::Array(items) => self.begin_array(
+                Some(encoded_key),
+                items,
+                depth,
+                true,
+                depth + 2,
+                true,
             ),
-            JsonValue::Array(items) => {
-                self.array_line(Some(&encoded_key), items, depth, true, depth + 2, true)
-            }
             JsonValue::Object(entries) => {
                 if !entries.is_empty() {
-                    let context = self.object_context(&entries, depth + 2);
+                    let context = self.object_context(depth + 2);
                     self.push_object(entries, context);
                 }
-                indented_list_item_key_colon(depth, &encoded_key, self.options.indent)
+                EncodeStep::Line(indented_list_item_key_colon(
+                    depth,
+                    &encoded_key,
+                    self.options.indent,
+                ))
             }
         }
     }
-}
 
-impl Iterator for EncodeLines {
-    type Item = String;
+    fn object_keys_step(&mut self, mut preparation: ObjectPreparation) -> EncodeStep {
+        if let Some((key, _)) = preparation.entries.get(preparation.next) {
+            preparation.siblings.insert(key);
+            if let Some(keys) = &mut preparation.root_literal_keys
+                && key.contains(DOT)
+            {
+                keys.insert(key);
+            }
+            preparation.next += 1;
+            self.stack.push(EncodeFrame::ObjectKeys(preparation));
+        } else {
+            preparation.context.siblings = Arc::new(preparation.siblings);
+            if let Some(keys) = preparation.root_literal_keys {
+                preparation.context.root_literal_keys = Some(Arc::new(keys));
+            }
+            self.stack.push(EncodeFrame::Object {
+                entries: preparation.entries.into_iter(),
+                context: preparation.context,
+                first_list_item_depth: preparation.first_list_item_depth,
+            });
+        }
+        EncodeStep::Continue
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.stack.pop()? {
+    /// Inspect one array cell or object key, retire one metadata key, or format
+    /// one output line. Individual keys, allocation, and line formatting are
+    /// synchronous; callers can yield between the surrounding traversal units.
+    pub(crate) fn step(&mut self) -> EncodeStep {
+        match self.stack.pop() {
+            None => EncodeStep::Done,
+            Some(frame) => match frame {
                 EncodeFrame::Root(value) => match value {
-                    JsonValue::Primitive(primitive) => {
-                        return Some(encode_primitive(&primitive, self.options.delimiter));
-                    }
+                    JsonValue::Primitive(primitive) => EncodeStep::Line(encode_primitive(
+                        &primitive,
+                        self.options.delimiter,
+                    )),
                     JsonValue::Array(items) => {
-                        return Some(self.array_line(None, items, 0, false, 1, true));
+                        self.begin_array(None, items, 0, false, 1, true)
                     }
                     JsonValue::Object(entries) => {
-                        let context = self.object_context(&entries, 0);
+                        let context = self.object_context(0);
                         self.push_object(entries, context);
+                        EncodeStep::Continue
                     }
                 },
+                EncodeFrame::ObjectKeys(preparation) => self.object_keys_step(preparation),
                 EncodeFrame::Object {
                     mut entries,
                     context,
+                    first_list_item_depth,
                 } => {
                     if let Some((key, value)) = entries.next() {
                         self.stack.push(EncodeFrame::Object {
                             entries,
                             context: context.clone(),
+                            first_list_item_depth: None,
                         });
-                        return Some(self.field_line(key, value, context));
+                        if let Some(depth) = first_list_item_depth {
+                            self.first_object_field_step(key, value, depth)
+                        } else {
+                            self.field_step(key, value, context)
+                        }
+                    } else {
+                        self.retire_context(context);
+                        EncodeStep::Continue
                     }
                 }
+                EncodeFrame::ArrayLayout(layout) => self.array_step(layout),
                 EncodeFrame::List { mut items, depth } => {
                     if let Some(value) = items.next() {
                         self.stack.push(EncodeFrame::List { items, depth });
-                        return Some(self.list_item_line(value, depth));
+                        self.list_item_step(value, depth)
+                    } else {
+                        EncodeStep::Continue
                     }
                 }
                 EncodeFrame::Tabular {
@@ -326,9 +672,42 @@ impl Iterator for EncodeLines {
                             header,
                             depth,
                         });
-                        return Some(line);
+                        EncodeStep::Line(line)
+                    } else {
+                        if let Ok(header) = Arc::try_unwrap(header)
+                            && !header.is_empty()
+                        {
+                            self.stack.push(EncodeFrame::RetireStrings(header));
+                        }
+                        EncodeStep::Continue
                     }
                 }
+                EncodeFrame::RetireKeys(mut index) => {
+                    if index.retire_one() {
+                        self.stack.push(EncodeFrame::RetireKeys(index));
+                    }
+                    EncodeStep::Continue
+                }
+                EncodeFrame::RetireStrings(mut strings) => {
+                    if strings.pop().is_some() {
+                        self.stack.push(EncodeFrame::RetireStrings(strings));
+                    }
+                    EncodeStep::Continue
+                }
+            },
+        }
+    }
+}
+
+impl Iterator for EncodeLines {
+    type Item = String;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.step() {
+                EncodeStep::Continue => {}
+                EncodeStep::Line(line) => return Some(line),
+                EncodeStep::Done => return None,
             }
         }
     }
@@ -345,48 +724,6 @@ fn encode_inline_array_line(values: &JsonArray, delimiter: char, key: Option<&st
         }
     }
     out
-}
-
-fn extract_tabular_header(rows: &JsonArray) -> Option<Vec<String>> {
-    let JsonValue::Object(first) = rows.first()? else {
-        return None;
-    };
-    if first.is_empty() {
-        return None;
-    }
-    let header: Vec<String> = first.iter().map(|(key, _)| key.clone()).collect();
-    // A tabular schema has one column per distinct key. JsonObject also permits
-    // duplicate entries; keep those in list form instead of repeating the first
-    // value for a key or silently dropping another column.
-    if header.iter().collect::<HashSet<_>>().len() != header.len() {
-        return None;
-    }
-    rows.iter()
-        .all(|row| {
-            let JsonValue::Object(entries) = row else {
-                return false;
-            };
-            if entries.len() != header.len() {
-                return false;
-            }
-            if has_header_order(entries, &header) {
-                return entries.iter().all(|(_, value)| is_json_primitive(value));
-            }
-
-            // Reordered rows are eligible too. Index them once rather than
-            // scanning all their entries for every field of a wide schema.
-            let values: HashMap<&str, &JsonValue> = entries
-                .iter()
-                .map(|(key, value)| (key.as_str(), value))
-                .collect();
-            values.len() == header.len()
-                && header.iter().all(|key| {
-                    values
-                        .get(key.as_str())
-                        .is_some_and(|value| is_json_primitive(value))
-                })
-        })
-        .then_some(header)
 }
 
 fn has_header_order(entries: &JsonObject, header: &[String]) -> bool {
@@ -556,6 +893,254 @@ mod tests {
     use super::*;
     use crate::encode::encode_lines_iter;
     use crate::options::EncodeOptions;
+
+    fn advance_to_array_retirement(lines: &mut EncodeLines, expected_tabular: bool) {
+        for _ in 0..100_000 {
+            if let Some(EncodeFrame::ArrayLayout(ArrayLayout {
+                scan: ArrayScan::Retire { tabular, .. },
+                ..
+            })) = lines.stack.last()
+                && *tabular == expected_tabular
+            {
+                return;
+            }
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        panic!("layout inspection must advance to metadata retirement");
+    }
+
+    #[test]
+    fn primitive_array_layout_yields_before_formatting_and_clones_mid_scan() {
+        let values: JsonArray = (0_i64..192).map(JsonValue::from).collect();
+        let expected = format!(
+            "[192]: {}",
+            (0..192)
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut lines = encode_lines_iter(JsonValue::Array(values), None);
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+            assert!(!lines.is_empty());
+        }
+        assert_eq!(lines.clone().collect::<Vec<_>>(), [expected.clone()]);
+        assert_eq!(lines.next(), Some(expected));
+        assert!(lines.is_empty());
+        assert!(!lines.has_pending_work());
+        assert!(matches!(lines.step(), EncodeStep::Done));
+        assert!(matches!(lines.step(), EncodeStep::Done));
+    }
+
+    #[test]
+    fn tabular_layout_and_metadata_retirement_are_resumable_and_cloneable() {
+        let keys: Vec<String> = (0..192).map(|column| format!("c{column}")).collect();
+        let rows: JsonArray = [false, true]
+            .into_iter()
+            .map(|reverse| {
+                let mut entries: JsonObject = (0_i64..192)
+                    .map(|column| {
+                        (
+                            format!("c{column}"),
+                            JsonValue::from(column + if reverse { 1_000 } else { 0 }),
+                        )
+                    })
+                    .collect();
+                if reverse {
+                    entries.reverse();
+                }
+                JsonValue::Object(entries)
+            })
+            .collect();
+        let expected = vec![
+            format!("[2]{{{}}}:", keys.join(",")),
+            format!(
+                "  {}",
+                (0..192).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+            ),
+            format!(
+                "  {}",
+                (1_000..1_192)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ];
+        let mut lines = encode_lines_iter(JsonValue::Array(rows), None);
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        assert_eq!(lines.clone().collect::<Vec<_>>(), expected);
+        advance_to_array_retirement(&mut lines, true);
+        for remaining in (1..=192).rev() {
+            let Some(EncodeFrame::ArrayLayout(ArrayLayout {
+                scan: ArrayScan::Retire { seen, header, .. },
+                ..
+            })) = lines.stack.last()
+            else {
+                panic!("expected resumable schema retirement");
+            };
+            assert_eq!(seen.len(), remaining);
+            assert_eq!(header, &keys);
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+            assert!(!lines.is_empty());
+            if remaining == 96 {
+                assert_eq!(lines.clone().collect::<Vec<_>>(), expected);
+            }
+        }
+        assert_eq!(lines.next().as_ref(), Some(&expected[0]));
+        let shared_header = lines.clone();
+        assert_eq!(lines.by_ref().collect::<Vec<_>>(), expected[1..]);
+        assert!(lines.is_empty());
+        assert!(!lines.has_pending_work());
+        // Finishing one clone must not retire another clone's live header.
+        assert_eq!(shared_header.collect::<Vec<_>>(), expected[1..]);
+    }
+
+    #[test]
+    fn late_reordered_duplicate_keys_fall_back_without_losing_rows() {
+        let first: Vec<(String, i64)> = (0_i64..96)
+            .map(|column| (format!("c{column}"), column))
+            .collect();
+        let mut second = first.clone();
+        second.reverse();
+        second.last_mut().unwrap().0 = "c1".into();
+        let mut expected = vec!["[2]:".to_string()];
+        for entries in [&first, &second] {
+            for (column, (key, value)) in entries.iter().enumerate() {
+                expected.push(format!(
+                    "{}{key}: {value}",
+                    if column == 0 { "  - " } else { "    " }
+                ));
+            }
+        }
+        let rows = [first, second]
+            .into_iter()
+            .map(|entries| {
+                JsonValue::Object(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| (key, JsonValue::from(value)))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut lines = encode_lines_iter(JsonValue::Array(rows), None);
+        advance_to_array_retirement(&mut lines, false);
+        for remaining in (1..=96).rev() {
+            let Some(EncodeFrame::ArrayLayout(ArrayLayout {
+                scan: ArrayScan::Retire { seen, header, .. },
+                ..
+            })) = lines.stack.last()
+            else {
+                panic!("expected resumable rejected-schema retirement");
+            };
+            assert_eq!(seen.len(), remaining);
+            assert_eq!(header.len(), remaining);
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+            if remaining == 48 {
+                assert_eq!(lines.clone().collect::<Vec<_>>(), expected);
+            }
+        }
+        assert_eq!(lines.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn safe_folding_indexes_late_collisions_and_retires_after_last_line() {
+        let mut entries = vec![(
+            "parent".into(),
+            JsonValue::Object(vec![(
+                "a".into(),
+                JsonValue::Object(vec![("b".into(), JsonValue::from(true))]),
+            )]),
+        )];
+        let mut expected = vec!["parent:".into(), "  a:".into(), "    b: true".into()];
+        for index in 0_i64..192 {
+            entries.push((format!("k{index}"), JsonValue::from(index)));
+            expected.push(format!("k{index}: {index}"));
+        }
+        entries.push(("parent.a.b".into(), JsonValue::from(false)));
+        expected.push("parent.a.b: false".into());
+        let key_count = entries.len();
+        let mut lines = encode_lines_iter(
+            JsonValue::Object(entries),
+            Some(EncodeOptions {
+                key_folding: Some(KeyFoldingMode::Safe),
+                ..Default::default()
+            }),
+        );
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+            assert!(!lines.is_empty());
+        }
+        assert_eq!(lines.clone().collect::<Vec<_>>(), expected);
+        for expected_line in &expected {
+            assert_eq!(lines.next().as_ref(), Some(expected_line));
+        }
+        assert!(lines.is_empty());
+        assert!(lines.has_pending_work());
+        let mut retirement_steps = 0;
+        loop {
+            match lines.step() {
+                EncodeStep::Continue => retirement_steps += 1,
+                EncodeStep::Done => break,
+                EncodeStep::Line(_) => panic!("metadata retirement must not emit output"),
+            }
+        }
+        assert!(retirement_steps >= key_count);
+        assert!(!lines.has_pending_work());
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn step_driver_preserves_list_field_and_nested_array_layouts() {
+        let rows = JsonValue::Array(vec![
+            JsonValue::Object(vec![
+                ("x".into(), JsonValue::from(1_i64)),
+                ("y".into(), JsonValue::from(2_i64)),
+            ]),
+            JsonValue::Object(vec![
+                ("y".into(), JsonValue::from(4_i64)),
+                ("x".into(), JsonValue::from(3_i64)),
+            ]),
+        ]);
+        let value = JsonValue::Array(vec![
+            JsonValue::Object(vec![
+                ("rows".into(), rows.clone()),
+                ("after".into(), JsonValue::from(true)),
+            ]),
+            rows,
+        ]);
+        for delimiter in [',', '|', '\t'] {
+            let marker = if delimiter == ',' {
+                String::new()
+            } else {
+                delimiter.to_string()
+            };
+            let expected = format!(
+                "[2{marker}]:\n  - rows[2{marker}]{{x{delimiter}y}}:\n      1{delimiter}2\n      3{delimiter}4\n    after: true\n  - [2{marker}]:\n    - x: 1\n      y: 2\n    - y: 4\n      x: 3"
+            );
+            let mut lines = encode_lines_iter(
+                value.clone(),
+                Some(EncodeOptions {
+                    delimiter: Some(delimiter),
+                    key_folding: Some(KeyFoldingMode::Safe),
+                    ..Default::default()
+                }),
+            );
+            let mut actual = Vec::new();
+            loop {
+                match lines.step() {
+                    EncodeStep::Continue => {}
+                    EncodeStep::Line(line) => actual.push(line),
+                    EncodeStep::Done => break,
+                }
+            }
+            assert_eq!(actual.join("\n"), expected);
+            assert!(lines.is_empty());
+            assert!(!lines.has_pending_work());
+        }
+    }
 
     #[test]
     fn writing_a_partly_consumed_iterator_preserves_remaining_line_boundaries() {
