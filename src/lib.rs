@@ -25,7 +25,7 @@ pub use decode::{
 pub use encode::{
     EncodeEvents, EncodeLines, encode, encode_lines, encode_lines_iter, encode_stream_events,
     encode_stream_events_iter, try_encode, try_encode_lines, try_encode_lines_iter,
-    try_encode_stream_events, try_encode_stream_events_iter,
+    try_encode_stream_events, try_encode_stream_events_iter, write_toon_from_rows,
 };
 pub use json::{json_stringify, write_json};
 #[cfg(feature = "serde")]

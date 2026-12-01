@@ -529,6 +529,41 @@ For a native `JsonValue`, `try_encode_lines_iter(value, options)?.write_to(write
 TOON directly to a byte sink with the zero-dependency core. It writes the remaining lines
 and leaves flushing and any final newline to the caller.
 
+For tables whose schema and row count are known in advance, `write_toon_from_rows` writes
+a root tabular array from a fallible row iterator without building a complete value tree.
+Each row supplies primitive cells in the declared column order; owned arrays, vectors, and
+borrowed slices are accepted. Use a buffered writer for files and stdout:
+
+```rust
+use std::io::{BufWriter, Write};
+use toon::{JsonPrimitive, write_toon_from_rows};
+
+fn main() -> toon::error::Result<()> {
+    let rows = (0..3).map(|id| {
+        Ok([
+            JsonPrimitive::Number(f64::from(id)),
+            JsonPrimitive::String(format!("row-{id}")),
+        ])
+    });
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    write_toon_from_rows(&["id", "name"], 3, rows, None, &mut output)?;
+    output.flush()?;
+    Ok(())
+}
+```
+
+The writer validates unique column names, encoding options, row widths, and the declared
+row count. At least one column is required; an empty column name is valid. It uses the same
+quoting, delimiters, and number normalization as the ordinary encoder. A zero-row table
+produces the canonical empty-array header. Folding options have no effect on flat primitive
+rows; replacers are rejected because they could change the promised schema or row count.
+
+Additional retained data is proportional to the schema, one source row, and one encoded
+cell. Indentation is written in fixed-size chunks. The writer checks for one extra row to
+validate the count, stops requesting rows after any error, and leaves flushing and a final
+newline to the caller. A late source, shape, count, or output error can leave a partial TOON
+document in the destination.
+
 With the `serde` feature, `write_toon_from_json(reader, options, writer)` converts in the other
 direction. It validates the complete JSON value before writing and retains that value to choose
 array layouts and lengths. It reads the source through a bounded buffer and writes one formatted

@@ -116,6 +116,127 @@ pub fn try_encode_lines_iter(
     Ok(EncodeLines::new(value, resolved))
 }
 
+/// Write a root tabular array from fallible, positional rows without collecting the table.
+///
+/// The schema supplies column names in output order, and each row must contain exactly
+/// that many primitive cells. Schema names must be unique; an empty name is valid, but
+/// the schema itself cannot be empty. Rows may be owned vectors, arrays, or borrowed slices.
+///
+/// Options and schema are validated before accessing the source or writer. The header is
+/// written first, followed by one validated row at a time. The declared length is checked
+/// against the decoder's limit and against the source, including one final read to detect
+/// excess rows or a late source error. Empty tables use the ordinary empty-array header.
+///
+/// Indentation and delimiters have their usual meanings. Key folding and flatten depth
+/// have no effect on flat primitive rows. Replacers are rejected because they can change
+/// the declared schema or row count. Primitive normalization and quoting match the owned
+/// encoder, including non-finite numbers becoming null.
+///
+/// Additional memory is bounded by the schema, one source row, and one encoded cell.
+/// The caller controls buffering, flushing, and any final newline. Input, count, width,
+/// or output errors can leave a partial document in the destination. A row with an invalid
+/// width is rejected before writing its newline, and no more rows are read after an error.
+///
+/// # Errors
+///
+/// Returns an error for invalid options, a replacer, an empty or duplicate schema, an
+/// excessive declared length, or a row/count mismatch. Source errors and original writer
+/// I/O errors propagate immediately.
+pub fn write_toon_from_rows<S, R>(
+    fields: &[S],
+    length: usize,
+    rows: impl IntoIterator<Item = Result<R>>,
+    options: Option<EncodeOptions>,
+    writer: &mut (impl std::io::Write + ?Sized),
+) -> Result<()>
+where
+    S: AsRef<str>,
+    R: AsRef<[crate::JsonPrimitive]>,
+{
+    use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH;
+    use crate::encode::primitives::{encode_key, encode_primitive, format_header};
+    use crate::error::ToonError;
+
+    const SPACES: [u8; 64] = [b' '; 64];
+
+    let resolved = try_resolve_encode_options(options)?;
+    if resolved.replacer.is_some() {
+        return Err(ToonError::message(
+            "Replacers are not supported when encoding streamed rows",
+        ));
+    }
+    if length > MAX_DECLARED_ARRAY_LENGTH {
+        return Err(ToonError::message(format!(
+            "Declared array length {length} exceeds maximum allowed ({MAX_DECLARED_ARRAY_LENGTH})"
+        )));
+    }
+    if fields.is_empty() {
+        return Err(ToonError::message(
+            "Tabular encoding requires at least one field",
+        ));
+    }
+    let mut names = std::collections::HashSet::with_capacity(fields.len());
+    for field in fields {
+        if !names.insert(field.as_ref()) {
+            return Err(ToonError::message(format!(
+                "Duplicate tabular field {:?}",
+                field.as_ref()
+            )));
+        }
+    }
+    let encoded_fields: Vec<String> = fields
+        .iter()
+        .map(|field| encode_key(field.as_ref()))
+        .collect();
+    let header = format_header(
+        length,
+        None,
+        (length > 0).then_some(encoded_fields.as_slice()),
+        resolved.delimiter,
+    );
+    writer.write_all(header.as_bytes())?;
+    let delimiter = resolved.delimiter.to_string();
+    let mut rows = rows.into_iter();
+    for index in 0..length {
+        let Some(row) = rows.next() else {
+            return Err(ToonError::message(format!(
+                "Expected {length} tabular rows, but got {index}"
+            )));
+        };
+        let row = row?;
+        let values = row.as_ref();
+        if values.len() != fields.len() {
+            return Err(ToonError::message(format!(
+                "Tabular row {} has {} values; expected {}",
+                index + 1,
+                values.len(),
+                fields.len()
+            )));
+        }
+        writer.write_all(b"\n")?;
+        for _ in 0..resolved.indent / SPACES.len() {
+            writer.write_all(&SPACES)?;
+        }
+        let remainder = resolved.indent % SPACES.len();
+        if remainder > 0 {
+            writer.write_all(&SPACES[..remainder])?;
+        }
+        for (column, value) in values.iter().enumerate() {
+            if column > 0 {
+                writer.write_all(delimiter.as_bytes())?;
+            }
+            writer.write_all(encode_primitive(value, resolved.delimiter).as_bytes())?;
+        }
+    }
+    if let Some(row) = rows.next() {
+        row?;
+        return Err(ToonError::message(format!(
+            "Expected {length} tabular rows, but found more"
+        )));
+    }
+    Ok(())
+}
+
 /// Encode the normalized, replaced JSON input into structural events.
 ///
 /// Events preserve the input's nesting and object key order after normalization
@@ -948,5 +1069,404 @@ mod tests {
                 ..Default::default()
             }),
         );
+    }
+
+    #[test]
+    fn row_writer_matches_owned_encoding_with_borrowed_rows() {
+        let fields = ["id", "", "a.b", "a,b|\t", "quote\"\\", "é"];
+        let rows = [
+            vec![
+                JsonPrimitive::Number(1.0),
+                JsonPrimitive::String(String::new()),
+                JsonPrimitive::String("true".into()),
+                JsonPrimitive::String("a,b|\t".into()),
+                JsonPrimitive::String("line\n\"\\end".into()),
+                JsonPrimitive::Null,
+            ],
+            vec![
+                JsonPrimitive::Number(-0.0),
+                JsonPrimitive::Bool(false),
+                JsonPrimitive::Number(1e21),
+                JsonPrimitive::String("💎".into()),
+                JsonPrimitive::Number(f64::from_bits(1)),
+                JsonPrimitive::Bool(true),
+            ],
+        ];
+        let value = JsonValue::Array(
+            rows.iter()
+                .map(|row| {
+                    JsonValue::Object(
+                        fields
+                            .iter()
+                            .zip(row)
+                            .map(|(key, cell)| {
+                                ((*key).to_string(), JsonValue::Primitive(cell.clone()))
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        );
+        for delimiter in [',', '\t', '|'] {
+            for indent in [1, 2, 65] {
+                for folding in [
+                    crate::options::KeyFoldingMode::Off,
+                    crate::options::KeyFoldingMode::Safe,
+                ] {
+                    let options = EncodeOptions {
+                        delimiter: Some(delimiter),
+                        indent: Some(indent),
+                        key_folding: Some(folding),
+                        flatten_depth: Some(0),
+                        replacer: None,
+                    };
+                    let expected = try_encode(value.clone(), Some(options.clone())).unwrap();
+                    let mut output = Vec::new();
+                    let sink: &mut dyn std::io::Write = &mut output;
+                    write_toon_from_rows(
+                        &fields,
+                        rows.len(),
+                        rows.iter().map(|row| Ok(row.as_slice())),
+                        Some(options),
+                        sink,
+                    )
+                    .unwrap();
+                    assert_eq!(output, expected.as_bytes());
+                    assert_eq!(
+                        crate::try_decode(
+                            &String::from_utf8(output).unwrap(),
+                            Some(DecodeOptions {
+                                indent: Some(indent),
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap(),
+                        value,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_writer_normalizes_nonfinite_cells_and_empty_tables() {
+        let fields = ["nan", "positive", "negative", "zero"].map(str::to_string);
+        let rows = [Ok(vec![
+            JsonPrimitive::Number(f64::NAN),
+            JsonPrimitive::Number(f64::INFINITY),
+            JsonPrimitive::Number(f64::NEG_INFINITY),
+            JsonPrimitive::Number(-0.0),
+        ])];
+        let mut output = Vec::new();
+        write_toon_from_rows(&fields, 1, rows, None, &mut output).unwrap();
+        assert_eq!(output, b"[1]{nan,positive,negative,zero}:\n  null,null,null,0");
+
+        for delimiter in [',', '\t', '|'] {
+            let options = EncodeOptions {
+                delimiter: Some(delimiter),
+                ..Default::default()
+            };
+            let mut output = Vec::new();
+            write_toon_from_rows(
+                &fields,
+                0,
+                std::iter::empty::<Result<Vec<JsonPrimitive>>>(),
+                Some(options.clone()),
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(
+                output,
+                try_encode(JsonValue::Array(Vec::new()), Some(options))
+                    .unwrap()
+                    .as_bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn row_writer_rejects_invalid_configuration_before_source_or_output() {
+        struct UnusedRows;
+        impl IntoIterator for UnusedRows {
+            type Item = Result<Vec<JsonPrimitive>>;
+            type IntoIter = std::iter::Empty<Self::Item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                panic!("invalid configuration must not access the row source");
+            }
+        }
+
+        struct UnusedWriter;
+        impl std::io::Write for UnusedWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                panic!("invalid configuration must not write output");
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("flushing belongs to the caller");
+            }
+        }
+
+        for (fields, length, options, expected) in [
+            (vec![], 0, None, "at least one field"),
+            (vec!["id", "id"], 1, None, "Duplicate tabular field \"id\""),
+            (vec!["", ""], 1, None, "Duplicate tabular field \"\""),
+            (
+                vec!["id"],
+                crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH + 1,
+                None,
+                "exceeds maximum allowed",
+            ),
+            (
+                vec!["id"],
+                1,
+                Some(EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                }),
+                "Indentation size must be at least 1",
+            ),
+            (
+                vec!["id"],
+                1,
+                Some(EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                }),
+                "Invalid delimiter",
+            ),
+            (
+                vec!["id"],
+                1,
+                Some(EncodeOptions {
+                    replacer: Some(Arc::new(|_, _, _| {
+                        panic!("streamed rows must reject a replacer without invoking it")
+                    })),
+                    ..Default::default()
+                }),
+                "Replacers are not supported",
+            ),
+        ] {
+            let error =
+                write_toon_from_rows(&fields, length, UnusedRows, options, &mut UnusedWriter)
+                    .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn row_writer_validates_width_and_count_before_writing_invalid_rows() {
+        let mut output = Vec::new();
+        let error = write_toon_from_rows(
+            &["ok"],
+            2,
+            [Ok([JsonPrimitive::Bool(true)])],
+            None,
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Expected 2 tabular rows, but got 1");
+        assert_eq!(output, b"[2]{ok}:\n  true");
+
+        for length in [1, 2] {
+            let mut polls = 0;
+            let rows = std::iter::from_fn(|| {
+                polls += 1;
+                match polls {
+                    1 => Some(Ok(vec![JsonPrimitive::Bool(true)])),
+                    2 => Some(Ok(vec![JsonPrimitive::Bool(false), JsonPrimitive::Null])),
+                    _ => panic!("read after a width or row-count error"),
+                }
+            });
+            let mut output = Vec::new();
+            let error =
+                write_toon_from_rows(&["ok"], length, rows, None, &mut output).unwrap_err();
+            let expected = if length == 1 {
+                "Expected 1 tabular rows, but found more"
+            } else {
+                "Tabular row 2 has 2 values; expected 1"
+            };
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(polls, 2);
+            assert_eq!(output, format!("[{length}]{{ok}}:\n  true").as_bytes());
+        }
+
+        let mut output = Vec::new();
+        let error = write_toon_from_rows(
+            &["ok"],
+            0,
+            [Ok([JsonPrimitive::Bool(true)])],
+            None,
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Expected 0 tabular rows, but found more");
+        assert_eq!(output, b"[0]:");
+    }
+
+    #[test]
+    fn row_writer_emits_generated_rows_before_reading_the_next() {
+        use std::cell::Cell;
+
+        struct CountingWriter<'a>(&'a Cell<usize>);
+        impl std::io::Write for CountingWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.set(self.0.get() + bytes.len());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("flushing belongs to the caller");
+            }
+        }
+
+        const COUNT: usize = 100_000;
+        let header = format!("[{COUNT}]{{ok}}:");
+        let bytes_written = Cell::new(0);
+        let polls = Cell::new(0);
+        let rows = std::iter::from_fn(|| {
+            let index = polls.get();
+            polls.set(index + 1);
+            assert!(index <= COUNT, "source was polled after its first EOF");
+            assert_eq!(
+                bytes_written.get(),
+                header.len() + index * b"\n  true".len(),
+                "the previous row must be completely written before reading another",
+            );
+            (index < COUNT).then_some(Ok([JsonPrimitive::Bool(true)]))
+        });
+        write_toon_from_rows(
+            &["ok"],
+            COUNT,
+            rows,
+            None,
+            &mut CountingWriter(&bytes_written),
+        )
+        .unwrap();
+        assert_eq!(polls.get(), COUNT + 1);
+        assert_eq!(bytes_written.get(), header.len() + COUNT * b"\n  true".len());
+    }
+
+    #[derive(Debug)]
+    struct RowWriterFailure(u8);
+
+    impl std::fmt::Display for RowWriterFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "row writer failure {}", self.0)
+        }
+    }
+
+    impl std::error::Error for RowWriterFailure {}
+
+    #[test]
+    fn row_writer_preserves_source_errors_including_the_final_lookahead() {
+        for length in [1, 3] {
+            let mut polls = 0;
+            let rows = std::iter::from_fn(|| {
+                polls += 1;
+                match polls {
+                    1 => Some(Ok([JsonPrimitive::Bool(true)])),
+                    2 => Some(Err(crate::error::ToonError::io(
+                        "read table row",
+                        None,
+                        std::io::Error::other(RowWriterFailure(7)),
+                    ))),
+                    _ => panic!("read after a row-source error"),
+                }
+            });
+            let mut output = Vec::new();
+            let error =
+                write_toon_from_rows(&["ok"], length, rows, None, &mut output).unwrap_err();
+            let source = match error {
+                crate::error::ToonError::Io {
+                    operation, source, ..
+                } => {
+                    assert_eq!(operation, "read table row");
+                    source
+                }
+                other => panic!("expected original source error, got {other}"),
+            };
+            assert_eq!(source.kind(), std::io::ErrorKind::Other);
+            assert_eq!(
+                source
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<RowWriterFailure>()
+                    .unwrap()
+                    .0,
+                7,
+            );
+            assert_eq!(polls, 2);
+            assert_eq!(output, format!("[{length}]{{ok}}:\n  true").as_bytes());
+        }
+    }
+
+    #[test]
+    fn row_writer_output_failures_preserve_payload_and_stop_input() {
+        struct FailingWriter {
+            remaining: usize,
+            output: Vec<u8>,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.is_empty() {
+                    return Ok(0);
+                }
+                if self.remaining == 0 {
+                    return Err(std::io::Error::other(RowWriterFailure(9)));
+                }
+                let count = self.remaining.min(bytes.len());
+                self.output.extend_from_slice(&bytes[..count]);
+                self.remaining -= count;
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("flushing belongs to the caller");
+            }
+        }
+
+        let header = "[2]{text,ok}:";
+        let first_row = "[2]{text,ok}:\n  \"long\\nvalue\",true";
+        for limit in [
+            0,
+            header.len() - 1,
+            header.len(),
+            header.len() + 1,
+            header.len() + 3,
+            header.len() + 9,
+            header.len() + 17,
+        ] {
+            let mut polls = 0;
+            let rows = std::iter::from_fn(|| {
+                polls += 1;
+                assert_eq!(polls, 1, "read after an output error");
+                Some(Ok([
+                    JsonPrimitive::String("long\nvalue".into()),
+                    JsonPrimitive::Bool(true),
+                ]))
+            });
+            let mut writer = FailingWriter {
+                remaining: limit,
+                output: Vec::new(),
+            };
+            let error =
+                write_toon_from_rows(&["text", "ok"], 2, rows, None, &mut writer).unwrap_err();
+            let source = match error {
+                crate::error::ToonError::Io { source, .. } => source,
+                other => panic!("expected original writer error, got {other}"),
+            };
+            assert_eq!(
+                source
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<RowWriterFailure>()
+                    .unwrap()
+                    .0,
+                9,
+            );
+            assert_eq!(polls, usize::from(limit >= header.len()));
+            assert_eq!(writer.output, first_row.as_bytes()[..limit]);
+        }
     }
 }
