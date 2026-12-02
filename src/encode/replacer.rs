@@ -75,7 +75,6 @@ enum ReplacerFrame {
     Object {
         remaining: std::vec::IntoIter<(String, JsonValue)>,
         result: JsonObject,
-        key: Option<String>,
     },
 }
 
@@ -137,13 +136,10 @@ impl ReplacerWalk {
                 self.path.push(PathSegment::Index(index));
                 value
             }),
-            ReplacerFrame::Object { remaining, key, .. } => {
-                remaining.next().map(|(name, value)| {
-                    self.path.push(PathSegment::Key(name.clone()));
-                    *key = Some(name);
-                    value
-                })
-            }
+            ReplacerFrame::Object { remaining, .. } => remaining.next().map(|(key, value)| {
+                self.path.push(PathSegment::Key(key));
+                value
+            }),
         };
         if let Some(value) = value {
             self.awaiting_value = true;
@@ -176,24 +172,25 @@ impl ReplacerWalk {
             JsonValue::Object(entries) => self.stack.push(ReplacerFrame::Object {
                 remaining: entries.into_iter(),
                 result: Vec::new(),
-                key: None,
             }),
             JsonValue::Primitive(_) => self.finish(Some(value)),
         }
     }
 
     fn finish(&mut self, value: Option<JsonValue>) {
+        let segment = self.path.pop();
         match self.stack.last_mut() {
             Some(ReplacerFrame::Array { result, .. }) => result.extend(value),
-            Some(ReplacerFrame::Object { result, key, .. }) => {
-                let key = key.take().expect("visited object child has its original key");
+            Some(ReplacerFrame::Object { result, .. }) => {
+                let Some(PathSegment::Key(key)) = segment else {
+                    unreachable!("visited object child has its original key");
+                };
                 if let Some(value) = value {
                     result.push((key, value));
                 }
             }
             None => self.result = value,
         }
-        self.path.pop();
     }
 }
 
@@ -214,9 +211,7 @@ impl Drop for ReplacerWalk {
                         discard_value(value);
                     }
                 }
-                ReplacerFrame::Object {
-                    remaining, result, ..
-                } => {
+                ReplacerFrame::Object { remaining, result } => {
                     for (_, value) in remaining.chain(result) {
                         discard_value(value);
                     }
