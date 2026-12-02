@@ -500,6 +500,14 @@ validate the whole document, including array counts and trailing input. To get a
 `try_decode_from_reader(reader, options)`. Both APIs are available in the zero-dependency
 core. For sources that already produce fallible UTF-8 lines, use `decode_stream_from_lines`.
 
+For a root array, `decode_array_items_from_reader(reader, options)` yields one
+`Result<JsonValue>` per element. It handles inline arrays, tabular rows, and mixed
+lists. Each element uses the same duplicate-key resolution and optional safe path
+expansion as `try_decode_from_reader`. The decoder releases each element to the
+caller before building the next. The current input line and the largest individual
+element still need to fit in memory. Drain the iterator to detect a late error,
+including a row-count mismatch or unexpected content after the array.
+
 For buffered files or stdin, `write_json_from_toon` performs the line adaptation and event
 formatting without collecting JSON chunks or a complete value. It is available in the
 zero-dependency core. TOON parsing options and JSON output indentation are independent:

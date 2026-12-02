@@ -71,12 +71,7 @@ fn depth_error() -> ToonError {
 /// Returns an error in strict mode when path expansion encounters a conflict,
 /// or when recursion depth exceeds the hard limit.
 pub fn expand_paths_safe(value: NodeValue, strict: bool) -> Result<NodeValue> {
-    let mut expansion = PathExpansion::new(value, strict);
-    loop {
-        if let Some(value) = expansion.step()? {
-            return Ok(value);
-        }
-    }
+    PathExpansion::new(value, strict).finish()
 }
 
 /// Check the expanded depth before constructing a subtree. Checking only the completed tree
@@ -160,15 +155,27 @@ pub(crate) struct PathExpansion {
 
 impl PathExpansion {
     pub(crate) fn new(value: NodeValue, strict: bool) -> Self {
+        Self::with_ancestors(value, strict, 0)
+    }
+
+    pub(crate) fn with_ancestors(value: NodeValue, strict: bool, ancestors: usize) -> Self {
         Self {
             tasks: vec![ExpandTask::Value {
                 value,
-                depth: 0,
-                nesting: 0,
+                depth: ancestors,
+                nesting: ancestors,
             }],
             completed: None,
             converter: None,
             strict,
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Result<NodeValue> {
+        loop {
+            if let Some(value) = self.step()? {
+                return Ok(value);
+            }
         }
     }
 

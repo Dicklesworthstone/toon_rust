@@ -463,6 +463,14 @@ impl NodeBuilder {
         Ok(())
     }
 
+    /// Once attached, a root-array item cannot receive later object fragments.
+    pub(crate) fn take_root_array_item(&mut self) -> Option<NodeValue> {
+        match self.state.stack.as_mut_slice() {
+            [BuildContext::Array { items }] => items.pop(),
+            _ => None,
+        }
+    }
+
     /// Accept an event without walking or discarding its completed subtrees.
     /// Drain `step_pending` before accepting another event or finalizing the document.
     pub(crate) fn begin_push(&mut self, event: JsonStreamEvent) -> Result<()> {
