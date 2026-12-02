@@ -116,6 +116,222 @@ pub fn try_encode_lines_iter(
     Ok(EncodeLines::new(value, resolved))
 }
 
+/// Write a root array from fallible items without collecting the complete array.
+///
+/// The array uses expanded list form, including for primitive or uniform object items.
+/// This fixes its layout before reading the source; each item can contain arbitrary nested
+/// values and uses ordinary TOON formatting within that list item. For flat tables with a
+/// known schema, [`write_toon_from_rows`] provides the more compact tabular representation.
+///
+/// Options and the declared count are validated before converting the source or writing.
+/// Replacers are rejected because a root-array callback would require the complete array.
+/// The header is written before requesting items. Each accepted item is normalized and
+/// depth-checked beneath the root array, then completely written before reading another.
+/// One final source read checks for excess items or a terminal source error.
+///
+/// Additional memory depends on one item and the encoder's layout metadata. Wide inline
+/// arrays within an item use the ordinary writer's chunked output. The caller controls
+/// buffering, flushing, and any final newline. Input, count, depth, and output errors can
+/// leave a partial document; no further items are requested after an error. Custom source
+/// conversions, polling, and disposal remain the source's responsibility.
+///
+/// # Errors
+///
+/// Returns an error for invalid options, a replacer, an excessive declared count, a count
+/// mismatch, or excessive item nesting. Source errors and original writer errors propagate.
+pub fn write_toon_from_array_items<T>(
+    length: usize,
+    items: impl IntoIterator<Item = Result<T>>,
+    options: Option<EncodeOptions>,
+    writer: &mut (impl std::io::Write + ?Sized),
+) -> Result<()>
+where
+    T: Into<JsonValue>,
+{
+    let (header, resolved) = prepare_array_item_encoding(length, options)?;
+    writer.write_all(header.as_bytes())?;
+    let mut items = ArrayItems::new(items.into_iter(), length, resolved);
+    while let Some(item) = items.next_encoder() {
+        let item = item?;
+        writer.write_all(b"\n")?;
+        item.write_to(writer)?;
+    }
+    Ok(())
+}
+
+/// Lazy TOON lines for a counted source of root-array items.
+///
+/// Construct this with [`try_encode_array_items_lines`]. The first line is the array header,
+/// without reading the source. Later calls format one line of the current item; the next
+/// item is not requested until all of the current item's lines have been consumed. Lines
+/// exclude their newline separators. Dropping the iterator stops further source requests.
+///
+/// Drain the iterator to check the declared count and terminal source errors. An error is
+/// yielded once and releases the source, after which the iterator remains exhausted. Line
+/// iteration buffers one complete output line; [`write_toon_from_array_items`] can write
+/// wide inline arrays in chunks instead.
+pub struct EncodeArrayItemLines<I: Iterator> {
+    items: ArrayItems<I>,
+    header: Option<String>,
+    current: Option<EncodeLines>,
+}
+
+/// Prepare lazy TOON lines from a counted, fallible source of arbitrary array items.
+///
+/// Uses the same expanded-list layout, normalization, and validation as
+/// [`write_toon_from_array_items`]. Construction validates options and the count before
+/// converting the source into an iterator, and does not request any items. Nested values
+/// are checked only when requested, with the enclosing root array included in their depth.
+///
+/// # Errors
+///
+/// Returns an error for invalid options, a replacer, or an excessive declared count. Item
+/// nesting, actual counts, and source errors are checked lazily and yielded once.
+///
+/// ```
+/// use toon::encode::try_encode_array_items_lines;
+/// use toon::JsonValue;
+///
+/// let items = [Ok(JsonValue::from(true)), Ok(JsonValue::Array(vec![]))];
+/// let lines = try_encode_array_items_lines(2, items, None)?;
+/// assert_eq!(lines.collect::<toon::error::Result<Vec<_>>>()?,
+///            ["[2]:", "  - true", "  - [0]:"]);
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn try_encode_array_items_lines<T, I>(
+    length: usize,
+    items: I,
+    options: Option<EncodeOptions>,
+) -> Result<EncodeArrayItemLines<I::IntoIter>>
+where
+    T: Into<JsonValue>,
+    I: IntoIterator<Item = Result<T>>,
+{
+    let (header, resolved) = prepare_array_item_encoding(length, options)?;
+    Ok(EncodeArrayItemLines {
+        items: ArrayItems::new(items.into_iter(), length, resolved),
+        header: Some(header),
+        current: None,
+    })
+}
+
+impl<I, T> Iterator for EncodeArrayItemLines<I>
+where
+    I: Iterator<Item = Result<T>>,
+    T: Into<JsonValue>,
+{
+    type Item = Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(header) = self.header.take() {
+            return Some(Ok(header));
+        }
+        loop {
+            if let Some(current) = &mut self.current {
+                if let Some(line) = current.next() {
+                    return Some(Ok(line));
+                }
+                self.current = None;
+            }
+            match self.items.next_encoder()? {
+                Ok(item) => self.current = Some(item),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+}
+
+impl<I, T> FusedIterator for EncodeArrayItemLines<I>
+where
+    I: Iterator<Item = Result<T>>,
+    T: Into<JsonValue>,
+{
+}
+
+fn prepare_array_item_encoding(
+    length: usize,
+    options: Option<EncodeOptions>,
+) -> Result<(String, ResolvedEncodeOptions)> {
+    use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH;
+    use crate::error::ToonError;
+
+    let resolved = try_resolve_encode_options(options)?;
+    if resolved.replacer.is_some() {
+        return Err(ToonError::message(
+            "Replacers are not supported when encoding streamed array items",
+        ));
+    }
+    if length > MAX_DECLARED_ARRAY_LENGTH {
+        return Err(ToonError::message(format!(
+            "Declared array length {length} exceeds maximum allowed ({MAX_DECLARED_ARRAY_LENGTH})"
+        )));
+    }
+    let header = primitives::format_header(length, None, None, resolved.delimiter);
+    Ok((header, resolved))
+}
+
+struct ArrayItems<I: Iterator> {
+    source: Option<I>,
+    options: ResolvedEncodeOptions,
+    length: usize,
+    accepted: usize,
+}
+
+impl<I: Iterator> ArrayItems<I> {
+    const fn new(source: I, length: usize, options: ResolvedEncodeOptions) -> Self {
+        Self {
+            source: Some(source),
+            options,
+            length,
+            accepted: 0,
+        }
+    }
+
+    fn next_encoder<T>(&mut self) -> Option<Result<EncodeLines>>
+    where
+        I: Iterator<Item = Result<T>>,
+        T: Into<JsonValue>,
+    {
+        use crate::error::ToonError;
+
+        let item = self.source.as_mut()?.next();
+        let result = match item {
+            Some(Ok(item)) => {
+                // Own the core tree even when the count is already exceeded, so a deep
+                // rejected item is dismantled iteratively instead of overflowing Drop.
+                let item = item.into();
+                if self.accepted == self.length {
+                    discard_value(item);
+                    Err(ToonError::message(format!(
+                        "Expected {} array items, but found more",
+                        self.length
+                    )))
+                } else {
+                    // The enclosing root array consumes one level of the nesting budget.
+                    try_normalize_json_value(item, 1).map(|item| {
+                        self.accepted += 1;
+                        EncodeLines::from_array_item(item, self.options.clone())
+                    })
+                }
+            }
+            Some(Err(error)) => Err(error),
+            None => {
+                self.source = None;
+                return (self.accepted != self.length).then(|| {
+                    Err(ToonError::message(format!(
+                        "Expected {} array items, but got {}",
+                        self.length, self.accepted
+                    )))
+                });
+            }
+        };
+        if result.is_err() {
+            self.source = None;
+        }
+        Some(result)
+    }
+}
+
 /// Write a root tabular array from fallible, positional rows without collecting the table.
 ///
 /// The schema supplies column names in output order, and each row must contain exactly
@@ -305,7 +521,9 @@ fn prepare_row_encoding<S: AsRef<str>>(
     let mut unique = std::collections::HashSet::with_capacity(names.len());
     for &name in &names {
         if !unique.insert(name) {
-            return Err(ToonError::message(format!("Duplicate tabular field {name:?}")));
+            return Err(ToonError::message(format!(
+                "Duplicate tabular field {name:?}"
+            )));
         }
     }
     let encoded_fields: Vec<String> = names.iter().map(|name| encode_key(name)).collect();
@@ -639,6 +857,500 @@ mod tests {
     use crate::options::DecodeOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn array_item_sources_share_nested_formatting_and_normalization() {
+        let items = vec![
+            JsonValue::Object(vec![
+                ("name".into(), JsonValue::from("Ada")),
+                (
+                    "nested".into(),
+                    JsonValue::Object(vec![("ready".into(), JsonValue::from(true))]),
+                ),
+                (
+                    "scores".into(),
+                    JsonValue::Array(vec![JsonValue::from(1.0), JsonValue::from(2.0)]),
+                ),
+            ]),
+            JsonValue::Array(vec![JsonValue::Object(vec![(
+                "id".into(),
+                JsonValue::from(7.0),
+            )])]),
+            JsonValue::Object(vec![]),
+            JsonValue::Array(vec![]),
+            JsonValue::from("a,b|c\t\"é"),
+            JsonValue::Primitive(JsonPrimitive::Number(f64::INFINITY)),
+            JsonValue::Primitive(JsonPrimitive::Number(-0.0)),
+        ];
+        let expected = normalize::normalize_json_value(JsonValue::Array(items.clone()));
+        for delimiter in [',', '|', '\t'] {
+            for indent in [1, 2, 4] {
+                for folding in [
+                    crate::options::KeyFoldingMode::Off,
+                    crate::options::KeyFoldingMode::Safe,
+                ] {
+                    let options = Some(EncodeOptions {
+                        delimiter: Some(delimiter),
+                        indent: Some(indent),
+                        key_folding: Some(folding),
+                        ..Default::default()
+                    });
+                    let mut output = Vec::new();
+                    let writer: &mut dyn std::io::Write = &mut output;
+                    write_toon_from_array_items(
+                        items.len(),
+                        items.iter().cloned().map(Ok),
+                        options.clone(),
+                        writer,
+                    )
+                    .unwrap();
+                    let lines = try_encode_array_items_lines(
+                        items.len(),
+                        items.iter().cloned().map(Ok),
+                        options.clone(),
+                    )
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                    assert_eq!(output, lines.join("\n").as_bytes());
+                    // A heterogeneous owned array selects the same list layout.
+                    assert_eq!(
+                        output,
+                        try_encode(expected.clone(), options).unwrap().as_bytes()
+                    );
+                    assert_eq!(
+                        crate::try_decode(
+                            std::str::from_utf8(&output).unwrap(),
+                            Some(DecodeOptions {
+                                indent: Some(indent),
+                                expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap(),
+                        expected
+                    );
+                }
+            }
+            let options = Some(EncodeOptions {
+                delimiter: Some(delimiter),
+                ..Default::default()
+            });
+            let empty = try_encode_array_items_lines(
+                0,
+                std::iter::empty::<Result<JsonValue>>(),
+                options.clone(),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+            assert_eq!(
+                empty,
+                [try_encode(JsonValue::Array(vec![]), options).unwrap()]
+            );
+        }
+    }
+
+    #[test]
+    fn array_item_lines_compose_with_root_array_decoding() {
+        let input = b"[2]{id,user.name}:\n  1,Ada\n  2,Lin";
+        let items = crate::decode_array_items_from_reader(
+            input.as_slice(),
+            Some(DecodeOptions {
+                expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+                ..Default::default()
+            }),
+        );
+        let mut output = Vec::new();
+        write_toon_from_array_items(2, items, None, &mut output).unwrap();
+        assert_eq!(
+            output,
+            b"[2]:\n  - id: 1\n    user:\n      name: Ada\n  - id: 2\n    user:\n      name: Lin"
+        );
+    }
+
+    #[test]
+    fn array_item_lines_request_one_item_at_a_time_and_release_the_source() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Source {
+            reads: Rc<Cell<usize>>,
+            drops: Rc<Cell<usize>>,
+        }
+        impl Iterator for Source {
+            type Item = Result<JsonValue>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                let read = self.reads.get();
+                self.reads.set(read + 1);
+                match read {
+                    0 => Some(Ok(JsonValue::Object(vec![
+                        (
+                            "child".into(),
+                            JsonValue::Object(vec![("value".into(), JsonValue::from(1.0))]),
+                        ),
+                        ("tail".into(), JsonValue::from(false)),
+                    ]))),
+                    1 => Some(Ok(JsonValue::from(true))),
+                    2 => None,
+                    _ => panic!("source was polled after EOF"),
+                }
+            }
+        }
+        impl Drop for Source {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let reads = Rc::new(Cell::new(0));
+        let drops = Rc::new(Cell::new(0));
+        let mut lines = try_encode_array_items_lines(
+            2,
+            Source {
+                reads: Rc::clone(&reads),
+                drops: Rc::clone(&drops),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reads.get(), 0);
+        assert_eq!(lines.next().unwrap().unwrap(), "[2]:");
+        assert_eq!(reads.get(), 0);
+        for line in ["  - child:", "      value: 1", "    tail: false"] {
+            assert_eq!(lines.next().unwrap().unwrap(), line);
+            assert_eq!(reads.get(), 1);
+        }
+        assert_eq!(lines.next().unwrap().unwrap(), "  - true");
+        assert_eq!(reads.get(), 2);
+        assert!(lines.next().is_none());
+        assert_eq!(reads.get(), 3);
+        assert_eq!(drops.get(), 1);
+        assert!(lines.next().is_none());
+        assert_eq!(reads.get(), 3);
+
+        reads.set(0);
+        drops.set(0);
+        let mut lines = try_encode_array_items_lines(
+            2,
+            Source {
+                reads: Rc::clone(&reads),
+                drops: Rc::clone(&drops),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(lines.next().unwrap().is_ok());
+        assert!(lines.next().unwrap().is_ok());
+        drop(lines);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn array_item_configuration_and_header_errors_do_not_access_the_source() {
+        struct Unconverted;
+        impl IntoIterator for Unconverted {
+            type Item = Result<JsonValue>;
+            type IntoIter = std::iter::Empty<Self::Item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                panic!("invalid configuration must not convert the source")
+            }
+        }
+
+        struct FailedHeader;
+        impl std::io::Write for FailedHeader {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("header write failed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("caller owns flushing")
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&calls);
+        let replacer: crate::EncodeReplacer = Arc::new(move |_, value, _| {
+            called.fetch_add(1, Ordering::SeqCst);
+            Some(value.clone())
+        });
+        for (length, options, message) in [
+            (
+                1,
+                EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                },
+                "Indentation size",
+            ),
+            (
+                1,
+                EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                },
+                "Invalid delimiter",
+            ),
+            (
+                1,
+                EncodeOptions {
+                    replacer: Some(replacer),
+                    ..Default::default()
+                },
+                "Replacers are not supported",
+            ),
+            (
+                crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH + 1,
+                EncodeOptions::default(),
+                "exceeds maximum allowed",
+            ),
+        ] {
+            let error = try_encode_array_items_lines(length, Unconverted, Some(options.clone()))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(message));
+            let mut output = b"unchanged".to_vec();
+            let error =
+                write_toon_from_array_items(length, Unconverted, Some(options), &mut output)
+                    .unwrap_err();
+            assert!(error.to_string().contains(message));
+            assert_eq!(output, b"unchanged");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let error =
+            write_toon_from_array_items(1, Unconverted, None, &mut FailedHeader).unwrap_err();
+        assert!(error.to_string().contains("header write failed"));
+    }
+
+    #[test]
+    fn array_item_count_and_source_errors_are_fused_without_extra_reads() {
+        use crate::error::ToonError;
+        use std::cell::Cell;
+
+        #[derive(Debug)]
+        struct SourceFailure;
+        impl std::fmt::Display for SourceFailure {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("terminal item source failure")
+            }
+        }
+        impl std::error::Error for SourceFailure {}
+
+        for (declared, actual, message) in
+            [(2, 1, "got 1"), (1, 2, "found more"), (0, 1, "found more")]
+        {
+            let reads = Cell::new(0);
+            let source = std::iter::from_fn(|| {
+                let read = reads.get();
+                reads.set(read + 1);
+                assert!(read <= actual, "read after first EOF");
+                (read < actual).then_some(Ok(true))
+            });
+            let mut lines = try_encode_array_items_lines(declared, source, None).unwrap();
+            assert_eq!(lines.next().unwrap().unwrap(), format!("[{declared}]:"));
+            for _ in 0..declared.min(actual) {
+                assert_eq!(lines.next().unwrap().unwrap(), "  - true");
+            }
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
+            let terminal_reads = reads.get();
+            assert!(lines.next().is_none());
+            assert!(lines.next().is_none());
+            assert_eq!(reads.get(), terminal_reads);
+        }
+
+        for declared in [0, 1] {
+            let reads = Cell::new(0);
+            let source = std::iter::from_fn(|| {
+                let read = reads.get();
+                reads.set(read + 1);
+                if read < declared {
+                    Some(Ok(JsonValue::from(true)))
+                } else {
+                    assert_eq!(read, declared, "polled after terminal source error");
+                    Some(Err(std::io::Error::other(SourceFailure).into()))
+                }
+            });
+            let mut output = Vec::new();
+            let error =
+                write_toon_from_array_items(declared, source, None, &mut output).unwrap_err();
+            let ToonError::Io { source, .. } = error else {
+                panic!("original source I/O error was not retained");
+            };
+            assert!(source.get_ref().unwrap().is::<SourceFailure>());
+            assert_eq!(reads.get(), declared + 1);
+            let expected = if declared == 0 {
+                "[0]:"
+            } else {
+                "[1]:\n  - true"
+            };
+            assert_eq!(output, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn array_item_writer_finishes_each_item_before_reading_the_next() {
+        use std::cell::Cell;
+
+        struct CountWrites<'a>(&'a Cell<usize>);
+        impl std::io::Write for CountWrites<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.set(self.0.get() + bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("caller owns flushing")
+            }
+        }
+
+        struct ChunkWrites(usize);
+        impl std::io::Write for ChunkWrites {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.max(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("caller owns flushing")
+            }
+        }
+
+        const LENGTH: usize = 100_000;
+        let written = Cell::new(0);
+        let reads = Cell::new(0);
+        let header_length = format!("[{LENGTH}]:").len();
+        let source = std::iter::from_fn(|| {
+            let read = reads.get();
+            assert_eq!(written.get(), header_length + read * b"\n  - true".len());
+            assert!(read <= LENGTH);
+            reads.set(read + 1);
+            (read < LENGTH).then_some(Ok(true))
+        });
+        write_toon_from_array_items(LENGTH, source, None, &mut CountWrites(&written)).unwrap();
+        assert_eq!(reads.get(), LENGTH + 1);
+        assert_eq!(written.get(), header_length + LENGTH * b"\n  - true".len());
+
+        let item = JsonValue::Array(vec![JsonValue::from(true); 20_000]);
+        let mut writer = ChunkWrites(0);
+        write_toon_from_array_items(1, [Ok(item)], None, &mut writer).unwrap();
+        assert!(writer.0 <= 8 * 1024 + b",true".len());
+    }
+
+    #[test]
+    fn array_item_writer_preserves_partial_write_errors_and_stops_the_source() {
+        use crate::error::ToonError;
+        use std::cell::Cell;
+
+        #[derive(Debug)]
+        struct WriteFailure;
+        impl std::fmt::Display for WriteFailure {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("array item sink closed")
+            }
+        }
+        impl std::error::Error for WriteFailure {}
+
+        struct PartialWriter {
+            remaining: usize,
+            output: Vec<u8>,
+            failed: bool,
+        }
+        impl std::io::Write for PartialWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(!self.failed, "write retried after a terminal error");
+                if self.remaining == 0 {
+                    self.failed = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        WriteFailure,
+                    ));
+                }
+                let count = self.remaining.min(bytes.len());
+                self.output.extend_from_slice(&bytes[..count]);
+                self.remaining -= count;
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("caller owns flushing")
+            }
+        }
+
+        let reads = Cell::new(0);
+        let source = std::iter::from_fn(|| {
+            assert_eq!(reads.get(), 0, "read another item after an output failure");
+            reads.set(1);
+            Some(Ok(JsonValue::Array(vec![JsonValue::from(true); 1_000])))
+        });
+        let mut writer = PartialWriter {
+            remaining: 32,
+            output: Vec::new(),
+            failed: false,
+        };
+        let error = write_toon_from_array_items(2, source, None, &mut writer).unwrap_err();
+        let ToonError::Io { source, .. } = error else {
+            panic!("original writer I/O error was not retained");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(source.get_ref().unwrap().is::<WriteFailure>());
+        assert_eq!(reads.get(), 1);
+        assert!(writer.failed);
+        assert_eq!(writer.output.len(), 32);
+        assert!(writer.output.starts_with(b"[2]:\n  - [1000]: true,true"));
+    }
+
+    #[test]
+    fn array_item_depth_includes_the_enclosing_root_array() {
+        for shape in [
+            NestedShape::Arrays,
+            NestedShape::Objects,
+            NestedShape::Mixed,
+        ] {
+            let item = nested_value(MAX_NESTING_DEPTH - 1, shape);
+            let expected = JsonValue::Array(vec![item.clone()]);
+            let mut output = Vec::new();
+            write_toon_from_array_items(1, [Ok(item)], None, &mut output).unwrap();
+            assert_eq!(
+                crate::try_decode(std::str::from_utf8(&output).unwrap(), None).unwrap(),
+                expected
+            );
+
+            let item = nested_value(MAX_NESTING_DEPTH, shape);
+            let mut output = Vec::new();
+            assert!(write_toon_from_array_items(1, [Ok(item)], None, &mut output).is_err());
+            assert_eq!(output, b"[1]:");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn array_item_sources_discard_rejected_deep_items_without_recursion() {
+        assert_in_subprocess(
+            "encode::tests::array_item_sources_discard_rejected_deep_items_without_recursion",
+            || {
+                for length in [0, 1] {
+                    let item = nested_value(20_000, NestedShape::Arrays);
+                    let mut lines = try_encode_array_items_lines(length, [Ok(item)], None).unwrap();
+                    assert!(lines.next().unwrap().is_ok());
+                    let error = lines.next().unwrap().unwrap_err().to_string();
+                    assert!(error.contains(if length == 0 {
+                        "found more"
+                    } else {
+                        "Nesting depth"
+                    }));
+                    assert!(lines.next().is_none());
+                }
+            },
+        );
+    }
 
     #[derive(Clone, Copy)]
     enum NestedShape {
@@ -1341,7 +2053,10 @@ mod tests {
         ])];
         let mut output = Vec::new();
         write_toon_from_rows(&fields, 1, rows, None, &mut output).unwrap();
-        assert_eq!(output, b"[1]{nan,positive,negative,zero}:\n  null,null,null,0");
+        assert_eq!(
+            output,
+            b"[1]{nan,positive,negative,zero}:\n  null,null,null,0"
+        );
 
         for delimiter in [',', '\t', '|'] {
             let options = EncodeOptions {
@@ -1461,8 +2176,7 @@ mod tests {
                 }
             });
             let mut output = Vec::new();
-            let error =
-                write_toon_from_rows(&["ok"], length, rows, None, &mut output).unwrap_err();
+            let error = write_toon_from_rows(&["ok"], length, rows, None, &mut output).unwrap_err();
             let expected = if length == 1 {
                 "Expected 1 tabular rows, but found more"
             } else {
@@ -1526,7 +2240,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(polls.get(), COUNT + 1);
-        assert_eq!(bytes_written.get(), header.len() + COUNT * b"\n  true".len());
+        assert_eq!(
+            bytes_written.get(),
+            header.len() + COUNT * b"\n  true".len()
+        );
     }
 
     #[derive(Debug)]
@@ -1557,8 +2274,7 @@ mod tests {
                 }
             });
             let mut output = Vec::new();
-            let error =
-                write_toon_from_rows(&["ok"], length, rows, None, &mut output).unwrap_err();
+            let error = write_toon_from_rows(&["ok"], length, rows, None, &mut output).unwrap_err();
             let source = match error {
                 crate::error::ToonError::Io {
                     operation, source, ..
@@ -1676,9 +2392,8 @@ mod tests {
             }
         }
 
-        let error =
-            write_toon_from_rows(&["ok"], 1, UnusedRowConversion, None, &mut HeaderFailure)
-                .unwrap_err();
+        let error = write_toon_from_rows(&["ok"], 1, UnusedRowConversion, None, &mut HeaderFailure)
+            .unwrap_err();
         let crate::error::ToonError::Io { source, .. } = error else {
             panic!("expected the original header-write error");
         };
@@ -1774,21 +2489,9 @@ mod tests {
             ("complete", 1, None),
             ("short", 2, Some("Expected 2 tabular rows, but got 1")),
             ("width", 2, Some("Tabular row 2 has 0 values; expected 1")),
-            (
-                "excess",
-                1,
-                Some("Expected 1 tabular rows, but found more"),
-            ),
-            (
-                "source",
-                2,
-                Some("read row: row writer failure 11"),
-            ),
-            (
-                "late source",
-                1,
-                Some("read row: row writer failure 11"),
-            ),
+            ("excess", 1, Some("Expected 1 tabular rows, but found more")),
+            ("source", 2, Some("read row: row writer failure 11")),
+            ("late source", 1, Some("read row: row writer failure 11")),
         ] {
             let polls = Cell::new(0);
             let rows = std::iter::from_fn(|| {
@@ -1896,10 +2599,9 @@ mod tests {
                             strict: Some(true),
                         }),
                     );
-                    let node = crate::decode::event_builder::build_node_from_fallible_events(
-                        events, true,
-                    )
-                    .unwrap();
+                    let node =
+                        crate::decode::event_builder::build_node_from_fallible_events(events, true)
+                            .unwrap();
                     let expected = JsonValue::Array(
                         rows[..length]
                             .iter()
@@ -1937,11 +2639,7 @@ mod tests {
             fn as_ref(&self) -> &str {
                 let previous = self.calls.get();
                 self.calls.set(previous + 1);
-                if previous == 0 {
-                    self.value
-                } else {
-                    "changed"
-                }
+                if previous == 0 { self.value } else { "changed" }
             }
         }
 

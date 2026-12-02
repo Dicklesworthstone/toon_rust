@@ -43,6 +43,7 @@ pub(crate) enum EncodeStep {
 #[derive(Clone)]
 enum EncodeFrame {
     Root(JsonValue),
+    ArrayItem(JsonValue),
     ObjectKeys(ObjectPreparation),
     Object {
         entries: std::vec::IntoIter<(String, JsonValue)>,
@@ -432,6 +433,14 @@ impl EncodeLines {
         }
     }
 
+    /// Encode one normalized, validated item beneath an already emitted root-array header.
+    pub(crate) fn from_array_item(value: JsonValue, options: ResolvedEncodeOptions) -> Self {
+        Self {
+            options,
+            stack: vec![EncodeFrame::ArrayItem(value)],
+        }
+    }
+
     /// Write the remaining TOON lines directly to a byte sink.
     ///
     /// Lines are separated by a single newline, with no leading or trailing separator.
@@ -451,9 +460,7 @@ impl EncodeLines {
             if matches!(
                 self.stack.last(),
                 Some(
-                    EncodeFrame::Inline(_)
-                        | EncodeFrame::TableHeader(_)
-                        | EncodeFrame::TableRow(_)
+                    EncodeFrame::Inline(_) | EncodeFrame::TableHeader(_) | EncodeFrame::TableRow(_)
                 )
             ) {
                 if !first {
@@ -495,13 +502,14 @@ impl EncodeLines {
     pub fn is_empty(&self) -> bool {
         self.stack.iter().all(|frame| match frame {
             EncodeFrame::Root(JsonValue::Object(entries)) => entries.is_empty(),
-            EncodeFrame::Root(_) => false,
-            EncodeFrame::ObjectKeys(preparation) => preparation.entries.is_empty(),
-            EncodeFrame::Object { entries, .. } => entries.len() == 0,
-            EncodeFrame::ArrayLayout(_)
+            EncodeFrame::Root(_)
+            | EncodeFrame::ArrayItem(_)
+            | EncodeFrame::ArrayLayout(_)
             | EncodeFrame::Inline(_)
             | EncodeFrame::TableHeader(_)
             | EncodeFrame::TableRow(_) => false,
+            EncodeFrame::ObjectKeys(preparation) => preparation.entries.is_empty(),
+            EncodeFrame::Object { entries, .. } => entries.len() == 0,
             EncodeFrame::List { items, .. } => items.len() == 0,
             EncodeFrame::Tabular { rows, .. } => rows.len() == 0,
             EncodeFrame::RetireKeys(_) | EncodeFrame::RetireStrings(_) => true,
@@ -622,14 +630,9 @@ impl EncodeLines {
                 &encode_primitive(&primitive, self.options.delimiter),
                 self.options.indent,
             )),
-            JsonValue::Array(items) => self.begin_array(
-                Some(encoded_key),
-                items,
-                depth,
-                false,
-                depth + 1,
-                true,
-            ),
+            JsonValue::Array(items) => {
+                self.begin_array(Some(encoded_key), items, depth, false, depth + 1, true)
+            }
             JsonValue::Object(entries) => {
                 if !entries.is_empty() {
                     let mut child_context = self.object_context(depth + 1);
@@ -722,11 +725,8 @@ impl EncodeLines {
         let scan = std::mem::replace(&mut layout.scan, ArrayScan::Start);
         layout.scan = match scan {
             ArrayScan::Start => match layout.items.first() {
-                None => return self.finish_array(layout, None),
                 Some(JsonValue::Primitive(_)) => ArrayScan::Primitives(1),
-                Some(JsonValue::Object(entries))
-                    if layout.allow_tabular && !entries.is_empty() =>
-                {
+                Some(JsonValue::Object(entries)) if layout.allow_tabular && !entries.is_empty() => {
                     ArrayScan::Tabular {
                         row: 0,
                         column: 0,
@@ -734,7 +734,7 @@ impl EncodeLines {
                         seen: HashMap::new(),
                     }
                 }
-                Some(_) => return self.finish_array(layout, None),
+                _ => return self.finish_array(layout, None),
             },
             ArrayScan::Primitives(next) => {
                 if next == layout.items.len() {
@@ -808,13 +808,8 @@ impl EncodeLines {
         }
     }
 
-    fn first_object_field_step(
-        &mut self,
-        key: String,
-        value: JsonValue,
-        depth: usize,
-    ) -> EncodeStep {
-        let encoded_key = encode_key(&key);
+    fn first_object_field_step(&mut self, key: &str, value: JsonValue, depth: usize) -> EncodeStep {
+        let encoded_key = encode_key(key);
         match value {
             JsonValue::Primitive(primitive) => EncodeStep::Line(indented_list_item_key_value(
                 depth,
@@ -822,14 +817,9 @@ impl EncodeLines {
                 &encode_primitive(&primitive, self.options.delimiter),
                 self.options.indent,
             )),
-            JsonValue::Array(items) => self.begin_array(
-                Some(encoded_key),
-                items,
-                depth,
-                true,
-                depth + 2,
-                true,
-            ),
+            JsonValue::Array(items) => {
+                self.begin_array(Some(encoded_key), items, depth, true, depth + 2, true)
+            }
             JsonValue::Object(entries) => {
                 if !entries.is_empty() {
                     let context = self.object_context(depth + 2);
@@ -889,19 +879,17 @@ impl EncodeLines {
             None => EncodeStep::Done,
             Some(frame) => match frame {
                 EncodeFrame::Root(value) => match value {
-                    JsonValue::Primitive(primitive) => EncodeStep::Line(encode_primitive(
-                        &primitive,
-                        self.options.delimiter,
-                    )),
-                    JsonValue::Array(items) => {
-                        self.begin_array(None, items, 0, false, 1, true)
+                    JsonValue::Primitive(primitive) => {
+                        EncodeStep::Line(encode_primitive(&primitive, self.options.delimiter))
                     }
+                    JsonValue::Array(items) => self.begin_array(None, items, 0, false, 1, true),
                     JsonValue::Object(entries) => {
                         let context = self.object_context(0);
                         self.push_object(entries, context);
                         EncodeStep::Continue
                     }
                 },
+                EncodeFrame::ArrayItem(value) => self.list_item_step(value, 1),
                 EncodeFrame::ObjectKeys(preparation) => self.object_keys_step(preparation),
                 EncodeFrame::Object {
                     mut entries,
@@ -915,7 +903,7 @@ impl EncodeLines {
                             first_list_item_depth: None,
                         });
                         if let Some(depth) = first_list_item_depth {
-                            self.first_object_field_step(key, value, depth)
+                            self.first_object_field_step(&key, value, depth)
                         } else {
                             self.field_step(key, value, context)
                         }
@@ -944,27 +932,20 @@ impl EncodeLines {
                     depth,
                 } => {
                     if let Some(JsonValue::Object(entries)) = rows.next() {
-                        let row = TableRow::new(
-                            entries,
-                            Arc::clone(&header),
-                            depth,
-                            self.options.indent,
-                        );
+                        let row =
+                            TableRow::new(entries, Arc::clone(&header), depth, self.options.indent);
                         self.stack.push(EncodeFrame::Tabular {
                             rows,
                             header,
                             depth,
                         });
                         self.stack.push(EncodeFrame::TableRow(row));
-                        EncodeStep::Continue
-                    } else {
-                        if let Ok(header) = Arc::try_unwrap(header)
-                            && !header.is_empty()
-                        {
-                            self.stack.push(EncodeFrame::RetireStrings(header));
-                        }
-                        EncodeStep::Continue
+                    } else if let Ok(header) = Arc::try_unwrap(header)
+                        && !header.is_empty()
+                    {
+                        self.stack.push(EncodeFrame::RetireStrings(header));
                     }
+                    EncodeStep::Continue
                 }
                 EncodeFrame::RetireKeys(mut index) => {
                     if index.retire_one() {
@@ -1144,7 +1125,10 @@ mod tests {
             assert!(matches!(lines.step(), EncodeStep::Continue));
             assert!(!lines.is_empty());
         }
-        assert_eq!(lines.clone().collect::<Vec<_>>(), [expected.clone()]);
+        assert_eq!(
+            lines.clone().collect::<Vec<_>>(),
+            std::slice::from_ref(&expected)
+        );
         assert_eq!(lines.next(), Some(expected));
         assert!(lines.is_empty());
         assert!(!lines.has_pending_work());
@@ -1171,7 +1155,10 @@ mod tests {
         assert!(!lines.is_empty());
         let expected = format!(
             "[256]: {}",
-            (0..256).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+            (0..256)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
         );
         let mut output = Vec::new();
         lines.clone().write_to(&mut output).unwrap();
@@ -1246,7 +1233,10 @@ mod tests {
             format!("[2]{{{}}}:", keys.join(",")),
             format!(
                 "  {}",
-                (0..192).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+                (0..192)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
             ),
             format!(
                 "  {}",
@@ -1836,7 +1826,11 @@ mod tests {
                 .collect();
             for position in 0..3 {
                 let (input, mut expected, row_indent) = match position {
-                    0 => (table.clone(), vec![format!("[3{marker}]{{{fields}}}:")], "  "),
+                    0 => (
+                        table.clone(),
+                        vec![format!("[3{marker}]{{{fields}}}:")],
+                        "  ",
+                    ),
                     1 => (
                         JsonValue::Object(vec![("items".into(), table.clone())]),
                         vec![format!("items[3{marker}]{{{fields}}}:")],
@@ -1886,9 +1880,7 @@ mod tests {
         let rows = (0..2)
             .map(|row| {
                 let mut entries: JsonObject = (0_i64..192)
-                    .map(|column| {
-                        (format!("c{column}"), JsonValue::from(row * 1_000 + column))
-                    })
+                    .map(|column| (format!("c{column}"), JsonValue::from(row * 1_000 + column)))
                     .collect();
                 if row == 1 {
                     entries.reverse();
@@ -1900,7 +1892,10 @@ mod tests {
             format!("[2]{{{}}}:", keys.join(",")),
             format!(
                 "  {}",
-                (0..192).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+                (0..192)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
             ),
             format!(
                 "  {}",
@@ -2063,7 +2058,9 @@ mod tests {
     #[test]
     fn tabular_chunk_errors_stop_header_and_reordered_row_progress() {
         let fields: Arc<Vec<String>> = Arc::new(
-            (0..4_096).map(|column| format!("field:{column:04}")).collect(),
+            (0..4_096)
+                .map(|column| format!("field:{column:04}"))
+                .collect(),
         );
         let mut header = TableHeader {
             fields: Arc::clone(&fields),
@@ -2078,7 +2075,10 @@ mod tests {
         let error = header.write_remaining(',', &mut writer).unwrap_err();
         assert_table_writer_error(&error);
         assert_eq!(writer.writes, 2);
-        assert!(header.next < fields.len(), "failed writes must stop formatting");
+        assert!(
+            header.next < fields.len(),
+            "failed writes must stop formatting"
+        );
         let expected_header = format!(
             "[1]{{{}}}:",
             fields
@@ -2139,6 +2139,6 @@ mod tests {
         .unwrap_err();
         assert_table_writer_error(&error);
         assert_eq!(writer.writes, 1);
-        assert!(writer.bytes.is_empty());
+        assert_eq!(writer.bytes, [] as [u8; 0]);
     }
 }

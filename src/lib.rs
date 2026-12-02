@@ -24,10 +24,11 @@ pub use decode::{
     try_decode_stream_sync,
 };
 pub use encode::{
-    EncodeEvents, EncodeLines, EncodeRowLines, encode, encode_lines, encode_lines_iter,
-    encode_stream_events, encode_stream_events_iter, try_encode, try_encode_lines,
-    try_encode_lines_iter, try_encode_rows_lines, try_encode_stream_events,
-    try_encode_stream_events_iter, write_toon_from_rows,
+    EncodeArrayItemLines, EncodeEvents, EncodeLines, EncodeRowLines, encode, encode_lines,
+    encode_lines_iter, encode_stream_events, encode_stream_events_iter, try_encode,
+    try_encode_array_items_lines, try_encode_lines, try_encode_lines_iter, try_encode_rows_lines,
+    try_encode_stream_events, try_encode_stream_events_iter, write_toon_from_array_items,
+    write_toon_from_rows,
 };
 pub use json::{json_stringify, write_json};
 #[cfg(feature = "serde")]

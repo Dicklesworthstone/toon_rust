@@ -613,6 +613,41 @@ fn main() -> toon::error::Result<()> {
 }
 ```
 
+For nested or heterogeneous records with a known count, `write_toon_from_array_items`
+accepts a fallible source of values and retains only the current item. The root array uses
+expanded list form so it can start writing without inspecting later items. Nested values
+still use the ordinary encoder's inline, tabular, and list layouts, quoting, normalization,
+and optional key folding:
+
+```rust
+use toon::{JsonValue, write_toon_from_array_items};
+
+fn main() -> toon::error::Result<()> {
+    let items = [
+        Ok(JsonValue::Object(vec![("name".into(), JsonValue::from("Ada"))])),
+        Ok(JsonValue::Array(vec![JsonValue::from(true), JsonValue::from(false)])),
+    ];
+    let mut output = Vec::new();
+    write_toon_from_array_items(2, items, None, &mut output)?;
+    assert_eq!(output, b"[2]:\n  - name: Ada\n  - [2]: true,false");
+    Ok(())
+}
+```
+
+`try_encode_array_items_lines` provides the same conversion as a fallible line iterator.
+Its first item is the array header, without reading a source item; subsequent calls consume
+the current item's lines before requesting another item. Both APIs count the enclosing root
+array toward the nesting limit and validate the declared count, including a final lookahead
+for surplus items or source errors. Replacers are rejected because their root callback would
+require the complete array. Dropping the line iterator stops source requests; draining it
+checks the entire document. Late input, count, nesting, or output errors can leave partial
+output. The direct writer leaves flushing and any final newline to the caller.
+
+These encoders compose with `decode_array_items_from_reader` for transformations that retain
+one decoded record at a time, in addition to the decoder's current input line. The caller
+must supply the resulting item count; changing the number of records requires knowing that
+count before the header is emitted.
+
 With the `serde` feature, `write_toon_from_json(reader, options, writer)` converts in the other
 direction. It validates the complete JSON value before writing and retains that value to choose
 array layouts and lengths. It reads the source through a bounded buffer, retains scratch for
