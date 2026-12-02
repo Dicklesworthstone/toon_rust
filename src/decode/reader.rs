@@ -48,19 +48,11 @@ pub(crate) fn reader_lines(
     reader: impl BufRead,
     read_error: impl Fn(io::Error) -> ToonError,
 ) -> impl Iterator<Item = Result<String>> {
-    // Leave CR for the scanner. BufRead::lines would strip it a second time.
-    FirstEofReader::new(reader)
-        .split(b'\n')
-        .enumerate()
-        .map(move |(index, bytes)| {
-            let bytes = bytes.map_err(&read_error)?;
-            let mut text = String::from_utf8(bytes)
-                .map_err(|error| read_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
-            if index == 0 && text.starts_with('\u{feff}') {
-                text.drain(..'\u{feff}'.len_utf8());
-            }
-            Ok(text)
-        })
+    // Leave document framing (initial BOM and CRLF) to the shared scanner.
+    FirstEofReader::new(reader).split(b'\n').map(move |bytes| {
+        String::from_utf8(bytes.map_err(&read_error)?)
+            .map_err(|error| read_error(io::Error::new(io::ErrorKind::InvalidData, error)))
+    })
 }
 
 /// Remember EOF at the buffer boundary, including while `split` collects its final line.

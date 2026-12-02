@@ -27,7 +27,8 @@ pub use async_decode::{
 /// Try to decode a TOON string into a JSON value, returning a Result.
 ///
 /// This is the fallible version of [`decode`]. Use this when you want to handle
-/// decoding errors gracefully instead of panicking.
+/// decoding errors gracefully instead of panicking. All TOON input adapters accept
+/// one optional UTF-8 byte-order mark at the start of the first physical line.
 ///
 /// # Errors
 ///
@@ -169,4 +170,45 @@ pub async fn decode_stream(
     try_decode_stream(lines, options)
         .await
         .unwrap_or_else(|err| panic!("{err}"))
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn exactly_one_initial_bom_is_framing_across_input_adapters() {
+        for (input, canonical) in [
+            ("\u{feff}", ""),
+            ("\u{feff}42", "42"),
+            ("\u{feff}[2]: 1,2", "[2]: 1,2"),
+            ("\u{feff}\"key x\": value", "\"key x\": value"),
+            ("\u{feff}\r\na: 1", "a: 1"),
+            ("\u{feff}\u{feff}42", "\"\u{feff}42\""),
+            ("\n\u{feff}42", "\"\u{feff}42\""),
+            ("a: \u{feff}42", "a: \"\u{feff}42\""),
+            ("\"\u{feff}42\"", "\"\u{feff}42\""),
+        ] {
+            let expected = try_decode(canonical, None).unwrap();
+            let lines = || input.split('\n').map(str::to_owned);
+            assert_eq!(try_decode(input, None).unwrap(), expected, "{input:?}");
+            assert_eq!(try_decode_from_lines(lines(), None).unwrap(), expected);
+            assert_eq!(
+                try_decode_from_reader(input.as_bytes(), None).unwrap(),
+                expected
+            );
+            let expected_events =
+                try_decode_stream_sync(canonical.lines().map(str::to_owned), None).unwrap();
+            assert_eq!(
+                try_decode_stream_sync(lines(), None).unwrap(),
+                expected_events
+            );
+            assert_eq!(
+                decode_stream_from_reader(input.as_bytes(), None)
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap(),
+                expected_events
+            );
+        }
+    }
 }

@@ -59,6 +59,14 @@ pub(crate) fn parse_line_with_tabular_context(
     state.line_number += 1;
     let line_number = state.line_number;
 
+    // A signature belongs to the document, not the first key or scalar. Strip it
+    // exactly once, before blank-line, indentation and root-form detection.
+    let raw = if line_number == 1 {
+        raw.strip_prefix('\u{feff}').unwrap_or(raw)
+    } else {
+        raw
+    };
+
     // CRLF input: the CR belongs to the line ending, not to the content. Without this a bare
     // list item arrived as `-\r` and was not recognised, while other constructs trimmed it.
     let raw = raw.strip_suffix('\r').unwrap_or(raw);
