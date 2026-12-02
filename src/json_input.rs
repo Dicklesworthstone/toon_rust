@@ -166,9 +166,7 @@ impl<R: BufRead> Read for JsonNumberReader<R> {
             let Some(byte) = self.peek()? else {
                 return Ok(0);
             };
-            if self.state == JsonScanState::Value
-                && matches!(byte, b'-' | b'0'..=b'9')
-            {
+            if self.state == JsonScanState::Value && matches!(byte, b'-' | b'0'..=b'9') {
                 if let Err(error) = self.read_number() {
                     self.number.clear();
                     return Err(error);
@@ -210,9 +208,7 @@ impl NumberState {
             }
             (Self::Zero | Self::Integer, b'.') => Some(Self::Point),
             (Self::Point | Self::Fraction, b'0'..=b'9') => Some(Self::Fraction),
-            (Self::Zero | Self::Integer | Self::Fraction, b'e' | b'E') => {
-                Some(Self::Exponent)
-            }
+            (Self::Zero | Self::Integer | Self::Fraction, b'e' | b'E') => Some(Self::Exponent),
             (Self::Exponent, b'+' | b'-') => Some(Self::ExponentSign),
             (Self::Exponent | Self::ExponentSign | Self::ExponentDigits, b'0'..=b'9') => {
                 Some(Self::ExponentDigits)
@@ -240,7 +236,10 @@ fn number_overflows(number: &[u8]) -> bool {
         (&number[..index], &number[index + 1..])
     });
     let mantissa = mantissa.strip_prefix(b"-").unwrap_or(mantissa);
-    let Some(first) = mantissa.iter().position(|&byte| matches!(byte, b'1'..=b'9')) else {
+    let Some(first) = mantissa
+        .iter()
+        .position(|&byte| matches!(byte, b'1'..=b'9'))
+    else {
         return false;
     };
     let point = mantissa
@@ -500,12 +499,12 @@ mod tests {
             let expected = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
             let actual = parse_json_str(input).unwrap_err();
             assert_eq!(actual.to_string(), expected.to_string(), "input {input:?}");
-            let actual = serde_json::from_reader::<_, serde_json::Value>(
-                JsonNumberReader::new(input.as_bytes()),
-            )
+            let actual = serde_json::from_reader::<_, serde_json::Value>(JsonNumberReader::new(
+                input.as_bytes(),
+            ))
             .unwrap_err();
-            let expected = serde_json::from_reader::<_, serde_json::Value>(input.as_bytes())
-                .unwrap_err();
+            let expected =
+                serde_json::from_reader::<_, serde_json::Value>(input.as_bytes()).unwrap_err();
             assert_eq!(actual.to_string(), expected.to_string(), "input {input:?}");
         }
         let input = "{\n  \"x\": 1e400,\n  \"y\": ]\n}";
@@ -620,16 +619,15 @@ mod tests {
             (format!("1e-{}", "9".repeat(1000)), Some(0.0)),
         ] {
             let string_value = parse_json_str(&input).unwrap();
-            let reader_value: serde_json::Value = serde_json::from_reader(
-                JsonNumberReader::new(BufReader::with_capacity(
+            let reader_value: serde_json::Value =
+                serde_json::from_reader(JsonNumberReader::new(BufReader::with_capacity(
                     7,
                     Chunked {
                         remaining: input.as_bytes(),
                         size: 3,
                     },
-                )),
-            )
-            .unwrap();
+                )))
+                .unwrap();
             assert_eq!(reader_value, string_value);
             if let Some(expected) = expected {
                 assert_eq!(string_value.as_f64(), Some(expected));

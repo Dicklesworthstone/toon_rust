@@ -213,7 +213,10 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
             let result = if args.stats {
                 // Count the raw source before BOM removal and the actual formatted output.
                 let mut reader = BufReader::new(CountedReader::new(reader, &mut input_count));
-                decode(&mut reader, &mut CountedWriter::new(writer, &mut output_count))
+                decode(
+                    &mut reader,
+                    &mut CountedWriter::new(writer, &mut output_count),
+                )
             } else {
                 decode(reader, writer)
             };
@@ -273,7 +276,12 @@ fn read_materialized_input<T>(
     convert: impl FnOnce(&mut dyn BufRead, &dyn Fn(io::Error) -> ToonError) -> Result<T>,
 ) -> Result<(T, usize)> {
     if args.is_stdin() {
-        materialize_reader(io::stdin().lock(), args.stats, ToonError::stdin_read, convert)
+        materialize_reader(
+            io::stdin().lock(),
+            args.stats,
+            ToonError::stdin_read,
+            convert,
+        )
     } else {
         let path = args
             .input

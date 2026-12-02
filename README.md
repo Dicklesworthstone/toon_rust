@@ -777,6 +777,34 @@ async fn consume(lines: impl Stream<Item = Result<String>>) -> Result<()> {
 }
 ```
 
+For a root array, `toon::decode::AsyncDecodeArrayStream::new(lines, options)` yields
+one complete `Result<JsonValue>` per element instead of retaining the complete array.
+Inline, tabular, and mixed list input have the same duplicate-key resolution and optional
+safe path expansion as the synchronous array-item decoder:
+
+```rust
+use asupersync::stream::{Stream, StreamExt};
+use toon::decode::AsyncDecodeArrayStream;
+use toon::error::Result;
+
+async fn consume_records(lines: impl Stream<Item = Result<String>>) -> Result<()> {
+    let mut records = AsyncDecodeArrayStream::new(lines, None);
+    while let Some(record) = records.next().await {
+        println!("{}", toon::json_stringify(&record?, 0));
+    }
+    Ok(())
+}
+```
+
+Construction does not poll the source, and sources need not implement `Unpin`. Item
+attachment, duplicate merges, safe expansion, and conversion yield cooperatively before
+requesting another event. Source readiness is forwarded through the caller's task context.
+The current line and individual record must fit in memory. Drain the stream to check the
+declared count and trailing input: a late error cannot retract earlier records. Errors
+appear once; errors, EOF, and cancellation release the source and stop further polling.
+Individual source polls, headers, cells, allocations, and cancellation teardown still run
+synchronously.
+
 `toon::decode::try_decode_from_async_lines(lines, options).await` builds a complete
 `JsonValue` directly from the same asynchronous source, including duplicate-object merging
 and optional safe path expansion. It retains the resulting value, without a separate event

@@ -1,13 +1,101 @@
 //! Incremental materialization of the elements of a root array.
 
-use super::event_builder::{NodeBuilder, node_to_json};
+use super::event_builder::{NodeBuilder, NodeValue, TreeConverter};
 use super::expand::PathExpansion;
 use super::reader::decode_stream_from_reader;
 use crate::error::{Result, ToonError};
-use crate::options::{DecodeOptions, DecodeStreamOptions, ExpandPathsMode, resolve_decode_options};
+use crate::options::{
+    DecodeOptions, DecodeStreamOptions, ExpandPathsMode, ResolvedDecodeOptions,
+    resolve_decode_options,
+};
 use crate::{JsonStreamEvent, JsonValue};
 use std::io::BufRead;
 use std::iter::FusedIterator;
+
+/// One bounded materialization step, shared by synchronous and asynchronous consumers.
+pub(super) enum ArrayItemStep {
+    NeedsEvent,
+    Continue,
+    Item(JsonValue),
+}
+
+enum ItemWork {
+    Idle,
+    Attaching,
+    Expanding(PathExpansion),
+    Converting(TreeConverter<NodeValue>),
+}
+
+pub(super) struct ArrayItemBuilder {
+    builder: NodeBuilder,
+    work: ItemWork,
+    started: bool,
+    strict: bool,
+    expand_paths: ExpandPathsMode,
+}
+
+impl ArrayItemBuilder {
+    pub(super) fn new(options: &ResolvedDecodeOptions) -> Self {
+        Self {
+            builder: NodeBuilder::with_options(options),
+            work: ItemWork::Idle,
+            started: false,
+            strict: options.strict,
+            expand_paths: options.expand_paths,
+        }
+    }
+
+    /// Accept the next event only after the previous item and its private indexes are gone.
+    pub(super) fn push(&mut self, event: JsonStreamEvent) -> Result<()> {
+        if !self.started {
+            if !matches!(event, JsonStreamEvent::StartArray { .. }) {
+                return Err(ToonError::message("Expected a root TOON array"));
+            }
+            self.started = true;
+        }
+        self.builder.begin_push(event)?;
+        self.work = ItemWork::Attaching;
+        Ok(())
+    }
+
+    pub(super) fn step(&mut self) -> Result<ArrayItemStep> {
+        match &mut self.work {
+            ItemWork::Idle => return Ok(ArrayItemStep::NeedsEvent),
+            ItemWork::Attaching => {
+                if self.builder.step_pending()?.is_some() {
+                    let Some(item) = self.builder.take_root_array_item() else {
+                        self.work = ItemWork::Idle;
+                        return Ok(ArrayItemStep::NeedsEvent);
+                    };
+                    self.work = if self.expand_paths == ExpandPathsMode::Safe {
+                        // The enclosing root array counts towards both expansion limits.
+                        ItemWork::Expanding(PathExpansion::with_ancestors(item, self.strict, 1))
+                    } else {
+                        ItemWork::Converting(TreeConverter::new(item))
+                    };
+                }
+            }
+            ItemWork::Expanding(expansion) => {
+                if let Some(item) = expansion.step()? {
+                    self.work = ItemWork::Converting(TreeConverter::new(item));
+                }
+            }
+            ItemWork::Converting(converter) => {
+                if let Some(item) = converter.step() {
+                    self.work = ItemWork::Idle;
+                    return Ok(ArrayItemStep::Item(item));
+                }
+            }
+        }
+        Ok(ArrayItemStep::Continue)
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        // Every completed item has already been removed, so finalizing the remaining root
+        // only validates the end events and processes an empty array.
+        self.builder.finish().map(|_| ())
+    }
+}
 
 /// Decode the elements of a root TOON array one at a time.
 ///
@@ -37,47 +125,36 @@ pub fn decode_array_items_from_reader(
     options: Option<DecodeOptions>,
 ) -> impl FusedIterator<Item = Result<JsonValue>> {
     let options = resolve_decode_options(options);
-    let mut events = decode_stream_from_reader(
+    let events = decode_stream_from_reader(
         reader,
         Some(DecodeStreamOptions {
             indent: Some(options.indent),
             strict: Some(options.strict),
         }),
     );
-    let mut building = Some(NodeBuilder::with_options(&options));
-    let mut started = false;
+    let mut state = Some((events, ArrayItemBuilder::new(&options)));
     std::iter::from_fn(move || {
-        // Restore the builder only when yielding a complete item. Errors and EOF are final.
-        let mut builder = building.take()?;
-        for event in events.by_ref() {
-            let event = match event {
-                Ok(event) => event,
+        // Restore the state only when yielding an item. Terminal paths release the source.
+        let (mut events, mut builder) = state.take()?;
+        loop {
+            match builder.step() {
                 Err(error) => return Some(Err(error)),
-            };
-            if !started {
-                if !matches!(event, JsonStreamEvent::StartArray { .. }) {
-                    return Some(Err(ToonError::message("Expected a root TOON array")));
-                }
-                started = true;
-            }
-            if let Err(error) = builder.push(event) {
-                return Some(Err(error));
-            }
-            if let Some(item) = builder.take_root_array_item() {
-                let value = if options.expand_paths == ExpandPathsMode::Safe {
-                    // The enclosing root array counts towards both expansion depth limits.
-                    match PathExpansion::with_ancestors(item, options.strict, 1).finish() {
-                        Ok(value) => value,
-                        Err(error) => return Some(Err(error)),
+                Ok(ArrayItemStep::NeedsEvent) => match events.next() {
+                    Some(Ok(event)) => {
+                        if let Err(error) = builder.push(event) {
+                            return Some(Err(error));
+                        }
                     }
-                } else {
-                    item
-                };
-                building = Some(builder);
-                return Some(Ok(node_to_json(value)));
+                    Some(Err(error)) => return Some(Err(error)),
+                    None => return builder.finish().err().map(Err),
+                },
+                Ok(ArrayItemStep::Continue) => {}
+                Ok(ArrayItemStep::Item(item)) => {
+                    state = Some((events, builder));
+                    return Some(Ok(item));
+                }
             }
         }
-        builder.finish().err().map(Err)
     })
     .fuse()
 }
@@ -87,6 +164,73 @@ mod tests {
     use super::*;
     use crate::try_decode;
     use std::io::Cursor;
+
+    #[test]
+    fn wide_items_yield_during_attachment_expansion_and_conversion() {
+        let count = 512;
+        let options = resolve_decode_options(Some(DecodeOptions {
+            expand_paths: Some(ExpandPathsMode::Safe),
+            ..Default::default()
+        }));
+        let mut builder = ArrayItemBuilder::new(&options);
+        let events = std::iter::once(JsonStreamEvent::StartArray { length: 1 })
+            .chain(std::iter::once(JsonStreamEvent::StartObject))
+            .chain((0..count).flat_map(|position| {
+                [
+                    JsonStreamEvent::Key {
+                        key: format!("record.field{position}"),
+                        was_quoted: false,
+                    },
+                    JsonStreamEvent::Primitive {
+                        value: crate::JsonPrimitive::Bool(true),
+                    },
+                ]
+            }));
+        for event in events {
+            builder.push(event).unwrap();
+            while matches!(builder.step().unwrap(), ArrayItemStep::Continue) {}
+        }
+        builder.push(JsonStreamEvent::EndObject).unwrap();
+        for _ in 0..64 {
+            assert!(matches!(builder.step().unwrap(), ArrayItemStep::Continue));
+            assert!(matches!(builder.work, ItemWork::Attaching));
+        }
+        while matches!(builder.work, ItemWork::Attaching) {
+            assert!(matches!(builder.step().unwrap(), ArrayItemStep::Continue));
+        }
+        for _ in 0..64 {
+            assert!(matches!(builder.step().unwrap(), ArrayItemStep::Continue));
+            assert!(matches!(builder.work, ItemWork::Expanding(_)));
+        }
+        while matches!(builder.work, ItemWork::Expanding(_)) {
+            assert!(matches!(builder.step().unwrap(), ArrayItemStep::Continue));
+        }
+        for _ in 0..64 {
+            assert!(matches!(builder.step().unwrap(), ArrayItemStep::Continue));
+            assert!(matches!(builder.work, ItemWork::Converting(_)));
+        }
+        let actual = loop {
+            match builder.step().unwrap() {
+                ArrayItemStep::Item(item) => break item,
+                ArrayItemStep::Continue => {}
+                ArrayItemStep::NeedsEvent => panic!("item must finish before another input event"),
+            }
+        };
+        assert_eq!(
+            actual,
+            JsonValue::Object(vec![(
+                "record".into(),
+                JsonValue::Object(
+                    (0..count)
+                        .map(|position| (format!("field{position}"), true.into()))
+                        .collect()
+                ),
+            )])
+        );
+        builder.push(JsonStreamEvent::EndArray).unwrap();
+        assert!(matches!(builder.step().unwrap(), ArrayItemStep::NeedsEvent));
+        builder.finish().unwrap();
+    }
 
     #[test]
     fn each_layout_matches_materialized_items_with_both_expansion_modes() {

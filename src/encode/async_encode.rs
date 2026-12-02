@@ -57,11 +57,15 @@ impl PendingInput {
     }
 
     const fn as_value(&self) -> &JsonValue {
-        self.0.as_ref().expect("pending input has not been consumed")
+        self.0
+            .as_ref()
+            .expect("pending input has not been consumed")
     }
 
     const fn as_value_mut(&mut self) -> &mut JsonValue {
-        self.0.as_mut().expect("pending input has not been consumed")
+        self.0
+            .as_mut()
+            .expect("pending input has not been consumed")
     }
 }
 
@@ -1240,7 +1244,10 @@ mod tests {
                 Poll::Ready(Some(_)) => panic!("metadata retirement must not emit output"),
             }
         }
-        assert!(retirement_yields > 0, "wide index retirement must cooperate");
+        assert!(
+            retirement_yields > 0,
+            "wide index retirement must cooperate"
+        );
         assert_eq!(
             counter.0.load(Ordering::Relaxed),
             before_retirement + retirement_yields
@@ -1378,7 +1385,10 @@ mod tests {
         let expected = crate::encode::encode_stream_events(value.clone(), Some(options.clone()));
         let (result, yields) = complete_future(try_encode_events_async(value, Some(options)));
         let events = result.unwrap();
-        assert!(yields > 1, "preparation and event collection both cooperate");
+        assert!(
+            yields > 1,
+            "preparation and event collection both cooperate"
+        );
         assert_eq!(events, expected);
         assert!(events.iter().any(|event| matches!(
             event,
@@ -1418,8 +1428,14 @@ mod tests {
             None,
         ));
         assert_send(try_encode_async(LocalInput(Rc::clone(&conversions)), None));
-        assert_send(try_encode_lines_async(LocalInput(Rc::clone(&conversions)), None));
-        assert_send(try_encode_events_async(LocalInput(Rc::clone(&conversions)), None));
+        assert_send(try_encode_lines_async(
+            LocalInput(Rc::clone(&conversions)),
+            None,
+        ));
+        assert_send(try_encode_events_async(
+            LocalInput(Rc::clone(&conversions)),
+            None,
+        ));
         assert_eq!(conversions.get(), 5);
 
         let value = JsonValue::Array(
@@ -1442,12 +1458,17 @@ mod tests {
         assert_eq!(line_yields, 2);
         assert_eq!(event_yields, 2);
         let lines = lines.unwrap();
-        assert_eq!(lines.index, 0, "preparation does not format or collect output");
+        assert_eq!(
+            lines.index, 0,
+            "preparation does not format or collect output"
+        );
         assert_eq!(collect_lines(lines), expected_lines);
         assert_eq!(collect_events(events.unwrap()), expected_events);
 
-        let (scalar, yields) =
-            complete_future(AsyncEncodeStream::try_new_async(JsonValue::from(true), None));
+        let (scalar, yields) = complete_future(AsyncEncodeStream::try_new_async(
+            JsonValue::from(true),
+            None,
+        ));
         assert_eq!(yields, 0);
         assert_eq!(collect_lines(scalar.unwrap()), ["true"]);
         let (scalar, yields) = complete_future(AsyncEncodeEventStream::try_new_async(
@@ -1477,7 +1498,10 @@ mod tests {
                 key_folding: Some(KeyFoldingMode::Safe),
                 delimiter: Some('|'),
                 replacer: Some(Arc::new(move |key, value, path| {
-                    observed.lock().unwrap().push((key.to_string(), path.to_vec()));
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push((key.to_string(), path.to_vec()));
                     if path.is_empty()
                         || matches!(path.last(), Some(PathSegment::Index(index))
                             if index.is_multiple_of(2))
@@ -1503,7 +1527,9 @@ mod tests {
                 (
                     "items".into(),
                     JsonValue::Array(vec![
-                        JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(f64::NAN));
+                        JsonValue::Primitive(
+                            StringOrNumberOrBoolOrNull::Number(f64::NAN)
+                        );
                         130
                     ]),
                 ),
@@ -1512,8 +1538,7 @@ mod tests {
             ]),
         )]);
         let (sync_options, sync_visits) = options();
-        let expected_lines =
-            crate::encode::encode_lines(value.clone(), Some(sync_options));
+        let expected_lines = crate::encode::encode_lines(value.clone(), Some(sync_options));
         let expected_visits = sync_visits.lock().unwrap().clone();
         let (sync_options, _) = options();
         let expected_events =
@@ -1553,13 +1578,19 @@ mod tests {
         }
 
         let options = EncodeOptions {
-            replacer: Some(Arc::new(|_, _, _| panic!("invalid input must skip callbacks"))),
+            replacer: Some(Arc::new(|_, _, _| {
+                panic!("invalid input must skip callbacks")
+            })),
             ..Default::default()
         };
-        let (lines, line_yields) =
-            complete_future(AsyncEncodeStream::try_new_async(input(), Some(options.clone())));
-        let (events, event_yields) =
-            complete_future(AsyncEncodeEventStream::try_new_async(input(), Some(options)));
+        let (lines, line_yields) = complete_future(AsyncEncodeStream::try_new_async(
+            input(),
+            Some(options.clone()),
+        ));
+        let (events, event_yields) = complete_future(AsyncEncodeEventStream::try_new_async(
+            input(),
+            Some(options),
+        ));
         assert!(line_yields >= 4);
         assert!(event_yields >= 4);
         for error in [lines.err().unwrap(), events.err().unwrap()] {
@@ -1878,12 +1909,27 @@ mod tests {
             for (prefix, length, ending, expected) in [
                 (1, 1, "eof", None),
                 (1, 2, "eof", Some("Expected 2 tabular rows, but got 1")),
-                (1, 2, "width", Some("Tabular row 2 has 0 values; expected 1")),
-                (1, 1, "width", Some("Expected 1 tabular rows, but found more")),
+                (
+                    1,
+                    2,
+                    "width",
+                    Some("Tabular row 2 has 0 values; expected 1"),
+                ),
+                (
+                    1,
+                    1,
+                    "width",
+                    Some("Expected 1 tabular rows, but found more"),
+                ),
                 (1, 2, "error", Some("read rows: row source failure")),
                 (1, 1, "error", Some("read rows: row source failure")),
                 (0, 0, "eof", None),
-                (0, 0, "width", Some("Expected 0 tabular rows, but found more")),
+                (
+                    0,
+                    0,
+                    "width",
+                    Some("Expected 0 tabular rows, but found more"),
+                ),
                 (0, 0, "error", Some("read rows: row source failure")),
             ] {
                 let reads = Cell::new(0);
@@ -1955,10 +2001,8 @@ mod tests {
         fn async_rows_yield_between_ready_batches_and_forward_source_wakes() {
             let length = 2 * ITEMS_PER_YIELD + 3;
             for defer in [false, true] {
-                let (source, probe) = RowSource::new(
-                    (0..length).map(|_| Ok([JsonPrimitive::Bool(true)])),
-                    defer,
-                );
+                let (source, probe) =
+                    RowSource::new((0..length).map(|_| Ok([JsonPrimitive::Bool(true)])), defer);
                 let mut stream =
                     AsyncEncodeRowStream::try_new(&["ok"], length, source, None).unwrap();
                 let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
@@ -2050,11 +2094,7 @@ mod tests {
                 fn as_ref(&self) -> &str {
                     let previous = self.calls.get();
                     self.calls.set(previous + 1);
-                    if previous == 0 {
-                        self.value
-                    } else {
-                        "changed"
-                    }
+                    if previous == 0 { self.value } else { "changed" }
                 }
             }
 
@@ -2067,11 +2107,7 @@ mod tests {
                 fn as_ref(&self) -> &[JsonPrimitive] {
                     let previous = self.calls.get();
                     self.calls.set(previous + 1);
-                    if previous == 0 {
-                        &self.values
-                    } else {
-                        &[]
-                    }
+                    if previous == 0 { &self.values } else { &[] }
                 }
             }
 
@@ -2086,7 +2122,10 @@ mod tests {
             };
             let (source, _) = RowSource::new(std::iter::once(Ok(row)), true);
             let stream = AsyncEncodeRowStream::try_new(&fields, 1, source, None).unwrap();
-            assert_eq!(collect(stream).unwrap(), ["[1]{first,second}:", "  true,false"]);
+            assert_eq!(
+                collect(stream).unwrap(),
+                ["[1]{first,second}:", "  true,false"]
+            );
             assert_eq!(calls.get(), 1);
             for field in fields {
                 assert_eq!(field.calls.get(), 1);

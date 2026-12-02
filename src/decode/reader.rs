@@ -44,7 +44,7 @@ fn toon_read_error(error: io::Error) -> ToonError {
     ToonError::io("Failed to read TOON input", None, error)
 }
 
-pub(crate) fn reader_lines(
+pub fn reader_lines(
     reader: impl BufRead,
     read_error: impl Fn(io::Error) -> ToonError,
 ) -> impl Iterator<Item = Result<String>> {
@@ -57,7 +57,7 @@ pub(crate) fn reader_lines(
 
 /// Remember EOF at the buffer boundary, including while `split` collects its final line.
 /// Fusing the line iterator alone is too late: it still yields a line after observing EOF.
-pub(crate) struct FirstEofReader<R> {
+pub struct FirstEofReader<R> {
     inner: R,
     finished: bool,
 }

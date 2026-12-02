@@ -464,8 +464,10 @@ mod tests {
             panic!("expected retained root array");
         };
         assert_eq!(items[0], JsonValue::Primitive(JsonPrimitive::Null));
-        assert!(matches!(items[2], JsonValue::Primitive(JsonPrimitive::Number(number))
-            if number.to_bits() == (-0.0_f64).to_bits()));
+        assert!(
+            matches!(items[2], JsonValue::Primitive(JsonPrimitive::Number(number))
+            if number.to_bits() == (-0.0_f64).to_bits())
+        );
 
         let mut steps = NormalizationSteps::checked(&mut value, 0);
         let error = steps.by_ref().find_map(std::result::Result::err).unwrap();
@@ -479,8 +481,10 @@ mod tests {
         let JsonValue::Array(items) = &value else {
             panic!("expected retained root array");
         };
-        assert!(matches!(items[2], JsonValue::Primitive(JsonPrimitive::Number(number))
-            if number.to_bits() == (-0.0_f64).to_bits()));
+        assert!(
+            matches!(items[2], JsonValue::Primitive(JsonPrimitive::Number(number))
+            if number.to_bits() == (-0.0_f64).to_bits())
+        );
         discard_value(value);
     }
 

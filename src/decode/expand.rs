@@ -736,7 +736,12 @@ mod tests {
             "decode::expand::tests::deep_inputs_return_original_errors_and_dispose_unvisited_siblings",
             || {
                 for shape in [NestedShape::Arrays, NestedShape::Objects, NestedShape::Mixed] {
-                    assert!(expand_paths_safe(nested_input(20_000, shape), true).is_err());
+                    assert_eq!(
+                        expand_paths_safe(nested_input(20_000, shape), true)
+                            .unwrap_err()
+                            .to_string(),
+                        "Nesting depth exceeds 127 levels after path expansion"
+                    );
                 }
 
                 // The first conflict wins even though a later field is far too deep.
@@ -785,7 +790,7 @@ mod tests {
         assert_small_stack_subprocess(
             "decode::expand::tests::dropping_partial_expansion_disposes_all_unvisited_inputs",
             || {
-                for steps in 0..8 {
+                for steps in (0..8).chain([10, 64]) {
                     for array_root in [true, false] {
                         let first = nested_input(20_000, NestedShape::Mixed);
                         let second = nested_input(20_000, NestedShape::Objects);

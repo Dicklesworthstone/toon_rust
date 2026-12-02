@@ -379,11 +379,13 @@ mod tests {
                     StringOrNumberOrBoolOrNull::Number(value)) if value.is_nan()));
                 None
             } else {
-                let JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(number)) = value
-                else {
+                let JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(number)) = value else {
                     panic!("callback must see the original child number");
                 };
-                observed.lock().unwrap().push((key.to_string(), number.to_bits()));
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((key.to_string(), number.to_bits()));
                 Some(value.clone())
             }
         });
@@ -392,13 +394,19 @@ mod tests {
         let observations = observations.lock().unwrap().clone();
         assert_eq!(
             observations,
-            [("zero".into(), (-0.0_f64).to_bits()), ("nan".into(), f64::NAN.to_bits())]
+            [
+                ("zero".into(), (-0.0_f64).to_bits()),
+                ("nan".into(), f64::NAN.to_bits())
+            ]
         );
         assert_eq!(
             result,
             JsonValue::Object(vec![
                 ("zero".into(), n(0.0)),
-                ("nan".into(), JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null)),
+                (
+                    "nan".into(),
+                    JsonValue::Primitive(StringOrNumberOrBoolOrNull::Null)
+                ),
             ])
         );
     }
