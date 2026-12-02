@@ -66,6 +66,9 @@ fn depth_error() -> ToonError {
 
 /// Expand dotted keys into nested objects (safe mode).
 ///
+/// Excessive or abandoned input subtrees are disposed of without recursive stack growth;
+/// validation follows source order without a preliminary whole-tree traversal.
+///
 /// # Errors
 ///
 /// Returns an error in strict mode when path expansion encounters a conflict,
@@ -86,11 +89,96 @@ fn check_expanded_depth(nesting: usize) -> Result<()> {
     Ok(())
 }
 
+/// Public callers can construct trees deeper than the parser permits. Keep every unvisited
+/// subtree guarded until its own depth check runs, including siblings abandoned by an error.
+struct NodeInput(Option<NodeValue>);
+
+impl NodeInput {
+    const fn new(value: NodeValue) -> Self {
+        Self(Some(value))
+    }
+
+    const fn get(&self) -> &NodeValue {
+        self.0.as_ref().expect("expansion input has not been consumed")
+    }
+
+    const fn take(&mut self) -> NodeValue {
+        self.0.take().expect("expansion input has not been consumed")
+    }
+}
+
+impl Drop for NodeInput {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            discard_input(value);
+        }
+    }
+}
+
+struct ArrayInput(std::vec::IntoIter<NodeValue>);
+
+impl ArrayInput {
+    fn next(&mut self) -> Option<NodeInput> {
+        self.0.next().map(NodeInput::new)
+    }
+}
+
+impl Drop for ArrayInput {
+    fn drop(&mut self) {
+        for value in self.0.by_ref() {
+            discard_input(value);
+        }
+    }
+}
+
+enum InputChildren {
+    Array(std::vec::IntoIter<NodeValue>),
+    Object(std::vec::IntoIter<(String, NodeValue)>),
+}
+
+/// Retain ancestor iterators instead of recursively dropping children or collecting every
+/// sibling into a second work list. Auxiliary storage depends on depth, not tree width.
+fn discard_input(mut value: NodeValue) {
+    let mut ancestors = Vec::new();
+    loop {
+        match value {
+            NodeValue::Primitive(_) => {}
+            NodeValue::Array(items) => {
+                ancestors.push(InputChildren::Array(items.into_iter()));
+            }
+            NodeValue::Object(object) => {
+                ancestors.push(InputChildren::Object(object.entries.into_iter()));
+            }
+        }
+        loop {
+            let next = match ancestors.last_mut() {
+                Some(InputChildren::Array(items)) => items.next(),
+                Some(InputChildren::Object(entries)) => entries.next().map(|(_, value)| value),
+                None => return,
+            };
+            if let Some(next) = next {
+                value = next;
+                break;
+            }
+            // This iterator is exhausted, so releasing it cannot recursively drop a node.
+            ancestors.pop();
+        }
+    }
+}
+
 struct ObjectInput {
     remaining: std::iter::Enumerate<std::vec::IntoIter<(String, NodeValue)>>,
     quoted_entries: HashSet<usize>,
     depth: usize,
     nesting: usize,
+}
+
+impl Drop for ObjectInput {
+    fn drop(&mut self) {
+        for (_, (_, value)) in self.remaining.by_ref() {
+            discard_input(value);
+        }
+    }
 }
 
 enum EntryKey {
@@ -100,12 +188,12 @@ enum EntryKey {
 
 enum ExpandTask {
     Value {
-        value: NodeValue,
+        value: NodeInput,
         depth: usize,
         nesting: usize,
     },
     Array {
-        remaining: std::vec::IntoIter<NodeValue>,
+        remaining: ArrayInput,
         items: Vec<ExpandedValue>,
         depth: usize,
         nesting: usize,
@@ -161,7 +249,7 @@ impl PathExpansion {
     pub(crate) fn with_ancestors(value: NodeValue, strict: bool, ancestors: usize) -> Self {
         Self {
             tasks: vec![ExpandTask::Value {
-                value,
+                value: NodeInput::new(value),
                 depth: ancestors,
                 nesting: ancestors,
             }],
@@ -287,29 +375,30 @@ impl PathExpansion {
         object
     }
 
-    fn visit(&mut self, value: NodeValue, depth: usize, nesting: usize) -> Result<()> {
+    fn visit(&mut self, mut value: NodeInput, depth: usize, nesting: usize) -> Result<()> {
         if depth >= MAX_EXPAND_DEPTH {
             return Err(depth_error());
         }
-        match value {
+        if matches!(value.get(), NodeValue::Array(_) | NodeValue::Object(_)) {
+            check_expanded_depth(nesting + 1)?;
+        }
+        if matches!(value.get(), NodeValue::Object(_)) && depth + 1 >= MAX_EXPAND_DEPTH {
+            return Err(depth_error());
+        }
+        match value.take() {
             NodeValue::Primitive(value) => {
                 self.completed = Some(ExpandedValue::Primitive(value));
             }
             NodeValue::Array(items) => {
-                check_expanded_depth(nesting + 1)?;
                 let capacity = items.len();
                 self.tasks.push(ExpandTask::Array {
-                    remaining: items.into_iter(),
+                    remaining: ArrayInput(items.into_iter()),
                     items: Vec::with_capacity(capacity),
                     depth: depth + 1,
                     nesting: nesting + 1,
                 });
             }
             NodeValue::Object(object) => {
-                check_expanded_depth(nesting + 1)?;
-                if depth + 1 >= MAX_EXPAND_DEPTH {
-                    return Err(depth_error());
-                }
                 self.tasks.push(ExpandTask::Object {
                     input: ObjectInput {
                         remaining: object.entries.into_iter().enumerate(),
@@ -326,7 +415,7 @@ impl PathExpansion {
 
     fn advance_array(
         &mut self,
-        mut remaining: std::vec::IntoIter<NodeValue>,
+        mut remaining: ArrayInput,
         mut items: Vec<ExpandedValue>,
         depth: usize,
         nesting: usize,
@@ -356,6 +445,7 @@ impl PathExpansion {
             self.completed = Some(ExpandedValue::Object(target));
             return Ok(());
         };
+        let value = NodeInput::new(value);
         let (key, nesting) = prepare_key(
             key,
             input.quoted_entries.contains(&position),
@@ -571,6 +661,148 @@ mod tests {
             entries,
             quoted_entries: HashSet::new(),
         })
+    }
+
+    #[derive(Clone, Copy)]
+    enum NestedShape {
+        Arrays,
+        Objects,
+        Mixed,
+    }
+
+    fn nested_input(depth: usize, shape: NestedShape) -> NodeValue {
+        let mut value = NodeValue::Primitive(crate::JsonPrimitive::Bool(true));
+        for level in 0..depth {
+            value = if matches!(shape, NestedShape::Arrays)
+                || matches!(shape, NestedShape::Mixed) && level.is_multiple_of(2)
+            {
+                NodeValue::Array(vec![value])
+            } else {
+                object(vec![("child".into(), value)])
+            };
+        }
+        value
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn assert_small_stack_subprocess(test_name: &str, check: impl FnOnce() + Send + 'static) {
+        const CHILD_TEST: &str = "TOON_EXPANSION_DEEP_INPUT_TEST";
+        let completed = format!("expansion subprocess completed: {test_name}");
+        if std::env::var(CHILD_TEST).ok().as_deref() == Some(test_name) {
+            std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(check)
+                .unwrap()
+                .join()
+                .unwrap();
+            println!("{completed}");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test_name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{test_name} failed with {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&completed));
+    }
+
+    #[test]
+    fn public_expansion_keeps_valid_depth_boundaries_and_values() {
+        for shape in [NestedShape::Arrays, NestedShape::Objects, NestedShape::Mixed] {
+            for strict in [true, false] {
+                let value = nested_input(MAX_NESTING_DEPTH, shape);
+                assert_eq!(expand_paths_safe(value.clone(), strict).unwrap(), value);
+                assert_eq!(
+                    expand_paths_safe(nested_input(MAX_NESTING_DEPTH + 1, shape), strict)
+                        .unwrap_err()
+                        .to_string(),
+                    "Nesting depth exceeds 127 levels after path expansion"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn deep_inputs_return_original_errors_and_dispose_unvisited_siblings() {
+        assert_small_stack_subprocess(
+            "decode::expand::tests::deep_inputs_return_original_errors_and_dispose_unvisited_siblings",
+            || {
+                for shape in [NestedShape::Arrays, NestedShape::Objects, NestedShape::Mixed] {
+                    assert!(expand_paths_safe(nested_input(20_000, shape), true).is_err());
+                }
+
+                // The first conflict wins even though a later field is far too deep.
+                let value = object(vec![
+                    ("a".into(), NodeValue::Primitive(crate::JsonPrimitive::Null)),
+                    ("a.b".into(), NodeValue::Primitive(crate::JsonPrimitive::Null)),
+                    ("unvisited".into(), nested_input(20_000, NestedShape::Mixed)),
+                ]);
+                assert_eq!(
+                    expand_paths_safe(value, true).unwrap_err().to_string(),
+                    "Path expansion conflict at segment \"a\": expected object but found primitive"
+                );
+
+                // A key error must safely release its current child as well as later fields.
+                let value = object(vec![
+                    (
+                        "part.".repeat(300) + "tail",
+                        nested_input(20_000, NestedShape::Objects),
+                    ),
+                    ("unvisited".into(), nested_input(20_000, NestedShape::Arrays)),
+                ]);
+                assert_eq!(
+                    expand_paths_safe(value, true).unwrap_err().to_string(),
+                    "Path expansion exceeded maximum depth of 256"
+                );
+
+                // Both array and object continuations own unvisited deep siblings here.
+                let value = NodeValue::Array(vec![
+                    object(vec![
+                        ("current".into(), nested_input(20_000, NestedShape::Arrays)),
+                        ("later".into(), nested_input(20_000, NestedShape::Objects)),
+                    ]),
+                    nested_input(20_000, NestedShape::Mixed),
+                ]);
+                assert_eq!(
+                    expand_paths_safe(value, false).unwrap_err().to_string(),
+                    "Nesting depth exceeds 127 levels after path expansion"
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn dropping_partial_expansion_disposes_all_unvisited_inputs() {
+        assert_small_stack_subprocess(
+            "decode::expand::tests::dropping_partial_expansion_disposes_all_unvisited_inputs",
+            || {
+                for steps in 0..8 {
+                    for array_root in [true, false] {
+                        let first = nested_input(20_000, NestedShape::Mixed);
+                        let second = nested_input(20_000, NestedShape::Objects);
+                        let value = if array_root {
+                            NodeValue::Array(vec![first, second])
+                        } else {
+                            object(vec![("first".into(), first), ("second".into(), second)])
+                        };
+                        let mut expansion = PathExpansion::new(value, true);
+                        for _ in 0..steps {
+                            assert!(expansion.step().unwrap().is_none());
+                        }
+                        drop(expansion);
+                    }
+                }
+            },
+        );
     }
 
     fn finish_expansion(mut expansion: PathExpansion) -> NodeValue {
