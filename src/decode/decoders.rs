@@ -400,6 +400,19 @@ impl IncrementalDecoder {
     ) -> Result<()> {
         self.check_nesting(line_number)?;
         let header = parsed.header;
+        // Field names were split on the declared delimiter. An unquoted separator of
+        // another kind would silently collapse multiple columns into one (spec §6).
+        if self.strict
+            && let Some(fields) = &header.fields
+            && fields
+                .iter()
+                .any(|field| !field.was_quoted && field.name.contains([',', '|', '\t']))
+        {
+            return Err(ToonError::validation(
+                line_number,
+                "Field list delimiter does not match the array header",
+            ));
+        }
         self.events.push_back(JsonStreamEvent::StartArray {
             length: header.length,
         });
@@ -689,6 +702,67 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn strict_tables_reject_mismatched_header_delimiters_before_reading_rows() {
+        for (header, separator) in [("[1]", ','), ("[1|]", '|'), ("[1\t]", '\t')] {
+            for wrong in [',', '|', '\t'].into_iter().filter(|d| *d != separator) {
+                for fields in [format!("id{wrong}name"), format!("id{separator}x{wrong}y")] {
+                    for input in [
+                        format!("{header}{{{fields}}}:"),
+                        format!("table{header}{{{fields}}}:"),
+                        format!("[1]:\n  - table{header}{{{fields}}}:"),
+                        format!("[1]:\n  - {header}{{{fields}}}:"),
+                    ] {
+                        let lines = input.lines().map(str::to_owned).chain(std::iter::from_fn(
+                            || {
+                                panic!(
+                                    "invalid field list must be rejected before requesting a row"
+                                )
+                            },
+                        ));
+                        let mut events = decode_stream_iter(lines, None);
+                        if input.starts_with("[1]:\n") {
+                            assert_eq!(
+                                events.next().unwrap().unwrap(),
+                                JsonStreamEvent::StartArray { length: 1 }
+                            );
+                        }
+                        let error = events.next().unwrap().unwrap_err();
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("Field list delimiter does not match"),
+                            "{input:?}: {error}"
+                        );
+                        assert!(events.next().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_table_fields_and_lenient_mismatches_keep_the_literal_key() {
+        let quoted = decode("[1|]{\"a,b\\\"|c\"|d}:\n  first|second");
+        assert!(quoted.contains(&JsonStreamEvent::Key {
+            key: "a,b\"|c".to_string(),
+            was_quoted: true,
+        }));
+        // In a pipe header, tabs padding an identifier are surrounding token whitespace.
+        assert_eq!(
+            decode("[1|]{ id\t| name\t}:\n  Ada|Lin"),
+            decode("[1|]{id|name}:\n  Ada|Lin")
+        );
+        let lenient = decode_lax("[1|]{id,name}:\n  1,Alice");
+        assert!(lenient.contains(&JsonStreamEvent::Key {
+            key: "id,name".to_string(),
+            was_quoted: false,
+        }));
+        assert!(lenient.contains(&JsonStreamEvent::Primitive {
+            value: StringOrNumberOrBoolOrNull::String("1,Alice".to_string()),
+        }));
     }
 
     #[test]
