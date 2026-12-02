@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 
 /// Preserve the ordinary string parser's fast path and diagnostics. Only rejected input
 /// needs a second pass to handle JSON numbers outside binary64's finite range.
-pub(crate) fn parse_json_str(input: &str) -> serde_json::Result<serde_json::Value> {
+pub fn parse_json_str(input: &str) -> serde_json::Result<serde_json::Value> {
     match serde_json::from_str(input) {
         Ok(value) => Ok(value),
         Err(original) => {
@@ -23,7 +23,7 @@ pub(crate) fn parse_json_str(input: &str) -> serde_json::Result<serde_json::Valu
     }
 }
 
-/// A byte-preserving numeric adapter: finite tokens reach serde_json unchanged, while
+/// A byte-preserving numeric adapter: finite tokens reach `serde_json` unchanged, while
 /// valid overflowing tokens become `null` followed by spaces. Keeping their byte length
 /// preserves subsequent line/column positions. Strings and object keys are never rewritten.
 ///
@@ -594,7 +594,7 @@ mod tests {
             assert_eq!(operation, "Failed to read JSON input");
             assert!(source.get_ref().unwrap().is::<InputFailure>());
             assert_eq!(calls.get(), input.len() + 1);
-            assert!(output.is_empty());
+            assert_eq!(output, [] as [u8; 0]);
         }
         for input in [
             &b"[1e400,\"\xff\"]"[..],
@@ -603,7 +603,7 @@ mod tests {
         ] {
             let mut output = Vec::new();
             assert!(write_toon_from_json(input, None, &mut output).is_err());
-            assert!(output.is_empty());
+            assert_eq!(output, [] as [u8; 0]);
         }
     }
 

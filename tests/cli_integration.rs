@@ -1699,7 +1699,10 @@ fn jsonl_decodes_stdin_to_one_compact_line_per_item() {
     for stats in [false, true] {
         for (input, output) in [
             ("[0]:\n", ""),
-            ("[4]: true,null,3,\"one\\ntwo\"", "true\nnull\n3\n\"one\\ntwo\"\n"),
+            (
+                "[4]: true,null,3,\"one\\ntwo\"",
+                "true\nnull\n3\n\"one\\ntwo\"\n",
+            ),
             ("[2]:\n  - [2]: false,5\n  -", "[false,5]\n{}\n"),
             (
                 "\u{feff}[2]{user.name,id}:\r\n  Ada,1\r\n  Lin,2",

@@ -99,11 +99,15 @@ impl NodeInput {
     }
 
     const fn get(&self) -> &NodeValue {
-        self.0.as_ref().expect("expansion input has not been consumed")
+        self.0
+            .as_ref()
+            .expect("expansion input has not been consumed")
     }
 
     const fn take(&mut self) -> NodeValue {
-        self.0.take().expect("expansion input has not been consumed")
+        self.0
+            .take()
+            .expect("expansion input has not been consumed")
     }
 }
 
@@ -715,7 +719,11 @@ mod tests {
 
     #[test]
     fn public_expansion_keeps_valid_depth_boundaries_and_values() {
-        for shape in [NestedShape::Arrays, NestedShape::Objects, NestedShape::Mixed] {
+        for shape in [
+            NestedShape::Arrays,
+            NestedShape::Objects,
+            NestedShape::Mixed,
+        ] {
             for strict in [true, false] {
                 let value = nested_input(MAX_NESTING_DEPTH, shape);
                 assert_eq!(expand_paths_safe(value.clone(), strict).unwrap(), value);
@@ -735,7 +743,11 @@ mod tests {
         assert_small_stack_subprocess(
             "decode::expand::tests::deep_inputs_return_original_errors_and_dispose_unvisited_siblings",
             || {
-                for shape in [NestedShape::Arrays, NestedShape::Objects, NestedShape::Mixed] {
+                for shape in [
+                    NestedShape::Arrays,
+                    NestedShape::Objects,
+                    NestedShape::Mixed,
+                ] {
                     assert_eq!(
                         expand_paths_safe(nested_input(20_000, shape), true)
                             .unwrap_err()
@@ -747,7 +759,10 @@ mod tests {
                 // The first conflict wins even though a later field is far too deep.
                 let value = object(vec![
                     ("a".into(), NodeValue::Primitive(crate::JsonPrimitive::Null)),
-                    ("a.b".into(), NodeValue::Primitive(crate::JsonPrimitive::Null)),
+                    (
+                        "a.b".into(),
+                        NodeValue::Primitive(crate::JsonPrimitive::Null),
+                    ),
                     ("unvisited".into(), nested_input(20_000, NestedShape::Mixed)),
                 ]);
                 assert_eq!(
@@ -761,7 +776,10 @@ mod tests {
                         "part.".repeat(300) + "tail",
                         nested_input(20_000, NestedShape::Objects),
                     ),
-                    ("unvisited".into(), nested_input(20_000, NestedShape::Arrays)),
+                    (
+                        "unvisited".into(),
+                        nested_input(20_000, NestedShape::Arrays),
+                    ),
                 ]);
                 assert_eq!(
                     expand_paths_safe(value, true).unwrap_err().to_string(),

@@ -118,8 +118,13 @@ fn reader_encoding_matches_text_for_short_reads_bom_numbers_and_options() {
 #[test]
 fn json_overflow_normalization_matches_across_text_and_short_reader_inputs() {
     let input = r#"[1e400,-1e400,0e400,1e-400,1.7976931348623158e308,"1e400"]"#;
-    let expected = r#"[6]: null,null,0,0,1.7976931348623157e+308,"1e400""#;
-    assert_eq!(encode_to_toon_lines(input, None).unwrap().join("\n"), expected);
+    // TOON expands the shortest round-trip digits without an exponent, including f64::MAX.
+    let max_f64_decimal = format!("17976931348623157{}", "0".repeat(292));
+    let expected = format!(r#"[6]: null,null,0,0,{max_f64_decimal},"1e400""#);
+    assert_eq!(
+        encode_to_toon_lines(input, None).unwrap().join("\n"),
+        expected
+    );
     for bom in ["", "\u{feff}"] {
         let text = format!("{bom}{input}\r\n");
         for chunk_size in [1, 2, 8] {

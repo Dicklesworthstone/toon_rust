@@ -2308,7 +2308,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod array_item_tests {
     use super::*;
@@ -2446,9 +2445,12 @@ mod array_item_tests {
                     for deferred in [false, true] {
                         let (source, probe) =
                             Source::new(items.clone().into_iter().map(Ok), deferred);
-                        let stream =
-                            AsyncEncodeArrayItemStream::try_new(items.len(), source, options.clone())
-                                .unwrap();
+                        let stream = AsyncEncodeArrayItemStream::try_new(
+                            items.len(),
+                            source,
+                            options.clone(),
+                        )
+                        .unwrap();
                         assert_eq!(collect(stream).unwrap(), expected);
                         assert_eq!(probe.reads.get(), items.len() + 1);
                         assert!(probe.dropped.get());
@@ -2516,7 +2518,11 @@ mod array_item_tests {
     impl std::error::Error for OriginalFailure {}
 
     fn original_error() -> ToonError {
-        ToonError::io("Read array item", None, std::io::Error::other(OriginalFailure))
+        ToonError::io(
+            "Read array item",
+            None,
+            std::io::Error::other(OriginalFailure),
+        )
     }
 
     #[test]
@@ -2557,7 +2563,10 @@ mod array_item_tests {
             let source = std::iter::from_fn(move || scripted.pop_front().flatten());
             let (source, probe) = Source::new(source, true);
             let mut stream = AsyncEncodeArrayItemStream::try_new(length, source, None).unwrap();
-            assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), format!("[{length}]:"));
+            assert_eq!(
+                poll_ready(&mut stream).unwrap().unwrap(),
+                format!("[{length}]:")
+            );
             let error = loop {
                 match poll_ready(&mut stream) {
                     Some(Ok(line)) => assert_eq!(line, "  - true"),
@@ -2609,13 +2618,19 @@ mod array_item_tests {
                     assert_eq!(probe.reads.get(), 1);
                 }
                 Poll::Ready(Some(Ok(line))) => {
-                    assert_eq!(line, format!("  - [4096]: {}", vec!["true"; 4096].join(",")));
+                    assert_eq!(
+                        line,
+                        format!("  - [4096]: {}", vec!["true"; 4096].join(","))
+                    );
                     break;
                 }
                 _ => panic!("expected one completely formatted array item"),
             }
         }
-        assert!(yields > 2, "normalization, layout, and cell formatting must cooperate");
+        assert!(
+            yields > 2,
+            "normalization, layout, and cell formatting must cooperate"
+        );
         assert_eq!(probe.reads.get(), 1);
         assert!(poll_ready(&mut stream).is_none());
         assert_eq!(probe.reads.get(), 2);
@@ -2637,7 +2652,10 @@ mod array_item_tests {
             }
         }
         assert_eq!(delivered, 257);
-        assert!(early_yields >= 2, "the budget must carry between source items");
+        assert!(
+            early_yields >= 2,
+            "the budget must carry between source items"
+        );
         assert_eq!(probe.reads.get(), 257);
     }
 
@@ -2651,12 +2669,18 @@ mod array_item_tests {
             ),
             (
                 1,
-                Some(EncodeOptions { indent: Some(0), ..Default::default() }),
+                Some(EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                }),
                 "Indentation size must be at least 1",
             ),
             (
                 1,
-                Some(EncodeOptions { delimiter: Some(';'), ..Default::default() }),
+                Some(EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                }),
                 "Invalid delimiter",
             ),
             (
@@ -2668,8 +2692,7 @@ mod array_item_tests {
                 "Replacers are not supported",
             ),
         ] {
-            let (source, probe) =
-                Source::new(std::iter::empty::<Result<JsonValue>>(), false);
+            let (source, probe) = Source::new(std::iter::empty::<Result<JsonValue>>(), false);
             let Err(error) = AsyncEncodeArrayItemStream::try_new(length, source, options) else {
                 panic!("accepted invalid configuration");
             };
@@ -2703,7 +2726,14 @@ mod array_item_tests {
 
         let conversions = Cell::new(0);
         let (source, _) = Source::new(
-            ["one", "two"].map(|text| Ok(Borrowed { text, conversions: &conversions })).into_iter(),
+            ["one", "two"]
+                .map(|text| {
+                    Ok(Borrowed {
+                        text,
+                        conversions: &conversions,
+                    })
+                })
+                .into_iter(),
             true,
         );
         let mut stream = AsyncEncodeArrayItemStream::try_new(2, source, None).unwrap();
@@ -2725,7 +2755,9 @@ mod array_item_tests {
 
     #[cfg(not(target_family = "wasm"))]
     fn nested(depth: usize) -> JsonValue {
-        (0..depth).fold(JsonValue::from(true), |value, _| JsonValue::Array(vec![value]))
+        (0..depth).fold(JsonValue::from(true), |value, _| {
+            JsonValue::Array(vec![value])
+        })
     }
 
     #[test]
