@@ -51,6 +51,8 @@ enum EncodeFrame {
     },
     ArrayLayout(ArrayLayout),
     Inline(InlineArray),
+    TableHeader(TableHeader),
+    TableRow(TableRow),
     List {
         items: std::vec::IntoIter<JsonValue>,
         depth: usize,
@@ -137,22 +139,202 @@ impl InlineArray {
         self.buffer.push_str(&encode_primitive(&cell, delimiter));
         self.next_separator = delimiter;
     }
+}
+
+const WRITE_CHUNK_BYTES: usize = 8 * 1024;
+
+fn write_line_buffer(
+    buffer: &[u8],
+    writer: &mut (impl std::io::Write + ?Sized),
+) -> std::io::Result<()> {
+    for chunk in buffer.chunks(WRITE_CHUNK_BYTES) {
+        writer.write_all(chunk)?;
+    }
+    Ok(())
+}
+
+/// A line can advance one field/cell or row-order inspection at a time.
+/// Line iterators retain the complete buffer; writers flush it between steps.
+trait IncrementalLine {
+    /// Return whether the complete line is now in the buffer.
+    fn step(&mut self, delimiter: char) -> bool;
+
+    fn buffer(&mut self) -> &mut String;
 
     fn write_remaining(
         &mut self,
         delimiter: char,
         writer: &mut (impl std::io::Write + ?Sized),
     ) -> std::io::Result<()> {
-        // Batch small cells without allocating space for a complete wide line.
-        const CHUNK_BYTES: usize = 8 * 1024;
-        while self.remaining.len() > 0 {
-            if self.buffer.len() >= CHUNK_BYTES {
-                writer.write_all(self.buffer.as_bytes())?;
-                self.buffer.clear();
+        loop {
+            let buffer = self.buffer();
+            if buffer.len() >= WRITE_CHUNK_BYTES {
+                write_line_buffer(buffer.as_bytes(), writer)?;
+                buffer.clear();
             }
+            if self.step(delimiter) {
+                return write_line_buffer(self.buffer().as_bytes(), writer);
+            }
+        }
+    }
+}
+
+impl IncrementalLine for InlineArray {
+    fn step(&mut self, delimiter: char) -> bool {
+        if self.remaining.len() > 0 {
             self.append_cell(delimiter);
         }
-        writer.write_all(self.buffer.as_bytes())
+        self.remaining.len() == 0
+    }
+
+    fn buffer(&mut self) -> &mut String {
+        &mut self.buffer
+    }
+}
+
+#[derive(Clone)]
+struct TableHeader {
+    fields: Arc<Vec<String>>,
+    next: usize,
+    buffer: String,
+}
+
+impl IncrementalLine for TableHeader {
+    fn step(&mut self, delimiter: char) -> bool {
+        let Some(field) = self.fields.get(self.next) else {
+            return true;
+        };
+        if self.next > 0 {
+            self.buffer.push(delimiter);
+        }
+        self.buffer.push_str(&encode_key(field));
+        self.next += 1;
+        if self.next == self.fields.len() {
+            self.buffer.push_str("}:");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn buffer(&mut self) -> &mut String {
+        &mut self.buffer
+    }
+}
+
+#[derive(Clone)]
+enum TableRowState {
+    CheckOrder {
+        entries: JsonObject,
+        next: usize,
+    },
+    Ordered(std::vec::IntoIter<(String, JsonValue)>),
+    Index {
+        remaining: std::vec::IntoIter<(String, JsonValue)>,
+        values: HashMap<String, JsonValue>,
+    },
+    Indexed(HashMap<String, JsonValue>),
+    Done,
+}
+
+#[derive(Clone)]
+struct TableRow {
+    fields: Arc<Vec<String>>,
+    state: TableRowState,
+    emitted: usize,
+    buffer: String,
+}
+
+impl TableRow {
+    fn new(
+        entries: JsonObject,
+        fields: Arc<Vec<String>>,
+        depth: usize,
+        indent_size: usize,
+    ) -> Self {
+        Self {
+            fields,
+            state: TableRowState::CheckOrder { entries, next: 0 },
+            emitted: 0,
+            buffer: indented_line(depth, "", indent_size),
+        }
+    }
+
+    fn append_cell(&mut self, value: JsonValue, delimiter: char) {
+        let JsonValue::Primitive(value) = value else {
+            unreachable!("validated tabular row");
+        };
+        if self.emitted > 0 {
+            self.buffer.push(delimiter);
+        }
+        self.buffer.push_str(&encode_primitive(&value, delimiter));
+        self.emitted += 1;
+    }
+}
+
+impl IncrementalLine for TableRow {
+    fn step(&mut self, delimiter: char) -> bool {
+        match std::mem::replace(&mut self.state, TableRowState::Done) {
+            TableRowState::CheckOrder { entries, next } => {
+                self.state = if let Some((key, _)) = entries.get(next) {
+                    if key == &self.fields[next] {
+                        TableRowState::CheckOrder {
+                            entries,
+                            next: next + 1,
+                        }
+                    } else {
+                        TableRowState::Index {
+                            remaining: entries.into_iter(),
+                            values: HashMap::new(),
+                        }
+                    }
+                } else {
+                    TableRowState::Ordered(entries.into_iter())
+                };
+                false
+            }
+            TableRowState::Ordered(mut entries) => {
+                let (_, value) = entries.next().expect("validated nonempty tabular row");
+                self.append_cell(value, delimiter);
+                if entries.len() == 0 {
+                    true
+                } else {
+                    self.state = TableRowState::Ordered(entries);
+                    false
+                }
+            }
+            TableRowState::Index {
+                mut remaining,
+                mut values,
+            } => {
+                self.state = if let Some((key, value)) = remaining.next() {
+                    values.insert(key, value);
+                    TableRowState::Index { remaining, values }
+                } else {
+                    TableRowState::Indexed(values)
+                };
+                false
+            }
+            TableRowState::Indexed(mut values) => {
+                // Remove the owned key with its value so index retirement is also
+                // one cell at a time, rather than dropping a full row of keys at once.
+                let (_, value) = values
+                    .remove_entry(&self.fields[self.emitted])
+                    .expect("validated tabular field");
+                self.append_cell(value, delimiter);
+                if values.is_empty() {
+                    true
+                } else {
+                    self.state = TableRowState::Indexed(values);
+                    false
+                }
+            }
+            TableRowState::Done => true,
+        }
+    }
+
+    fn buffer(&mut self) -> &mut String {
+        &mut self.buffer
     }
 }
 
@@ -255,7 +437,9 @@ impl EncodeLines {
     /// Lines are separated by a single newline, with no leading or trailing separator.
     /// The caller owns flushing. If the iterator has already yielded lines, only its
     /// remaining lines are written. An exhausted iterator leaves the sink untouched.
-    /// Inline arrays are written in chunks bounded by a small buffer plus one encoded cell.
+    /// Inline arrays, table headers, and table rows retain their indentation/key prefix
+    /// plus a small output buffer and one encoded field/cell. Reordered rows retain an
+    /// index while moving their cells into the first row's column order.
     ///
     /// # Errors
     ///
@@ -264,12 +448,30 @@ impl EncodeLines {
     pub fn write_to(mut self, writer: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
         let mut first = true;
         loop {
-            if let Some(EncodeFrame::Inline(inline)) = self.stack.last_mut() {
+            if matches!(
+                self.stack.last(),
+                Some(
+                    EncodeFrame::Inline(_)
+                        | EncodeFrame::TableHeader(_)
+                        | EncodeFrame::TableRow(_)
+                )
+            ) {
                 if !first {
                     writer.write_all(b"\n")?;
                 }
                 first = false;
-                inline.write_remaining(self.options.delimiter, writer)?;
+                match self.stack.last_mut() {
+                    Some(EncodeFrame::Inline(line)) => {
+                        line.write_remaining(self.options.delimiter, writer)?;
+                    }
+                    Some(EncodeFrame::TableHeader(line)) => {
+                        line.write_remaining(self.options.delimiter, writer)?;
+                    }
+                    Some(EncodeFrame::TableRow(line)) => {
+                        line.write_remaining(self.options.delimiter, writer)?;
+                    }
+                    _ => unreachable!("incremental line remains current"),
+                }
                 self.stack.pop();
                 continue;
             }
@@ -296,7 +498,10 @@ impl EncodeLines {
             EncodeFrame::Root(_) => false,
             EncodeFrame::ObjectKeys(preparation) => preparation.entries.is_empty(),
             EncodeFrame::Object { entries, .. } => entries.len() == 0,
-            EncodeFrame::ArrayLayout(_) | EncodeFrame::Inline(_) => false,
+            EncodeFrame::ArrayLayout(_)
+            | EncodeFrame::Inline(_)
+            | EncodeFrame::TableHeader(_)
+            | EncodeFrame::TableRow(_) => false,
             EncodeFrame::List { items, .. } => items.len() == 0,
             EncodeFrame::Tabular { rows, .. } => rows.len() == 0,
             EncodeFrame::RetireKeys(_) | EncodeFrame::RetireStrings(_) => true,
@@ -468,34 +673,43 @@ impl EncodeLines {
     }
 
     fn finish_array(&mut self, layout: ArrayLayout, header: Option<Vec<String>>) -> EncodeStep {
-        let fields = header
-            .as_ref()
-            .map(|keys| keys.iter().map(|key| encode_key(key)).collect::<Vec<_>>());
         let heading = format_header(
             layout.items.len(),
             layout.key.as_deref(),
-            fields.as_deref(),
+            None,
             self.options.delimiter,
         );
-        let line = if layout.list_item {
+        let mut line = if layout.list_item {
             indented_list_item(layout.depth, &heading, self.options.indent)
         } else {
             indented_line(layout.depth, &heading, self.options.indent)
         };
         if let Some(header) = header {
+            let colon = line.pop();
+            debug_assert_eq!(colon, Some(':'));
+            line.push('{');
+            let header = Arc::new(header);
             self.stack.push(EncodeFrame::Tabular {
                 rows: layout.items.into_iter(),
-                header: Arc::new(header),
+                header: Arc::clone(&header),
                 depth: layout.child_depth,
             });
-        } else if matches!(layout.scan, ArrayScan::Primitives(_)) {
+            self.stack.push(EncodeFrame::TableHeader(TableHeader {
+                fields: header,
+                next: 0,
+                buffer: line,
+            }));
+            return EncodeStep::Continue;
+        }
+        if matches!(layout.scan, ArrayScan::Primitives(_)) {
             self.stack.push(EncodeFrame::Inline(InlineArray {
                 remaining: layout.items.into_iter(),
                 buffer: line,
                 next_separator: ' ',
             }));
             return EncodeStep::Continue;
-        } else if !layout.items.is_empty() {
+        }
+        if !layout.items.is_empty() {
             self.stack.push(EncodeFrame::List {
                 items: layout.items.into_iter(),
                 depth: layout.child_depth,
@@ -654,9 +868,22 @@ impl EncodeLines {
         EncodeStep::Continue
     }
 
+    fn incremental_step<L: IncrementalLine>(
+        &mut self,
+        mut line: L,
+        wrap: impl FnOnce(L) -> EncodeFrame,
+    ) -> EncodeStep {
+        if line.step(self.options.delimiter) {
+            EncodeStep::Line(std::mem::take(line.buffer()))
+        } else {
+            self.stack.push(wrap(line));
+            EncodeStep::Continue
+        }
+    }
+
     /// Inspect one array cell or object key, retire one metadata key, or format
-    /// one inline cell or other output line. Individual scalar formatting remains
-    /// synchronous; callers can yield between the surrounding traversal units.
+    /// one header field, array/table cell, or other output line. Individual scalar
+    /// formatting remains synchronous; callers can yield between traversal units.
     pub(crate) fn step(&mut self) -> EncodeStep {
         match self.stack.pop() {
             None => EncodeStep::Done,
@@ -698,15 +925,11 @@ impl EncodeLines {
                     }
                 }
                 EncodeFrame::ArrayLayout(layout) => self.array_step(layout),
-                EncodeFrame::Inline(mut inline) => {
-                    inline.append_cell(self.options.delimiter);
-                    if inline.remaining.len() == 0 {
-                        EncodeStep::Line(inline.buffer)
-                    } else {
-                        self.stack.push(EncodeFrame::Inline(inline));
-                        EncodeStep::Continue
-                    }
+                EncodeFrame::Inline(line) => self.incremental_step(line, EncodeFrame::Inline),
+                EncodeFrame::TableHeader(line) => {
+                    self.incremental_step(line, EncodeFrame::TableHeader)
                 }
+                EncodeFrame::TableRow(line) => self.incremental_step(line, EncodeFrame::TableRow),
                 EncodeFrame::List { mut items, depth } => {
                     if let Some(value) = items.next() {
                         self.stack.push(EncodeFrame::List { items, depth });
@@ -721,19 +944,19 @@ impl EncodeLines {
                     depth,
                 } => {
                     if let Some(JsonValue::Object(entries)) = rows.next() {
-                        let line = encode_tabular_row(
-                            &entries,
-                            &header,
+                        let row = TableRow::new(
+                            entries,
+                            Arc::clone(&header),
                             depth,
                             self.options.indent,
-                            self.options.delimiter,
                         );
                         self.stack.push(EncodeFrame::Tabular {
                             rows,
                             header,
                             depth,
                         });
-                        EncodeStep::Line(line)
+                        self.stack.push(EncodeFrame::TableRow(row));
+                        EncodeStep::Continue
                     } else {
                         if let Ok(header) = Arc::try_unwrap(header)
                             && !header.is_empty()
@@ -775,59 +998,6 @@ impl Iterator for EncodeLines {
 }
 
 impl FusedIterator for EncodeLines {}
-
-fn has_header_order(entries: &JsonObject, header: &[String]) -> bool {
-    entries
-        .iter()
-        .zip(header)
-        .all(|((key, _), expected)| key == expected)
-}
-
-fn encode_tabular_row(
-    entries: &JsonObject,
-    header: &[String],
-    depth: usize,
-    indent_size: usize,
-    delimiter: char,
-) -> String {
-    if has_header_order(entries, header) {
-        return encode_tabular_values(
-            entries.iter().map(|(_, value)| value),
-            depth,
-            indent_size,
-            delimiter,
-        );
-    }
-    let values: HashMap<&str, &JsonValue> = entries
-        .iter()
-        .map(|(key, value)| (key.as_str(), value))
-        .collect();
-    encode_tabular_values(
-        header.iter().map(|key| values[key.as_str()]),
-        depth,
-        indent_size,
-        delimiter,
-    )
-}
-
-fn encode_tabular_values<'a>(
-    values: impl Iterator<Item = &'a JsonValue>,
-    depth: usize,
-    indent_size: usize,
-    delimiter: char,
-) -> String {
-    let mut line = indented_line(depth, "", indent_size);
-    for (index, value) in values.enumerate() {
-        let JsonValue::Primitive(value) = value else {
-            unreachable!("validated tabular row");
-        };
-        if index > 0 {
-            line.push(delimiter);
-        }
-        line.push_str(&encode_primitive(value, delimiter));
-    }
-    line
-}
 
 fn indented_line(depth: usize, content: &str, indent_size: usize) -> String {
     // Use saturating arithmetic to prevent overflow with deeply nested structures
@@ -1607,5 +1777,368 @@ mod tests {
             lines.collect::<Vec<_>>().join("\n"),
             "a.b:\n  c: 1\nrows[2|]{id|name}:\n  1|A\n  2|B\nmixed[3|]:\n  -\n  - [1|]:\n    - x: 3\n  - true"
         );
+    }
+
+    #[test]
+    fn wide_tabular_headers_and_rows_write_in_bounded_chunks() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            largest_write: usize,
+        }
+
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.largest_write = self.largest_write.max(bytes.len());
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("caller owns flushing")
+            }
+        }
+
+        const COLUMNS: usize = 2_048;
+        let rows = (0..3)
+            .map(|row| {
+                let mut entries: JsonObject = (0..COLUMNS)
+                    .map(|column| {
+                        (
+                            format!("field:{column:04}"),
+                            JsonValue::from(format!("value:{row}:{column:04}")),
+                        )
+                    })
+                    .collect();
+                if row == 1 {
+                    entries.reverse();
+                } else if row == 2 {
+                    entries.rotate_left(COLUMNS / 3);
+                }
+                JsonValue::Object(entries)
+            })
+            .collect();
+        let table = JsonValue::Array(rows);
+
+        for (delimiter, marker) in [(',', ""), ('|', "|"), ('\t', "\t")] {
+            let separator = delimiter.to_string();
+            let fields = (0..COLUMNS)
+                .map(|column| format!("\"field:{column:04}\""))
+                .collect::<Vec<_>>()
+                .join(&separator);
+            let row_text: Vec<_> = (0..3)
+                .map(|row| {
+                    (0..COLUMNS)
+                        .map(|column| format!("\"value:{row}:{column:04}\""))
+                        .collect::<Vec<_>>()
+                        .join(&separator)
+                })
+                .collect();
+            for position in 0..3 {
+                let (input, mut expected, row_indent) = match position {
+                    0 => (table.clone(), vec![format!("[3{marker}]{{{fields}}}:")], "  "),
+                    1 => (
+                        JsonValue::Object(vec![("items".into(), table.clone())]),
+                        vec![format!("items[3{marker}]{{{fields}}}:")],
+                        "  ",
+                    ),
+                    _ => (
+                        JsonValue::Array(vec![
+                            JsonValue::Object(vec![
+                                ("items".into(), table.clone()),
+                                ("tail".into(), JsonValue::from(true)),
+                            ]),
+                            JsonValue::from(false),
+                        ]),
+                        vec![
+                            format!("[2{marker}]:"),
+                            format!("  - items[3{marker}]{{{fields}}}:"),
+                        ],
+                        "      ",
+                    ),
+                };
+                expected.extend(row_text.iter().map(|row| format!("{row_indent}{row}")));
+                if position == 2 {
+                    expected.extend(["    tail: true".into(), "  - false".into()]);
+                }
+                let mut sink = Sink::default();
+                encode_lines_iter(
+                    input,
+                    Some(EncodeOptions {
+                        delimiter: Some(delimiter),
+                        ..Default::default()
+                    }),
+                )
+                .write_to(&mut sink)
+                .unwrap();
+                assert_eq!(sink.bytes, expected.join("\n").as_bytes());
+                assert!(
+                    sink.largest_write <= 16 * 1024,
+                    "table header or row was buffered into one {}-byte write",
+                    sink.largest_write,
+                );
+            }
+        }
+    }
+
+    fn table_progress_fixture() -> (JsonValue, [String; 3]) {
+        let keys: Vec<_> = (0..192).map(|column| format!("c{column}")).collect();
+        let rows = (0..2)
+            .map(|row| {
+                let mut entries: JsonObject = (0_i64..192)
+                    .map(|column| {
+                        (format!("c{column}"), JsonValue::from(row * 1_000 + column))
+                    })
+                    .collect();
+                if row == 1 {
+                    entries.reverse();
+                }
+                JsonValue::Object(entries)
+            })
+            .collect();
+        let expected = [
+            format!("[2]{{{}}}:", keys.join(",")),
+            format!(
+                "  {}",
+                (0..192).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+            ),
+            format!(
+                "  {}",
+                (1_000..1_192)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ];
+        (JsonValue::Array(rows), expected)
+    }
+
+    #[test]
+    fn tabular_header_formatting_resumes_without_losing_its_prefix() {
+        let (value, expected) = table_progress_fixture();
+        let mut lines = encode_lines_iter(value, None);
+        while !matches!(lines.stack.last(), Some(EncodeFrame::TableHeader(_))) {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        let Some(EncodeFrame::TableHeader(header)) = lines.stack.last() else {
+            panic!("expected partial table header");
+        };
+        assert_eq!(header.next, 96);
+        assert!(!lines.is_empty());
+        assert_eq!(lines.clone().collect::<Vec<_>>(), expected);
+        let mut bytes = Vec::new();
+        lines.clone().write_to(&mut bytes).unwrap();
+        assert_eq!(bytes, expected.join("\n").as_bytes());
+        assert_eq!(lines.next().as_ref(), Some(&expected[0]));
+        assert_eq!(lines.collect::<Vec<_>>(), expected[1..]);
+    }
+
+    #[test]
+    fn tabular_rows_resume_and_clone_through_order_index_and_cell_phases() {
+        let (value, expected) = table_progress_fixture();
+        let mut lines = encode_lines_iter(value, None);
+        assert_eq!(lines.next().as_ref(), Some(&expected[0]));
+        assert!(matches!(lines.step(), EncodeStep::Continue));
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        let Some(EncodeFrame::TableRow(TableRow {
+            state: TableRowState::CheckOrder { next, .. },
+            emitted,
+            ..
+        })) = lines.stack.last()
+        else {
+            panic!("expected partial row-order inspection");
+        };
+        assert_eq!((*next, *emitted), (96, 0));
+        assert_eq!(lines.clone().collect::<Vec<_>>(), expected[1..]);
+        while !matches!(
+            lines.stack.last(),
+            Some(EncodeFrame::TableRow(TableRow {
+                state: TableRowState::Ordered(_),
+                ..
+            }))
+        ) {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        let Some(EncodeFrame::TableRow(row)) = lines.stack.last() else {
+            panic!("expected partial ordered row");
+        };
+        assert_eq!(row.emitted, 96);
+        let mut bytes = Vec::new();
+        lines.clone().write_to(&mut bytes).unwrap();
+        assert_eq!(bytes, expected[1..].join("\n").as_bytes());
+        assert_eq!(lines.next().as_ref(), Some(&expected[1]));
+
+        assert!(matches!(lines.step(), EncodeStep::Continue));
+        assert!(matches!(lines.step(), EncodeStep::Continue));
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        let Some(EncodeFrame::TableRow(TableRow {
+            state: TableRowState::Index { remaining, values },
+            emitted,
+            ..
+        })) = lines.stack.last()
+        else {
+            panic!("expected partial reordered-row index");
+        };
+        assert_eq!((remaining.len(), values.len(), *emitted), (96, 96, 0));
+        assert_eq!(lines.clone().collect::<Vec<_>>(), expected[2..]);
+        for _ in 0..97 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        for _ in 0..96 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        let Some(EncodeFrame::TableRow(TableRow {
+            state: TableRowState::Indexed(values),
+            emitted,
+            ..
+        })) = lines.stack.last()
+        else {
+            panic!("expected partly emitted indexed row");
+        };
+        assert_eq!((values.len(), *emitted), (96, 96));
+        assert!(!lines.is_empty());
+        assert_eq!(lines.clone().collect::<Vec<_>>(), expected[2..]);
+        assert_eq!(lines.next().as_ref(), Some(&expected[2]));
+        assert!(lines.is_empty());
+        assert_eq!(lines.next(), None);
+        assert!(!lines.has_pending_work());
+        assert_eq!(lines.next(), None);
+    }
+
+    #[derive(Debug)]
+    struct TableWriteFailure(u8);
+
+    impl std::fmt::Display for TableWriteFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "table writer failure {}", self.0)
+        }
+    }
+
+    impl std::error::Error for TableWriteFailure {}
+
+    struct FailingTableWriter {
+        writes: usize,
+        fail_on: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for FailingTableWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.writes == self.fail_on {
+                return Err(std::io::Error::other(TableWriteFailure(23)));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("caller owns flushing")
+        }
+    }
+
+    fn assert_table_writer_error(error: &std::io::Error) {
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<TableWriteFailure>()
+                .unwrap()
+                .0,
+            23,
+        );
+    }
+
+    #[test]
+    fn tabular_chunk_errors_stop_header_and_reordered_row_progress() {
+        let fields: Arc<Vec<String>> = Arc::new(
+            (0..4_096).map(|column| format!("field:{column:04}")).collect(),
+        );
+        let mut header = TableHeader {
+            fields: Arc::clone(&fields),
+            next: 0,
+            buffer: "[1]{".into(),
+        };
+        let mut writer = FailingTableWriter {
+            writes: 0,
+            fail_on: 2,
+            bytes: Vec::new(),
+        };
+        let error = header.write_remaining(',', &mut writer).unwrap_err();
+        assert_table_writer_error(&error);
+        assert_eq!(writer.writes, 2);
+        assert!(header.next < fields.len(), "failed writes must stop formatting");
+        let expected_header = format!(
+            "[1]{{{}}}:",
+            fields
+                .iter()
+                .map(|field| format!("\"{field}\""))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        assert!(expected_header.as_bytes().starts_with(&writer.bytes));
+        assert_eq!(writer.bytes.len(), WRITE_CHUNK_BYTES);
+
+        let entries = fields
+            .iter()
+            .rev()
+            .map(|field| (field.clone(), JsonValue::from("x".repeat(32))))
+            .collect();
+        let mut row = TableRow::new(entries, fields, 1, 2);
+        let mut writer = FailingTableWriter {
+            writes: 0,
+            fail_on: 2,
+            bytes: Vec::new(),
+        };
+        let error = row.write_remaining(',', &mut writer).unwrap_err();
+        assert_table_writer_error(&error);
+        assert_eq!(writer.writes, 2);
+        let TableRowState::Indexed(values) = &row.state else {
+            panic!("row must retain unformatted cells after the failing write");
+        };
+        assert!(row.emitted > 0);
+        assert_eq!(values.len() + row.emitted, 4_096);
+        assert!(!values.is_empty());
+        let expected_row = format!("  {}", vec!["x".repeat(32); 4_096].join(","));
+        assert!(expected_row.as_bytes().starts_with(&writer.bytes));
+        assert_eq!(writer.bytes.len(), WRITE_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn failed_header_write_never_initializes_a_tabular_row() {
+        let value = JsonValue::Array(vec![JsonValue::Object(vec![(
+            "id".into(),
+            JsonValue::from(true),
+        )])]);
+        let mut writer = FailingTableWriter {
+            writes: 0,
+            fail_on: 1,
+            bytes: Vec::new(),
+        };
+        // Initializing the first row would overflow its indentation allocation.
+        // Failing while writing the header must return before touching that row.
+        let error = encode_lines_iter(
+            value,
+            Some(EncodeOptions {
+                indent: Some(usize::MAX),
+                ..Default::default()
+            }),
+        )
+        .write_to(&mut writer)
+        .unwrap_err();
+        assert_table_writer_error(&error);
+        assert_eq!(writer.writes, 1);
+        assert!(writer.bytes.is_empty());
     }
 }

@@ -668,18 +668,27 @@ The synchronous `new` and `try_new` constructors still prepare input immediately
 a preparation future stops later callbacks and safely discards its input and replacement
 trees iteratively, including unchecked trees beyond the supported depth. Checked futures
 return preparation errors; the matching functions without `try_` panic on those errors when
-polled. Custom input conversion, each user callback, and formatting an individual output
-line remain synchronous operations.
+polled. Custom input conversion, each user callback, and formatting an individual key or
+scalar remain synchronous operations.
 
 Output traversal also cooperates before a line is available. `AsyncEncodeStream` yields
 while checking primitive-array eligibility, validating tabular schemas and row cells,
+formatting inline-array cells and table header fields, arranging and formatting table rows,
 building safe-folding key indexes, and retiring those indexes and table metadata. These
 steps and emitted lines share a 64-step budget. The synchronous iterator drains the same
-layout state, preserving primitive, tabular, and list representations, first-row column
-order, and safe-folding collision checks. A table still requires complete eligibility
-checking before its header can be emitted. Individual keys, allocation operations, output
-line formatting, and cancellation cleanup remain synchronous; the budget bounds traversal
-units rather than elapsed time.
+state, preserving primitive, tabular, and list representations, first-row column order,
+and safe-folding collision checks. A table still requires complete eligibility checking
+before its header can be emitted. Individual keys, scalars, allocation operations, and
+cancellation cleanup remain synchronous; the budget bounds traversal units rather than
+elapsed time.
+
+Line iterators and streams retain one complete output line until it can be returned.
+`EncodeLines::write_to` instead writes wide inline arrays, table headers, and table rows in
+small chunks. Retained output storage includes the indentation/key prefix, a small chunk,
+and one encoded field or cell, in addition to the owned input and any column-order index.
+Reordered rows use the first
+row's field order. A writer error stops output immediately and retains its original error
+payload; the caller owns buffering, flushing, and any final newline.
 
 For an asynchronous row source with a known schema and count, use
 `toon::encode::AsyncEncodeRowStream`. It accepts
