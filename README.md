@@ -782,6 +782,43 @@ source errors appear once, then the stream stays exhausted and releases its sour
 Dropping it also releases the source without further polling. Each item is one complete
 line without a newline; source polling and formatting one row remain synchronous.
 
+For asynchronous sources of nested or heterogeneous records, use
+`toon::encode::async_encode::AsyncEncodeArrayItemStream`. Supply the declared item count
+and a fallible `Stream` whose successful values convert into `JsonValue`. The first line
+is the array header, emitted without polling the source; the current item is fully
+normalized and encoded before another item is requested. Sources need not be `Unpin`,
+and borrowed input values are converted only when they arrive.
+
+It shares the synchronous counted-item encoder's explicit root list layout and option,
+count, quoting, normalization, and nesting rules. Preparation, rejected-item disposal,
+nested layout selection, and line delivery share a cooperative work budget. Custom
+conversion, source polling, individual scalar formatting, and cancellation destruction
+remain synchronous. Replacers are rejected because they can change the complete array.
+
+The async item encoder composes directly with the semantic array decoder:
+
+```rust
+use asupersync::stream::{Stream, StreamExt};
+use toon::decode::AsyncDecodeArrayStream;
+use toon::encode::async_encode::AsyncEncodeArrayItemStream;
+use toon::error::Result;
+
+async fn transcode(lines: impl Stream<Item = Result<String>>, count: usize) -> Result<()> {
+    let items = AsyncDecodeArrayStream::new(lines, None);
+    let mut encoded = AsyncEncodeArrayItemStream::try_new(count, items, None)?;
+    while let Some(line) = encoded.next().await {
+        println!("{}", line?);
+    }
+    Ok(())
+}
+```
+
+The pipeline retains the current decoded record and output line rather than the full
+array. The caller supplies the resulting count before the header is emitted. Drain the
+stream to verify that count, including the final source lookahead; original source
+errors are preserved. An error is delivered once and releases the source, while
+cancellation stops further polling and safely disposes of unchecked owned values.
+
 For a nonblocking source implementing `asupersync::stream::Stream<Item = Result<String>>`,
 use `toon::decode::AsyncDecodeLineStream`. It waits for input readiness, emits each line's
 events before polling for another line, and supports sources that do not implement `Unpin`.
