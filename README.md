@@ -365,13 +365,14 @@ toon [OPTIONS] [INPUT]
 Auto-detection:
 - `.json` -> encode
 - `.toon` -> decode
-- stdin defaults to encode unless `--decode` is provided
+- stdin defaults to encode unless `--decode` or `--jsonl` is provided
 
 Common flags:
 - `-o, --output <file>` (`-` or omitted: stdout)
 - `-e, --encode`
 - `-d, --decode`
 - `--stream`: decode directly from input lines to JSON output without retaining the document
+- `--jsonl` decodes a root TOON array into one compact JSON value per line
 - `--delimiter <d>`: `,` or `comma`, `\t`, `tab` or a TAB character, `|` or `pipe`
 - `--indent <n>`: 0 to 16; encode needs at least 1; on decode it controls TOON input
   indentation and the default JSON output indentation
@@ -407,12 +408,22 @@ toon large.toon --stream --stats --json-indent 0 -o compact.json
 
 `--stream` retains the current input line, its pending events, and open-container state.
 Object members are emitted in source order, including repeated names; they are not merged.
-Use the default decoding mode when object merging or `--expand-paths safe` is needed.
+Use ordinary decoding for a single JSON document with object merging or safe path expansion.
 `--stream` cannot be combined with encoding. `--no-strict` still controls TOON
 syntax and count validation. Use `--json-indent 0` for compact JSON, or a positive value
 for different output spacing. `--indent` continues to describe the TOON input; when
 `--json-indent` is omitted, JSON output uses that same indentation as before. The output
 override also works with ordinary decoding, `--stats`, and `--expand-paths safe`.
+
+For JSON Lines output, pass `--jsonl` to a root array. Each item is decoded with ordinary
+duplicate-key handling and optional safe path expansion. Every output record ends in a
+newline. An empty array produces an empty output file.
+
+```bash
+printf '[2]{id,user.name}:\n  1,Ada\n  2,Lin\n' | toon --jsonl --expand-paths safe
+# {"id":1,"user":{"name":"Ada"}}
+# {"id":2,"user":{"name":"Lin"}}
+```
 
 Ordinary `--stats` reads and validates the complete input and materializes its value before
 writing output, preserving ordinary encoding and decoding behavior. Both input and output

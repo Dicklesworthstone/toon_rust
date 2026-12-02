@@ -1693,3 +1693,87 @@ fn malformed_json_after_overflow_preserves_existing_output() {
         }
     }
 }
+
+#[test]
+fn jsonl_decodes_stdin_to_one_compact_line_per_item() {
+    for stats in [false, true] {
+        for (input, output) in [
+            ("[0]:\n", ""),
+            ("[4]: true,null,3,\"one\\ntwo\"", "true\nnull\n3\n\"one\\ntwo\"\n"),
+            ("[2]:\n  - [2]: false,5\n  -", "[false,5]\n{}\n"),
+            (
+                "\u{feff}[2]{user.name,id}:\r\n  Ada,1\r\n  Lin,2",
+                "{\"user\":{\"name\":\"Ada\"},\"id\":1}\n{\"user\":{\"name\":\"Lin\"},\"id\":2}\n",
+            ),
+        ] {
+            toon_with_stats(stats)
+                .args(["--jsonl", "--expand-paths", "safe", "--json-indent", "0"])
+                .write_stdin(input)
+                .assert()
+                .success()
+                .stdout(output);
+        }
+    }
+    toon()
+        .args(["--jsonl", "--stats"])
+        .write_stdin("[3]: 1,2,3")
+        .assert()
+        .success()
+        .stdout("1\n2\n3\n")
+        .stderr("\nToken estimates: ~3 (JSON) → ~2 (TOON)\nSaved ~1 token (-33.3%)\n");
+}
+
+#[test]
+fn jsonl_keeps_same_path_output_atomic_on_late_failures() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("source.toon");
+    for stats in [false, true] {
+        for (input, diagnostic) in [
+            (b"key: 1".as_slice(), "Expected a root TOON array"),
+            (b"[2]{id}:\n  1\n".as_slice(), "Failed to decode TOON"),
+            (b"[2]{id}:\n  1\n\xff".as_slice(), "Failed to read file"),
+        ] {
+            fs::write(&path, input).unwrap();
+            toon_with_stats(stats)
+                .arg("--jsonl")
+                .arg(&path)
+                .arg("-o")
+                .arg(&path)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(diagnostic))
+                .stderr(predicate::str::contains("Token estimates").not());
+            assert_eq!(fs::read(&path).unwrap(), input);
+        }
+        fs::write(&path, "[2]{id}:\n  1\n  2").unwrap();
+        toon_with_stats(stats)
+            .arg("--jsonl")
+            .arg(&path)
+            .arg("-o")
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout("");
+        assert_eq!(fs::read(&path).unwrap(), b"{\"id\":1}\n{\"id\":2}\n");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn jsonl_rejects_incompatible_modes_before_creating_output() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("new.jsonl");
+    for flags in [&["--encode"][..], &["--stream"], &["--json-indent", "2"]] {
+        toon()
+            .arg("--jsonl")
+            .args(flags)
+            .arg("-o")
+            .arg(&path)
+            .write_stdin("[1]: 1")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--jsonl"));
+        assert!(!path.exists());
+    }
+}

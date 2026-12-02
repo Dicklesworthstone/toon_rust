@@ -14,6 +14,7 @@ use std::path::PathBuf;
     cat data.json | toon --encode    # Encode from stdin
     cat data.toon | toon --decode    # Decode from stdin
     toon data.toon --json-indent 0   # Decode nested TOON to compact JSON
+    toon data.toon --jsonl           # Emit one compact JSON record per root-array item
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
     /// Input file path (omit or use "-" to read from stdin)
@@ -43,6 +44,17 @@ pub struct Args {
          Regular output files are replaced only after the entire input succeeds."
     )]
     pub stream: bool,
+
+    /// Decode a root TOON array to one compact JSON value per line
+    #[arg(
+        long,
+        conflicts_with_all = ["encode", "stream"],
+        long_help = "Decode a root TOON array to one compact JSON value per line, including from stdin. \
+         An empty array produces no records. Supports --expand-paths safe and --stats. \
+         A late input error can leave earlier records on stdout. Regular output files are \
+         replaced only after the entire input succeeds."
+    )]
+    pub jsonl: bool,
 
     /// Delimiter for arrays: comma (`,` or `comma`), tab (`\t` or `tab`), or pipe (`|` or `pipe`)
     #[arg(long, default_value = ",", value_parser = parse_delimiter)]
@@ -117,7 +129,7 @@ impl Args {
         if self.encode {
             return Mode::Encode;
         }
-        if self.decode {
+        if self.decode || self.jsonl {
             return Mode::Decode;
         }
 
@@ -182,6 +194,7 @@ mod tests {
             encode: true,
             decode: false,
             stream: false,
+            jsonl: false,
             delimiter: ',',
             indent: 2,
             json_indent: None,
@@ -202,6 +215,7 @@ mod tests {
             encode: false,
             decode: false,
             stream: false,
+            jsonl: false,
             delimiter: ',',
             indent: 2,
             json_indent: None,

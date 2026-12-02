@@ -122,6 +122,11 @@ fn run_decode(args: &Args) -> Result<()> {
             "--stream cannot expand paths; omit --stream to use --expand-paths safe",
         ));
     }
+    if args.jsonl && args.json_indent.is_some_and(|indent| indent > 0) {
+        return Err(ToonError::message(
+            "--jsonl requires compact JSON output; use --json-indent 0 or omit --json-indent",
+        ));
+    }
     // Build decode options
     let options = DecodeOptions {
         indent: Some(usize::from(args.indent)),
@@ -133,8 +138,8 @@ fn run_decode(args: &Args) -> Result<()> {
     };
     let json_indent = usize::from(args.json_indent.unwrap_or(args.indent));
 
-    if args.stream {
-        run_streaming_decode(args, json_indent)?;
+    if args.stream || args.jsonl {
+        run_streaming_decode(args, options, json_indent)?;
     } else {
         let (value, toon_tokens) = read_decoded_input(args, options).map_err(decode_error)?;
         let mut output_count = TokenCounter::new(false);
@@ -167,41 +172,50 @@ fn run_decode(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_streaming_decode(args: &Args, json_indent: usize) -> Result<()> {
+fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize) -> Result<()> {
     let mut input_count = TokenCounter::new(true);
     let mut output_count = TokenCounter::new(false);
-    let mut convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
+    let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
         write_output_with(args, |writer| {
-            let options = DecodeStreamOptions {
-                indent: Some(usize::from(args.indent)),
-                strict: Some(!args.no_strict),
-            };
             let write_error = |error| match args.output_file() {
                 Some(path) => ToonError::file_write(path.to_path_buf(), error),
                 None => ToonError::stdout_write(error),
             };
+            let stdout = args.output_file().is_none();
+            let decode = |reader: &mut dyn BufRead, writer: &mut dyn Write| {
+                if args.jsonl {
+                    for item in crate::decode_array_items_from_reader(reader, Some(options)) {
+                        let item = item.map_err(|error| match error {
+                            ToonError::Io { source, .. } => read_error(source),
+                            error => error,
+                        })?;
+                        json_stringify::write_json(&item, 0, writer).map_err(write_error)?;
+                        writer.write_all(b"\n").map_err(write_error)?;
+                        if stdout {
+                            writer.flush().map_err(write_error)?;
+                        }
+                    }
+                    Ok(())
+                } else {
+                    stream_decode_reader(
+                        reader,
+                        DecodeStreamOptions {
+                            indent: options.indent,
+                            strict: options.strict,
+                        },
+                        json_indent,
+                        read_error,
+                        writer,
+                        write_error,
+                    )
+                }
+            };
             let result = if args.stats {
-                // Count raw bytes before line/BOM adaptation. The extra buffer is bounded;
-                // no input text, decoded value, or complete output is retained.
-                let reader = BufReader::new(CountedReader::new(reader, &mut input_count));
-                let mut writer = CountedWriter::new(writer, &mut output_count);
-                stream_decode_reader(
-                    reader,
-                    options,
-                    json_indent,
-                    read_error,
-                    &mut writer,
-                    write_error,
-                )
+                // Count the raw source before BOM removal and the actual formatted output.
+                let mut reader = BufReader::new(CountedReader::new(reader, &mut input_count));
+                decode(&mut reader, &mut CountedWriter::new(writer, &mut output_count))
             } else {
-                stream_decode_reader(
-                    reader,
-                    options,
-                    json_indent,
-                    read_error,
-                    writer,
-                    write_error,
-                )
+                decode(reader, writer)
             };
             result
                 .map_err(decode_error)
@@ -362,6 +376,14 @@ fn write_output_with(
     args: &Args,
     write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
 ) -> Result<()> {
+    let write_document = |writer: &mut dyn Write| {
+        write_document(writer)?;
+        if !args.jsonl {
+            // JSON Lines writes its own record terminators.
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    };
     if let Some(path) = args.output_file() {
         write_file_output(path, write_document)?;
     } else {
@@ -446,7 +468,6 @@ fn finish_document(
     write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
 ) -> DocumentResult {
     write_document(&mut writer)?;
-    writer.write_all(b"\n")?;
     writer.flush()?;
     Ok(())
 }
@@ -969,7 +990,7 @@ mod tests {
         let path = directory.path().join("output.toon");
         std::fs::write(&path, "old\n").unwrap();
         write_file_output(&path, |writer| {
-            writer.write_all(b"new")?;
+            writer.write_all(b"new\n")?;
             writer.flush()?;
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
             Ok(())

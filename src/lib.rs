@@ -18,9 +18,10 @@ pub mod shared;
 pub mod wasm;
 
 pub use decode::{
-    DecodeStream, decode, decode_array_items_from_reader, decode_from_lines, decode_stream, decode_stream_from_lines,
-    decode_stream_from_reader, decode_stream_iter, decode_stream_sync, try_decode,
-    try_decode_from_lines, try_decode_from_reader, try_decode_stream, try_decode_stream_sync,
+    DecodeStream, decode, decode_array_items_from_reader, decode_from_lines, decode_stream,
+    decode_stream_from_lines, decode_stream_from_reader, decode_stream_iter, decode_stream_sync,
+    try_decode, try_decode_from_lines, try_decode_from_reader, try_decode_stream,
+    try_decode_stream_sync,
 };
 pub use encode::{
     EncodeEvents, EncodeLines, EncodeRowLines, encode, encode_lines, encode_lines_iter,

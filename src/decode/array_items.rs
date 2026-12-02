@@ -116,7 +116,10 @@ mod tests {
         let input = b"[2]{id}:\n  1\n  \"unterminated";
         let mut reader = Cursor::new(input);
         let mut items = decode_array_items_from_reader(&mut reader, None);
-        assert_eq!(crate::json_stringify(&items.next().unwrap().unwrap(), 0), r#"{"id":1}"#);
+        assert_eq!(
+            crate::json_stringify(&items.next().unwrap().unwrap(), 0),
+            r#"{"id":1}"#
+        );
         drop(items);
         assert_eq!(reader.position(), b"[2]{id}:\n  1\n".len() as u64);
 
@@ -133,7 +136,14 @@ mod tests {
         }
         for input in ["", "false", "key: value"] {
             let mut items = decode_array_items_from_reader(input.as_bytes(), None);
-            assert!(items.next().unwrap().unwrap_err().to_string().contains("root TOON array"));
+            assert!(
+                items
+                    .next()
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("root TOON array")
+            );
             assert!(items.next().is_none());
         }
     }
@@ -159,7 +169,10 @@ mod tests {
             b"[2]:\n  - a.b: 1\n  - a.b: 2\n    a: 3".as_slice(),
             options,
         );
-        assert_eq!(crate::json_stringify(&items.next().unwrap().unwrap(), 0), r#"{"a":{"b":1}}"#);
+        assert_eq!(
+            crate::json_stringify(&items.next().unwrap().unwrap(), 0),
+            r#"{"a":{"b":1}}"#
+        );
         assert!(items.next().unwrap().is_err());
         assert!(items.next().is_none());
     }
