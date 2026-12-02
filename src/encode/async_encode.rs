@@ -180,8 +180,8 @@ async fn prepare_input_async(
 /// Async stream that yields TOON output lines from a JSON value.
 ///
 /// This stream processes JSON input and yields TOON lines as they are
-/// encoded. Array-layout checks, folding indexes, metadata retirement, and line
-/// delivery share a cooperative work budget through asupersync's stream interface.
+/// encoded. Array-layout checks, inline-array cells, folding indexes, metadata retirement,
+/// and line delivery share a cooperative work budget through asupersync's stream interface.
 /// Dropping the stream stops further encoding.
 pub struct AsyncEncodeStream {
     /// Unconsumed input and incremental encoder state.

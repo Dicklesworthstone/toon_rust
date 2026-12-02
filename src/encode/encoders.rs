@@ -50,6 +50,7 @@ enum EncodeFrame {
         first_list_item_depth: Option<usize>,
     },
     ArrayLayout(ArrayLayout),
+    Inline(InlineArray),
     List {
         items: std::vec::IntoIter<JsonValue>,
         depth: usize,
@@ -116,6 +117,43 @@ struct ArrayLayout {
     child_depth: usize,
     allow_tabular: bool,
     scan: ArrayScan,
+}
+
+/// Formatting can pause between cells after layout selection has established that
+/// every item is primitive. Line consumers keep the prefix; writers flush it in chunks.
+#[derive(Clone)]
+struct InlineArray {
+    remaining: std::vec::IntoIter<JsonValue>,
+    buffer: String,
+    next_separator: char,
+}
+
+impl InlineArray {
+    fn append_cell(&mut self, delimiter: char) {
+        let Some(JsonValue::Primitive(cell)) = self.remaining.next() else {
+            unreachable!("validated nonempty inline array");
+        };
+        self.buffer.push(self.next_separator);
+        self.buffer.push_str(&encode_primitive(&cell, delimiter));
+        self.next_separator = delimiter;
+    }
+
+    fn write_remaining(
+        &mut self,
+        delimiter: char,
+        writer: &mut (impl std::io::Write + ?Sized),
+    ) -> std::io::Result<()> {
+        // Batch small cells without allocating space for a complete wide line.
+        const CHUNK_BYTES: usize = 8 * 1024;
+        while self.remaining.len() > 0 {
+            if self.buffer.len() >= CHUNK_BYTES {
+                writer.write_all(self.buffer.as_bytes())?;
+                self.buffer.clear();
+            }
+            self.append_cell(delimiter);
+        }
+        writer.write_all(self.buffer.as_bytes())
+    }
 }
 
 #[derive(Clone)]
@@ -217,17 +255,35 @@ impl EncodeLines {
     /// Lines are separated by a single newline, with no leading or trailing separator.
     /// The caller owns flushing. If the iterator has already yielded lines, only its
     /// remaining lines are written. An exhausted iterator leaves the sink untouched.
+    /// Inline arrays are written in chunks bounded by a small buffer plus one encoded cell.
     ///
     /// # Errors
     ///
     /// Returns the original I/O error on the first failed write. The sink may contain a
     /// partial document. No further lines are requested after a failure.
-    pub fn write_to(self, writer: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
-        for (index, line) in self.enumerate() {
-            if index > 0 {
-                writer.write_all(b"\n")?;
+    pub fn write_to(mut self, writer: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        let mut first = true;
+        loop {
+            if let Some(EncodeFrame::Inline(inline)) = self.stack.last_mut() {
+                if !first {
+                    writer.write_all(b"\n")?;
+                }
+                first = false;
+                inline.write_remaining(self.options.delimiter, writer)?;
+                self.stack.pop();
+                continue;
             }
-            writer.write_all(line.as_bytes())?;
+            match self.step() {
+                EncodeStep::Continue => {}
+                EncodeStep::Line(line) => {
+                    if !first {
+                        writer.write_all(b"\n")?;
+                    }
+                    first = false;
+                    writer.write_all(line.as_bytes())?;
+                }
+                EncodeStep::Done => break,
+            }
         }
         Ok(())
     }
@@ -240,7 +296,7 @@ impl EncodeLines {
             EncodeFrame::Root(_) => false,
             EncodeFrame::ObjectKeys(preparation) => preparation.entries.is_empty(),
             EncodeFrame::Object { entries, .. } => entries.len() == 0,
-            EncodeFrame::ArrayLayout(_) => false,
+            EncodeFrame::ArrayLayout(_) | EncodeFrame::Inline(_) => false,
             EncodeFrame::List { items, .. } => items.len() == 0,
             EncodeFrame::Tabular { rows, .. } => rows.len() == 0,
             EncodeFrame::RetireKeys(_) | EncodeFrame::RetireStrings(_) => true,
@@ -412,44 +468,40 @@ impl EncodeLines {
     }
 
     fn finish_array(&mut self, layout: ArrayLayout, header: Option<Vec<String>>) -> EncodeStep {
-        let line = if let Some(header) = header {
-            let fields: Vec<String> = header.iter().map(|field| encode_key(field)).collect();
-            let line = format_header(
-                layout.items.len(),
-                layout.key.as_deref(),
-                Some(&fields),
-                self.options.delimiter,
-            );
+        let fields = header
+            .as_ref()
+            .map(|keys| keys.iter().map(|key| encode_key(key)).collect::<Vec<_>>());
+        let heading = format_header(
+            layout.items.len(),
+            layout.key.as_deref(),
+            fields.as_deref(),
+            self.options.delimiter,
+        );
+        let line = if layout.list_item {
+            indented_list_item(layout.depth, &heading, self.options.indent)
+        } else {
+            indented_line(layout.depth, &heading, self.options.indent)
+        };
+        if let Some(header) = header {
             self.stack.push(EncodeFrame::Tabular {
                 rows: layout.items.into_iter(),
                 header: Arc::new(header),
                 depth: layout.child_depth,
             });
-            line
-        } else if matches!(layout.scan, ArrayScan::Primitives(_)) || layout.items.is_empty() {
-            encode_inline_array_line(
-                &layout.items,
-                self.options.delimiter,
-                layout.key.as_deref(),
-            )
-        } else {
-            let line = format_header(
-                layout.items.len(),
-                layout.key.as_deref(),
-                None,
-                self.options.delimiter,
-            );
+        } else if matches!(layout.scan, ArrayScan::Primitives(_)) {
+            self.stack.push(EncodeFrame::Inline(InlineArray {
+                remaining: layout.items.into_iter(),
+                buffer: line,
+                next_separator: ' ',
+            }));
+            return EncodeStep::Continue;
+        } else if !layout.items.is_empty() {
             self.stack.push(EncodeFrame::List {
                 items: layout.items.into_iter(),
                 depth: layout.child_depth,
             });
-            line
-        };
-        EncodeStep::Line(if layout.list_item {
-            indented_list_item(layout.depth, &line, self.options.indent)
-        } else {
-            indented_line(layout.depth, &line, self.options.indent)
-        })
+        }
+        EncodeStep::Line(line)
     }
 
     fn array_step(&mut self, mut layout: ArrayLayout) -> EncodeStep {
@@ -603,7 +655,7 @@ impl EncodeLines {
     }
 
     /// Inspect one array cell or object key, retire one metadata key, or format
-    /// one output line. Individual keys, allocation, and line formatting are
+    /// one inline cell or other output line. Individual scalar formatting remains
     /// synchronous; callers can yield between the surrounding traversal units.
     pub(crate) fn step(&mut self) -> EncodeStep {
         match self.stack.pop() {
@@ -646,6 +698,15 @@ impl EncodeLines {
                     }
                 }
                 EncodeFrame::ArrayLayout(layout) => self.array_step(layout),
+                EncodeFrame::Inline(mut inline) => {
+                    inline.append_cell(self.options.delimiter);
+                    if inline.remaining.len() == 0 {
+                        EncodeStep::Line(inline.buffer)
+                    } else {
+                        self.stack.push(EncodeFrame::Inline(inline));
+                        EncodeStep::Continue
+                    }
+                }
                 EncodeFrame::List { mut items, depth } => {
                     if let Some(value) = items.next() {
                         self.stack.push(EncodeFrame::List { items, depth });
@@ -714,17 +775,6 @@ impl Iterator for EncodeLines {
 }
 
 impl FusedIterator for EncodeLines {}
-
-fn encode_inline_array_line(values: &JsonArray, delimiter: char, key: Option<&str>) -> String {
-    let mut out = format_header(values.len(), key, None, delimiter);
-    for (index, item) in values.iter().enumerate() {
-        if let JsonValue::Primitive(primitive) = item {
-            out.push(if index == 0 { ' ' } else { delimiter });
-            out.push_str(&encode_primitive(primitive, delimiter));
-        }
-    }
-    out
-}
 
 fn has_header_order(entries: &JsonObject, header: &[String]) -> bool {
     entries
@@ -930,6 +980,76 @@ mod tests {
         assert!(!lines.has_pending_work());
         assert!(matches!(lines.step(), EncodeStep::Done));
         assert!(matches!(lines.step(), EncodeStep::Done));
+    }
+
+    #[test]
+    fn inline_formatting_resumes_between_cells_without_losing_its_prefix() {
+        let mut lines = encode_lines_iter(
+            JsonValue::Array((0_i64..256).map(JsonValue::from).collect()),
+            None,
+        );
+        while !matches!(lines.stack.last(), Some(EncodeFrame::Inline(_))) {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        for _ in 0..128 {
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+        }
+        let Some(EncodeFrame::Inline(inline)) = lines.stack.last() else {
+            panic!("expected partially formatted inline array");
+        };
+        assert_eq!(inline.remaining.len(), 128);
+        assert!(!lines.is_empty());
+        let expected = format!(
+            "[256]: {}",
+            (0..256).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let mut output = Vec::new();
+        lines.clone().write_to(&mut output).unwrap();
+        assert_eq!(output, expected.as_bytes());
+        assert_eq!(lines.next(), Some(expected));
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn wide_nested_inline_arrays_write_canonical_bytes_in_bounded_chunks() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            largest_write: usize,
+        }
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.largest_write = self.largest_write.max(bytes.len());
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("caller owns flushing")
+            }
+        }
+
+        for (delimiter, marker) in [(',', ""), ('|', "|"), ('\t', "\t")] {
+            let count = 8192;
+            let array = JsonValue::Array(vec![JsonValue::from("two words: yes"); count]);
+            let input = JsonValue::Array(vec![array, JsonValue::from(false)]);
+            let expected = format!(
+                "[2{marker}]:\n  - [{count}{marker}]: {}\n  - false",
+                vec!["\"two words: yes\""; count].join(&delimiter.to_string())
+            );
+            let mut sink = Sink::default();
+            encode_lines_iter(
+                input,
+                Some(EncodeOptions {
+                    delimiter: Some(delimiter),
+                    ..Default::default()
+                }),
+            )
+            .write_to(&mut sink)
+            .unwrap();
+            assert_eq!(sink.bytes, expected.as_bytes());
+            assert!(sink.largest_write <= 16 * 1024);
+        }
     }
 
     #[test]
