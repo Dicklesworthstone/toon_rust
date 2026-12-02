@@ -16,7 +16,7 @@ use crate::error::Result;
 use crate::options::{DecodeOptions, DecodeStreamOptions, resolve_decode_options};
 use crate::{JsonStreamEvent, JsonValue};
 
-pub use array_items::decode_array_items_from_reader;
+pub use array_items::{decode_array_items_from_lines, decode_array_items_from_reader};
 pub use decoders::{DecodeStream, decode_stream_from_lines, decode_stream_iter};
 pub use reader::{decode_stream_from_reader, try_decode_from_reader};
 

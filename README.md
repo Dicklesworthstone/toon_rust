@@ -519,6 +519,30 @@ caller before building the next. The current input line and the largest individu
 element still need to fit in memory. Drain the iterator to detect a late error,
 including a row-count mismatch or unexpected content after the array.
 
+For fallible UTF-8 line iterators, use
+`toon::decode::decode_array_items_from_lines(lines, options)`. It resolves each element
+with the same duplicate-key and safe path-expansion rules, and composes directly with
+the item encoders without collecting the input or translating it into a buffered reader:
+
+```rust
+use toon::decode::decode_array_items_from_lines;
+use toon::encode::{try_encode_array_items_lines, write_toon_from_array_items};
+
+fn main() -> toon::error::Result<()> {
+    let lines = try_encode_array_items_lines(2, [Ok(true), Ok(false)], None)?;
+    let items = decode_array_items_from_lines(lines, None);
+    let mut output = Vec::new();
+    write_toon_from_array_items(2, items, None, &mut output)?;
+    assert_eq!(output, b"[2]:\n  - true\n  - false");
+    Ok(())
+}
+```
+
+Source errors retain their original payload. The first EOF or error permanently ends
+iteration and releases the source. Drain the result to validate the complete array;
+the current line and largest element must fit in memory, and nested list items can
+require a lookahead line to establish their boundary.
+
 For buffered files or stdin, `write_json_from_toon` performs the line adaptation and event
 formatting without collecting JSON chunks or a complete value. It is available in the
 zero-dependency core. TOON parsing options and JSON output indentation are independent:
