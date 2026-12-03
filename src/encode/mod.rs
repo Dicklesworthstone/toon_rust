@@ -403,7 +403,8 @@ where
 ///
 /// Construct this with [`try_encode_rows_lines`]. The first call returns the prepared
 /// header without polling the row source. Later calls format at most one source row.
-/// Dropping the iterator stops requesting rows; errors appear once and exhaust it.
+/// Dropping the iterator stops requesting rows. End of input and errors release the source
+/// immediately, even if the exhausted iterator is retained. Errors appear once and exhaust it.
 ///
 /// Drain the iterator to validate the full document, including its declared length and
 /// terminal source errors. This iterator builds one complete formatted line at a time.
@@ -542,14 +543,14 @@ fn prepare_row_encoding<S: AsRef<str>>(
 }
 
 struct ValidatedRows<I: Iterator> {
-    source: I,
+    source: Option<I>,
     validation: RowValidation,
 }
 
 impl<I: Iterator> ValidatedRows<I> {
     const fn new(source: I, columns: usize, length: usize) -> Self {
         Self {
-            source,
+            source: Some(source),
             validation: RowValidation::new(columns, length),
         }
     }
@@ -562,10 +563,12 @@ impl<I: Iterator> ValidatedRows<I> {
         I: Iterator<Item = Result<R>>,
         R: AsRef<[crate::JsonPrimitive]>,
     {
+        let row = self.source.as_mut()?.next();
+        let result = self.validation.accept_with(row, consume);
         if self.validation.finished {
-            return None;
+            self.source = None;
         }
-        self.validation.accept_with(self.source.next(), consume)
+        result
     }
 }
 
@@ -2542,6 +2545,159 @@ mod tests {
             }
             assert_eq!(polls.get(), 2);
         }
+    }
+
+    struct RowSourceDropProbe<'a, I> {
+        inner: I,
+        drops: &'a std::cell::Cell<usize>,
+    }
+
+    impl<I: Iterator> Iterator for RowSourceDropProbe<'_, I> {
+        type Item = I::Item;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.inner.next()
+        }
+    }
+
+    impl<I> Drop for RowSourceDropProbe<'_, I> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    #[test]
+    fn row_lines_release_sources_at_completion_and_every_terminal_error() {
+        use std::cell::Cell;
+
+        for (kind, length, expected) in [
+            ("empty", 0, None),
+            ("complete", 1, None),
+            ("short", 2, Some("Expected 2 tabular rows, but got 1")),
+            ("width", 2, Some("Tabular row 2 has 0 values; expected 1")),
+            ("excess", 1, Some("Expected 1 tabular rows, but found more")),
+            ("source", 2, Some("read row: row writer failure 11")),
+            ("late source", 1, Some("read row: row writer failure 11")),
+        ] {
+            let polls = Cell::new(0);
+            let drops = Cell::new(0);
+            let source = std::iter::from_fn(|| {
+                let previous = polls.get();
+                polls.set(previous + 1);
+                if kind == "empty" && previous == 0 {
+                    return None;
+                }
+                if previous == 1 {
+                    return match kind {
+                        "complete" | "short" => None,
+                        "width" | "excess" => Some(Ok(Vec::new())),
+                        _ => Some(Err(crate::error::ToonError::io(
+                            "read row",
+                            None,
+                            std::io::Error::other(RowWriterFailure(11)),
+                        ))),
+                    };
+                }
+                // After its terminal result this source would resume if polled again.
+                Some(Ok(vec![JsonPrimitive::Bool(true)]))
+            });
+            let rows = RowSourceDropProbe {
+                inner: source,
+                drops: &drops,
+            };
+            let mut lines = try_encode_rows_lines(&["ok"], length, rows, None).unwrap();
+            let header = if length == 0 {
+                "[0]:".to_string()
+            } else {
+                format!("[{length}]{{ok}}:")
+            };
+            assert_eq!(lines.next().unwrap().unwrap(), header);
+            assert_eq!(polls.get(), 0);
+            assert_eq!(drops.get(), 0);
+            if length > 0 {
+                assert_eq!(lines.next().unwrap().unwrap(), "  true");
+                assert_eq!(drops.get(), 0, "the final lookahead is still required");
+            }
+
+            let terminal = lines.next();
+            assert_eq!(drops.get(), 1, "source retained after {kind}");
+            if let Some(message) = expected {
+                let error = terminal.unwrap().unwrap_err();
+                assert_eq!(error.to_string(), message);
+                if kind.contains("source") {
+                    let crate::error::ToonError::Io { source, .. } = error else {
+                        panic!("expected original row-source error");
+                    };
+                    assert_eq!(
+                        source
+                            .get_ref()
+                            .unwrap()
+                            .downcast_ref::<RowWriterFailure>()
+                            .unwrap()
+                            .0,
+                        11,
+                    );
+                }
+            } else {
+                assert!(terminal.is_none());
+            }
+            for _ in 0..3 {
+                assert!(lines.next().is_none());
+            }
+            assert_eq!(polls.get(), if length == 0 { 1 } else { 2 });
+            drop(lines);
+            assert_eq!(drops.get(), 1);
+        }
+    }
+
+    #[test]
+    fn validated_rows_release_sources_before_returning_consumer_errors() {
+        use std::cell::Cell;
+
+        let polls = Cell::new(0);
+        let drops = Cell::new(0);
+        let source = std::iter::from_fn(|| {
+            polls.set(polls.get() + 1);
+            Some(Ok([JsonPrimitive::Bool(true)]))
+        });
+        let mut rows = ValidatedRows::new(
+            RowSourceDropProbe {
+                inner: source,
+                drops: &drops,
+            },
+            1,
+            2,
+        );
+        let error = rows
+            .next_with(|_| -> Result<()> {
+                Err(crate::error::ToonError::io(
+                    "write row",
+                    None,
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, RowWriterFailure(29)),
+                ))
+            })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(drops.get(), 1);
+        let crate::error::ToonError::Io { source, .. } = error else {
+            panic!("expected original consumer error");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            source
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<RowWriterFailure>()
+                .unwrap()
+                .0,
+            29,
+        );
+        for _ in 0..3 {
+            assert!(rows.next_with(|_| Ok(())).is_none());
+        }
+        assert_eq!(polls.get(), 1);
+        drop(rows);
+        assert_eq!(drops.get(), 1);
     }
 
     #[test]

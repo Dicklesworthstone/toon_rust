@@ -17,10 +17,11 @@ use std::iter::FusedIterator;
 /// A lazy, fallible stream of TOON decoding events.
 ///
 /// Only the current line, one decoded cell, and the open containers are retained. Input errors and
-/// malformed documents are returned once, after which the iterator is exhausted. Drain the
-/// iterator to validate the complete document, including array counts and trailing input.
+/// malformed documents are returned once, after which the iterator is exhausted. The source
+/// is released on the first EOF or error; events that close a valid document are still emitted
+/// after EOF. Drain the iterator to validate array counts and trailing input.
 pub struct DecodeStream<I: Iterator<Item = Result<String>>> {
-    lines: I,
+    lines: Option<I>,
     decoder: IncrementalDecoder,
     input_finished: bool,
     failed: bool,
@@ -44,7 +45,7 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
     /// Construct a decoder without reading any input.
     pub fn new(lines: I, options: Option<DecodeStreamOptions>) -> Self {
         Self {
-            lines,
+            lines: Some(lines),
             decoder: IncrementalDecoder::new(&options.unwrap_or_default()),
             input_finished: false,
             failed: false,
@@ -66,11 +67,13 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
         if self.input_finished {
             return DecodeStep::Finished;
         }
-        let result = match self.lines.next() {
+        let result = match self.lines.as_mut().expect("active decoder has a source").next() {
             Some(Ok(line)) => self.decoder.push_line(&line),
             Some(Err(error)) => Err(error),
             None => {
                 self.input_finished = true;
+                // Finishing may queue structural end events. They do not need the source.
+                self.lines = None;
                 self.decoder.finish()
             }
         };
@@ -82,6 +85,7 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
 
     fn fail(&mut self, error: ToonError) -> DecodeStep {
         self.failed = true;
+        self.lines = None;
         self.decoder.clear_events();
         DecodeStep::Event(Err(error))
     }
@@ -297,9 +301,14 @@ impl IncrementalDecoder {
         Ok(DecodeAdvance::Event(event))
     }
 
+    /// Discard all retained input after failure, including open table schemas and a pending
+    /// root primitive. Successful EOF uses `finish` so its queued end events stay intact.
     pub(crate) fn clear_events(&mut self) {
         self.events.clear();
         self.pending_row = None;
+        self.stack.clear();
+        self.root = RootState::Complete;
+        self.scan.blank_lines.clear();
     }
 
     pub(crate) fn push_line(&mut self, raw: &str) -> Result<()> {
@@ -702,6 +711,208 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    struct TrackedLines<I> {
+        lines: I,
+        drops: std::rc::Rc<Cell<usize>>,
+    }
+
+    impl<I: Iterator> Iterator for TrackedLines<I> {
+        type Item = I::Item;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.lines.next()
+        }
+    }
+
+    impl<I> Drop for TrackedLines<I> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    #[test]
+    fn eof_releases_sources_before_delivering_document_completion() {
+        for (input, prefix, expected) in [
+            (
+                "",
+                0,
+                vec![JsonStreamEvent::StartObject, JsonStreamEvent::EndObject],
+            ),
+            (
+                "42",
+                0,
+                vec![JsonStreamEvent::Primitive {
+                    value: StringOrNumberOrBoolOrNull::Number(42.0),
+                }],
+            ),
+            (
+                "record:\n  items[1]:\n    - true",
+                6,
+                vec![
+                    JsonStreamEvent::StartObject,
+                    JsonStreamEvent::Key {
+                        key: "record".into(),
+                        was_quoted: false,
+                    },
+                    JsonStreamEvent::StartObject,
+                    JsonStreamEvent::Key {
+                        key: "items".into(),
+                        was_quoted: false,
+                    },
+                    JsonStreamEvent::StartArray { length: 1 },
+                    JsonStreamEvent::Primitive {
+                        value: StringOrNumberOrBoolOrNull::Bool(true),
+                    },
+                    JsonStreamEvent::EndArray,
+                    JsonStreamEvent::EndObject,
+                    JsonStreamEvent::EndObject,
+                ],
+            ),
+        ] {
+            let polls = Cell::new(0);
+            let ended = Cell::new(false);
+            let drops = std::rc::Rc::new(Cell::new(0));
+            let mut remaining = input.lines();
+            let source = TrackedLines {
+                lines: std::iter::from_fn(|| {
+                    polls.set(polls.get() + 1);
+                    if ended.get() {
+                        // Deliberately non-fused: a second read after EOF would revive input.
+                        return Some(Ok("resurrected: false".to_owned()));
+                    }
+                    let next = remaining.next().map(|line| Ok(line.to_owned()));
+                    ended.set(next.is_none());
+                    next
+                }),
+                drops: std::rc::Rc::clone(&drops),
+            };
+            let mut stream = decode_stream_from_lines(source, None);
+            assert_eq!(polls.get(), 0);
+            let mut actual = Vec::new();
+            for _ in 0..prefix {
+                actual.push(stream.next().unwrap().unwrap());
+                assert_eq!(drops.get(), 0);
+            }
+            actual.push(stream.next().unwrap().unwrap());
+            assert!(ended.get());
+            assert_eq!(
+                drops.get(),
+                1,
+                "EOF must release the source before returning queued end events"
+            );
+            actual.extend(stream.by_ref().collect::<Result<Vec<_>>>().unwrap());
+            assert_eq!(actual, expected, "{input:?}");
+            assert!(stream.next().is_none());
+            assert!(stream.next().is_none());
+            assert_eq!(polls.get(), input.lines().count() + 1);
+            drop(stream);
+            assert_eq!(drops.get(), 1);
+        }
+    }
+
+    #[test]
+    fn terminal_errors_release_sources_and_retained_decoder_input() {
+        let fields = (0..512)
+            .map(|position| format!("field{position}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for input in [
+            format!("[1]{{{fields}}}:\n  \"unterminated"),
+            "[2]{id}:\n  1".to_owned(),
+            "[1]: true\noutside: false".to_owned(),
+            "\"unterminated".to_owned(),
+        ] {
+            let drops = std::rc::Rc::new(Cell::new(0));
+            let polls = Cell::new(0);
+            let source = TrackedLines {
+                lines: input.lines().map(|line| {
+                    polls.set(polls.get() + 1);
+                    Ok(line.to_owned())
+                }),
+                drops: std::rc::Rc::clone(&drops),
+            };
+            let mut stream = decode_stream_from_lines(source, None);
+            assert!(stream.by_ref().collect::<Result<Vec<_>>>().is_err(), "{input}");
+            assert_eq!(drops.get(), 1);
+            assert!(stream.decoder.stack.is_empty());
+            assert!(stream.decoder.pending_row.is_none());
+            assert!(stream.decoder.events.is_empty());
+            assert!(matches!(stream.decoder.root, RootState::Complete));
+            let reads = polls.get();
+            assert!(stream.next().is_none());
+            assert!(stream.next().is_none());
+            assert_eq!(polls.get(), reads);
+            drop(stream);
+            assert_eq!(drops.get(), 1);
+        }
+
+        let drops = std::rc::Rc::new(Cell::new(0));
+        let source = TrackedLines {
+            lines: [
+                Ok("[1]{id}:".to_owned()),
+                Err(ToonError::io(
+                    "original source",
+                    None,
+                    std::io::Error::new(std::io::ErrorKind::ConnectionReset, std::fmt::Error),
+                )),
+            ]
+            .into_iter()
+            .chain(std::iter::from_fn(|| panic!("read after source failure"))),
+            drops: std::rc::Rc::clone(&drops),
+        };
+        let mut stream = decode_stream_from_lines(source, None);
+        assert_eq!(
+            stream.next().unwrap().unwrap(),
+            JsonStreamEvent::StartArray { length: 1 }
+        );
+        let ToonError::Io { source, .. } = stream.next().unwrap().unwrap_err() else {
+            panic!("source error must keep its original type");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(
+            source
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<std::fmt::Error>()
+                .is_some()
+        );
+        assert_eq!(drops.get(), 1);
+        assert!(stream.decoder.stack.is_empty());
+        assert!(stream.next().is_none());
+        drop(stream);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn cancelling_event_streams_releases_unread_and_pending_sources() {
+        for read_header in [false, true] {
+            let polls = Cell::new(0);
+            let drops = std::rc::Rc::new(Cell::new(0));
+            let values = std::iter::repeat_n("true", 512)
+                .collect::<Vec<_>>()
+                .join(",");
+            let source = TrackedLines {
+                lines: std::iter::once(Ok(format!("[512]: {values}")))
+                    .inspect(|_| polls.set(polls.get() + 1))
+                    .chain(std::iter::from_fn(|| panic!("input was prefetched"))),
+                drops: std::rc::Rc::clone(&drops),
+            };
+            let mut stream = decode_stream_from_lines(source, None);
+            assert_eq!(polls.get(), 0);
+            if read_header {
+                assert_eq!(
+                    stream.next().unwrap().unwrap(),
+                    JsonStreamEvent::StartArray { length: 512 }
+                );
+                assert!(stream.decoder.pending_row.is_some());
+            }
+            assert_eq!(drops.get(), 0);
+            drop(stream);
+            assert_eq!(drops.get(), 1);
+            assert_eq!(polls.get(), usize::from(read_header));
+        }
     }
 
     #[test]

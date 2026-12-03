@@ -40,6 +40,7 @@ const STEPS_PER_YIELD: usize = 64;
 ///
 /// Processes input line by line without buffering complete arrays or the document. Errors
 /// terminate the stream, and all decoding and validation rules match [`DecodeStream`].
+/// The input iterator is released on the first EOF or error, before queued end events finish.
 ///
 /// # Incremental Processing
 ///
@@ -103,8 +104,9 @@ impl<I: Iterator<Item = String>> Stream for AsyncDecodeStream<I> {
 ///
 /// Each source item is one UTF-8 line without its newline, as with [`DecodeStream`]. Map input
 /// failures to [`crate::error::ToonError`] before passing the source. Read and parse errors are
-/// yielded once, then the stream stays exhausted. Drain the stream to validate counts and
-/// trailing input; dropping it stops polling the source immediately.
+/// yielded once, then the stream stays exhausted. The source is released on the first EOF
+/// or error; queued events that close a valid document are still delivered after EOF. Drain
+/// the stream to validate counts and trailing input; dropping it stops polling immediately.
 ///
 /// Row validation and event delivery yield cooperatively between bounded batches of cells.
 /// A source poll, header scan, or individual cell parse still runs to completion, so the
@@ -128,7 +130,7 @@ impl<I: Iterator<Item = String>> Stream for AsyncDecodeStream<I> {
 /// }
 /// ```
 pub struct AsyncDecodeLineStream<S: Stream<Item = Result<String>>> {
-    lines: Pin<Box<S>>,
+    lines: Option<Pin<Box<S>>>,
     decoder: IncrementalDecoder,
     input_finished: bool,
     steps: usize,
@@ -140,7 +142,7 @@ impl<S: Stream<Item = Result<String>>> AsyncDecodeLineStream<S> {
     #[must_use]
     pub fn new(lines: S, options: Option<DecodeStreamOptions>) -> Self {
         Self {
-            lines: Box::pin(lines),
+            lines: Some(Box::pin(lines)),
             decoder: IncrementalDecoder::new(&options.unwrap_or_default()),
             input_finished: false,
             steps: 0,
@@ -170,6 +172,7 @@ impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeLineStream<S> {
                 Ok(DecodeAdvance::NeedsInput) => {}
                 Err(error) => {
                     this.finished = true;
+                    this.lines = None;
                     this.decoder.clear_events();
                     return Poll::Ready(Some(Err(error)));
                 }
@@ -179,7 +182,13 @@ impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeLineStream<S> {
                 return Poll::Ready(None);
             }
 
-            let result = match this.lines.as_mut().poll_next(cx) {
+            let result = match this
+                .lines
+                .as_mut()
+                .expect("active decoder has a source")
+                .as_mut()
+                .poll_next(cx)
+            {
                 Poll::Pending => {
                     // Waiting on the source already hands control back to the scheduler.
                     this.steps = 0;
@@ -189,11 +198,13 @@ impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeLineStream<S> {
                 Poll::Ready(Some(Err(error))) => Err(error),
                 Poll::Ready(None) => {
                     this.input_finished = true;
+                    this.lines = None;
                     this.decoder.finish()
                 }
             };
             if let Err(error) = result {
                 this.finished = true;
+                this.lines = None;
                 this.decoder.clear_events();
                 return Poll::Ready(Some(Err(error)));
             }
@@ -484,6 +495,7 @@ mod tests {
         polls: Cell<usize>,
         advances: Cell<usize>,
         dropped: Cell<bool>,
+        drops: Cell<usize>,
     }
 
     // Interior mutation lets the mock be !Unpin without any unsafe pin projection. It catches
@@ -536,6 +548,7 @@ mod tests {
     impl<I> Drop for TestLineSource<I> {
         fn drop(&mut self) {
             self.probe.dropped.set(true);
+            self.probe.drops.set(self.probe.drops.get() + 1);
         }
     }
 
@@ -545,6 +558,238 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn line_event_streams_release_sources_before_queued_eof_events() {
+        for (input, prefix, tail) in [
+            (
+                "",
+                0,
+                vec![JsonStreamEvent::StartObject, JsonStreamEvent::EndObject],
+            ),
+            (
+                "42",
+                0,
+                vec![JsonStreamEvent::Primitive {
+                    value: crate::JsonPrimitive::Number(42.0),
+                }],
+            ),
+            (
+                "record:\n  items[1]:\n    - true",
+                6,
+                vec![
+                    JsonStreamEvent::EndArray,
+                    JsonStreamEvent::EndObject,
+                    JsonStreamEvent::EndObject,
+                ],
+            ),
+        ] {
+            for defer in [false, true] {
+                let mut remaining = input.lines();
+                let mut ended = false;
+                let lines = std::iter::from_fn(move || {
+                    if ended {
+                        // This iterator would produce more input if polled after its first EOF.
+                        return Some(Ok("resurrected: false".to_owned()));
+                    }
+                    let next = remaining.next().map(|line| Ok(line.to_owned()));
+                    ended = next.is_none();
+                    next
+                });
+                let (source, probe) = TestLineSource::new(lines, defer);
+                let mut stream = AsyncDecodeLineStream::new(source, None);
+                assert_eq!(probe.polls.get(), 0);
+                for _ in 0..prefix {
+                    assert!(run(stream.next()).unwrap().is_ok());
+                    assert!(!probe.dropped.get());
+                }
+                for event in &tail {
+                    assert_eq!(run(stream.next()).unwrap().unwrap(), *event);
+                    assert!(probe.dropped.get());
+                    assert_eq!(probe.drops.get(), 1);
+                }
+                let polls = probe.polls.get();
+                assert!(run(stream.next()).is_none());
+                assert!(run(stream.next()).is_none());
+                assert_eq!(probe.polls.get(), polls);
+                assert_eq!(probe.advances.get(), input.lines().count() + 1);
+                drop(stream);
+                assert_eq!(probe.drops.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn line_event_stream_errors_release_sources_without_losing_error_payloads() {
+        for defer in [false, true] {
+            let lines = [
+                Ok("[1]{id}:".to_owned()),
+                Err(crate::error::ToonError::io(
+                    "original source",
+                    None,
+                    std::io::Error::new(std::io::ErrorKind::ConnectionReset, std::fmt::Error),
+                )),
+            ]
+            .into_iter()
+            .chain(std::iter::from_fn(|| panic!("read after source failure")));
+            let (source, probe) = TestLineSource::new(lines, defer);
+            let mut stream = AsyncDecodeLineStream::new(source, None);
+            assert_eq!(
+                run(stream.next()).unwrap().unwrap(),
+                JsonStreamEvent::StartArray { length: 1 }
+            );
+            let crate::error::ToonError::Io { source, .. } =
+                run(stream.next()).unwrap().unwrap_err()
+            else {
+                panic!("source error must keep its original type");
+            };
+            assert_eq!(source.kind(), std::io::ErrorKind::ConnectionReset);
+            assert!(
+                source
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<std::fmt::Error>()
+                    .is_some()
+            );
+            assert!(probe.dropped.get());
+            assert_eq!(probe.drops.get(), 1);
+            assert!(run(stream.next()).is_none());
+            assert_eq!(probe.advances.get(), 2);
+            drop(stream);
+            assert_eq!(probe.drops.get(), 1);
+
+            for input in [
+                "[1]{id}:\n  \"unterminated",
+                "[2]{id}:\n  1",
+                "[1]: true\noutside: false",
+                "\"unterminated",
+            ] {
+                let (source, probe) =
+                    TestLineSource::new(input.lines().map(|line| Ok(line.into())), defer);
+                let mut stream = AsyncDecodeLineStream::new(source, None);
+                loop {
+                    if run(stream.next())
+                        .expect("invalid document must produce an error")
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                assert!(probe.dropped.get(), "{input:?}");
+                assert_eq!(probe.drops.get(), 1);
+                let polls = probe.polls.get();
+                assert!(run(stream.next()).is_none());
+                assert!(run(stream.next()).is_none());
+                assert_eq!(probe.polls.get(), polls);
+                drop(stream);
+                assert_eq!(probe.drops.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_line_event_streams_releases_pending_and_unread_sources() {
+        let (source, probe) = TestLineSource::new(std::iter::empty(), true);
+        let stream = AsyncDecodeLineStream::new(source, None);
+        drop(stream);
+        assert_eq!(probe.drops.get(), 1);
+        assert_eq!(probe.polls.get(), 0);
+
+        let (source, probe) = TestLineSource::new(std::iter::empty(), true);
+        let mut stream = AsyncDecodeLineStream::new(source, None);
+        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.polls.get(), 1);
+        assert_eq!(probe.advances.get(), 0);
+        drop(stream);
+        assert_eq!(probe.drops.get(), 1);
+        assert_eq!(probe.polls.get(), 1);
+
+        let values = std::iter::repeat_n("true", STEPS_PER_YIELD * 4)
+            .collect::<Vec<_>>()
+            .join(",");
+        let lines = std::iter::once(Ok(format!("[{}]: {values}", STEPS_PER_YIELD * 4)))
+            .chain(std::iter::from_fn(|| panic!("input was prefetched")));
+        let (source, probe) = TestLineSource::new(lines, false);
+        let mut stream = AsyncDecodeLineStream::new(source, None);
+        assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+        assert_eq!(probe.advances.get(), 1);
+        assert!(!probe.dropped.get());
+        drop(stream);
+        assert_eq!(probe.drops.get(), 1);
+        assert_eq!(probe.advances.get(), 1);
+    }
+
+    struct TrackedSyncLines<I> {
+        lines: I,
+        drops: Rc<Cell<usize>>,
+    }
+
+    impl<I: Iterator<Item = String>> Iterator for TrackedSyncLines<I> {
+        type Item = String;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.lines.next()
+        }
+    }
+
+    impl<I> Drop for TrackedSyncLines<I> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    #[test]
+    fn async_iterator_event_streams_release_sources_on_eof_error_and_cancellation() {
+        for input in ["42", "[2]:\n  - true", "[1]: true\noutside: false"] {
+            let drops = Rc::new(Cell::new(0));
+            let source = TrackedSyncLines {
+                lines: input.lines().map(str::to_owned),
+                drops: Rc::clone(&drops),
+            };
+            let mut stream = AsyncDecodeStream::new(source, None);
+            if input == "42" {
+                assert_eq!(
+                    run(stream.next()).unwrap().unwrap(),
+                    JsonStreamEvent::Primitive {
+                        value: crate::JsonPrimitive::Number(42.0),
+                    }
+                );
+            } else {
+                loop {
+                    if run(stream.next())
+                        .expect("invalid document must produce an error")
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(drops.get(), 1);
+            assert!(run(stream.next()).is_none());
+            assert!(run(stream.next()).is_none());
+            drop(stream);
+            assert_eq!(drops.get(), 1);
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let source = TrackedSyncLines {
+            lines: std::iter::once("[1]: true".to_owned())
+                .chain(std::iter::from_fn(|| panic!("input was prefetched"))),
+            drops: Rc::clone(&drops),
+        };
+        let mut stream = AsyncDecodeStream::new(source, None);
+        assert_eq!(
+            run(stream.next()).unwrap().unwrap(),
+            JsonStreamEvent::StartArray { length: 1 }
+        );
+        assert_eq!(drops.get(), 0);
+        drop(stream);
+        assert_eq!(drops.get(), 1);
     }
 
     #[test]
