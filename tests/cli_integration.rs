@@ -95,6 +95,179 @@ fn encode_array_inline() {
 }
 
 #[test]
+fn streaming_json_array_encoding_uses_nested_options_and_counts_raw_statistics() {
+    let input =
+        "\u{feff}[{\"id\":1,\"user\":{\"name\":\"Ada\"}},{\"tags\":[\"a|b\",\"é\"]},1e400]\r\n";
+    let expected =
+        "[3|]:\n    - id: 1\n        user.name: Ada\n    - tags[2|]: \"a|b\"|é\n    - null\n";
+    for stats in [false, true] {
+        let output = toon_with_stats(stats)
+            .args([
+                "--encode",
+                "--stream",
+                "--array-length",
+                "3",
+                "--delimiter",
+                "pipe",
+                "--indent",
+                "4",
+                "--key-folding",
+                "safe",
+                "--flatten-depth",
+                "2",
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected)
+            .get_output()
+            .clone();
+        if stats {
+            let estimate = |text: &str| {
+                (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                    .max(text.split_whitespace().count())
+                    .max(1)
+            };
+            assert!(String::from_utf8(output.stderr).unwrap().contains(&format!(
+                "Token estimates: ~{} (JSON) → ~{} (TOON)",
+                estimate(input.trim_start_matches('\u{feff}')),
+                estimate(expected),
+            )));
+        } else {
+            assert_eq!(output.stderr, [] as [u8; 0]);
+        }
+        toon()
+            .args([
+                "--decode",
+                "--indent",
+                "4",
+                "--expand-paths",
+                "safe",
+                "--json-indent",
+                "0",
+            ])
+            .write_stdin(output.stdout)
+            .assert()
+            .success()
+            .stdout("[{\"id\":1,\"user\":{\"name\":\"Ada\"}},{\"tags\":[\"a|b\",\"é\"]},null]\n");
+    }
+}
+
+#[test]
+fn streaming_json_array_counts_and_late_errors_leave_existing_files_intact() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("output.toon");
+    for (input, length) in [
+        ("[1]", "2"),
+        ("[1,2]", "1"),
+        ("[1,]", "1"),
+        ("[1", "1"),
+        ("[1] true", "1"),
+        ("[{\"id\":1}, {\"bad\":}]", "2"),
+        ("{}", "0"),
+        ("[[]]", "0"),
+    ] {
+        for stats in [false, true] {
+            fs::write(&output, "previous contents").unwrap();
+            toon_with_stats(stats)
+                .args(["--stream", "--array-length", length])
+                .arg("-o")
+                .arg(&output)
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Token estimates:").not())
+                .stderr(predicate::str::contains("Encoded").not());
+            assert_eq!(
+                fs::read_to_string(&output).unwrap(),
+                "previous contents",
+                "{input}"
+            );
+        }
+    }
+    toon()
+        .args(["--stream", "--array-length", "0"])
+        .write_stdin("[ ]\n")
+        .assert()
+        .success()
+        .stdout("[0]:\n");
+}
+
+#[test]
+fn streaming_json_array_same_path_conversion_preserves_input_until_success() {
+    let tmp = TempDir::new().unwrap();
+    let input = tmp.path().join("records.json");
+    fs::write(&input, "[{\"id\":1},{\"id\":2}]").unwrap();
+    toon()
+        .arg(&input)
+        .args(["--stream", "--array-length", "2", "-o"])
+        .arg(&input)
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&input).unwrap(),
+        "[2]:\n  - id: 1\n  - id: 2\n"
+    );
+    let invalid = "[{\"id\":1},bad]";
+    fs::write(&input, invalid).unwrap();
+    toon()
+        .arg(&input)
+        .args(["--stream", "--array-length", "2", "-o"])
+        .arg(&input)
+        .assert()
+        .failure();
+    assert_eq!(fs::read_to_string(&input).unwrap(), invalid);
+}
+
+#[test]
+fn streaming_json_array_flags_require_an_explicit_count_and_encode_mode() {
+    for flags in [
+        vec!["--array-length", "2"],
+        vec!["--stream", "--array-length", "2", "--decode"],
+        vec!["--stream", "--array-length", "2", "--jsonl"],
+        vec!["--stream", "--array-length", "-1"],
+    ] {
+        toon().args(flags).write_stdin("[]").assert().code(2);
+    }
+    toon()
+        .args(["--encode", "--stream"])
+        .write_stdin("[]")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("--array-length"));
+    toon()
+        .args(["--stream", "--array-length", "1", "input.toon"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("requires encoding"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn streaming_json_array_output_failures_preserve_output_context() {
+    toon()
+        .args([
+            "--stream",
+            "--array-length",
+            "2",
+            "--stats",
+            "-o",
+            "/dev/full",
+        ])
+        .write_stdin("[1,2]")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "Failed to write to file '/dev/full'",
+        ))
+        .stderr(predicate::str::contains("Token estimates:").not());
+}
+
+#[test]
 fn encode_with_custom_indent() {
     let json = r#"{"outer":{"inner":"value"}}"#;
 

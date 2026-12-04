@@ -15,6 +15,7 @@ use std::path::PathBuf;
     cat data.toon | toon --decode    # Decode from stdin
     toon data.toon --json-indent 0   # Decode nested TOON to compact JSON
     toon data.toon --jsonl           # Emit one compact JSON record per root-array item
+    toon data.json --stream --array-length 1000  # Encode a known-length JSON array incrementally
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
     /// Input file path (omit or use "-" to read from stdin)
@@ -33,17 +34,22 @@ pub struct Args {
     #[arg(short, long, conflicts_with = "encode")]
     pub decode: bool,
 
-    /// Decode directly to JSON without retaining the document
+    /// Stream decoding, or encode a JSON array with --array-length
     #[arg(
         long,
-        conflicts_with = "encode",
-        long_help = "Decode directly to JSON without retaining the document. Requires decode mode and \
+        long_help = "Decode directly to JSON without retaining the document. When decoding, requires \
          --expand-paths off. Object members are emitted in source order, including repeated \
          keys; they are not merged. Supports --stats without buffering the document. \
+         For encoding, provide --array-length N to read a JSON root array one element at a \
+         time and emit expanded-list TOON. The declared count is checked against the input. \
          A late input error can leave partial output on stdout. \
          Regular output files are replaced only after the entire input succeeds."
     )]
     pub stream: bool,
+
+    /// Known root-array length for streaming JSON encoding (requires --stream)
+    #[arg(long, value_name = "N", requires = "stream", conflicts_with_all = ["decode", "jsonl"])]
+    pub array_length: Option<usize>,
 
     /// Decode a root TOON array to one compact JSON value per line
     #[arg(
@@ -194,6 +200,7 @@ mod tests {
             encode: true,
             decode: false,
             stream: false,
+            array_length: None,
             jsonl: false,
             delimiter: ',',
             indent: 2,
@@ -215,6 +222,7 @@ mod tests {
             encode: false,
             decode: false,
             stream: false,
+            array_length: None,
             jsonl: false,
             delimiter: ',',
             indent: 2,

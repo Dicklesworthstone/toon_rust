@@ -67,7 +67,12 @@ impl<I: Iterator<Item = Result<String>>> DecodeStream<I> {
         if self.input_finished {
             return DecodeStep::Finished;
         }
-        let result = match self.lines.as_mut().expect("active decoder has a source").next() {
+        let result = match self
+            .lines
+            .as_mut()
+            .expect("active decoder has a source")
+            .next()
+        {
             Some(Ok(line)) => self.decoder.push_line(&line),
             Some(Err(error)) => Err(error),
             None => {
@@ -834,7 +839,10 @@ mod tests {
                 drops: std::rc::Rc::clone(&drops),
             };
             let mut stream = decode_stream_from_lines(source, None);
-            assert!(stream.by_ref().collect::<Result<Vec<_>>>().is_err(), "{input}");
+            assert!(
+                stream.by_ref().collect::<Result<Vec<_>>>().is_err(),
+                "{input}"
+            );
             assert_eq!(drops.get(), 1);
             assert!(stream.decoder.stack.is_empty());
             assert!(stream.decoder.pending_row.is_none());

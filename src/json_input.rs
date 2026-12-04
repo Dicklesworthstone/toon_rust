@@ -1,10 +1,12 @@
 //! JSON reader to TOON line and writer adapters, available with the `serde` feature.
 
+use crate::JsonValue;
 use crate::decode::reader::FirstEofReader;
 use crate::encode::EncodeLines;
 use crate::error::{Result, ToonError};
 use crate::options::EncodeOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::iter::FusedIterator;
 
 /// Preserve the ordinary string parser's fast path and diagnostics. Only rejected input
 /// needs a second pass to handle JSON numbers outside binary64's finite range.
@@ -355,6 +357,289 @@ pub fn write_toon_from_json(
         .map_err(|error| ToonError::io("Failed to write TOON output", None, error))
 }
 
+/// Read a JSON root array one element at a time, without retaining the whole document.
+///
+/// Construction performs no reads. Each element is framed from the buffered source and
+/// parsed with the same number normalization and duplicate-key semantics as
+/// [`encode_json_reader`]. Memory is bounded by the largest element's JSON text and value,
+/// the caller's read buffer, and container nesting. A single initial UTF-8 BOM is accepted.
+/// The enclosing array counts towards the 127-container nesting limit.
+///
+/// Completed elements are returned before reading the next element. Drain the iterator to
+/// validate the closing bracket, trailing whitespace, and EOF. A late error does not retract
+/// earlier elements. Errors and the first EOF release the source and fuse the iterator.
+/// Dropping it stops input consumption; the buffered reader may have prefetched bytes.
+///
+/// # Errors
+///
+/// Yields an error for a non-array root, malformed JSON, excessive nesting, or a reader
+/// failure. Reader failures retain their original I/O payload. JSON errors identify the
+/// current array element; line and column positions within an element are relative to it.
+///
+/// ```
+/// use toon::{json_array_items_from_reader, write_toon_from_array_items};
+///
+/// let input = br#"[{"id":1},{"id":2}]"#.as_slice();
+/// let items = json_array_items_from_reader(input);
+/// let mut output = Vec::new();
+/// write_toon_from_array_items(2, items, None, &mut output)?;
+/// assert_eq!(output, b"[2]:\n  - id: 1\n  - id: 2");
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn json_array_items_from_reader(
+    reader: impl BufRead,
+) -> impl FusedIterator<Item = Result<JsonValue>> {
+    let mut state = Some(JsonArrayReader {
+        reader: FirstEofReader::new(reader),
+        text: Vec::new(),
+        started: false,
+        after_item: false,
+        index: 0,
+    });
+    std::iter::from_fn(move || {
+        let mut current = state.take()?;
+        match current.next_item() {
+            Ok(Some(item)) => {
+                state = Some(current);
+                Some(Ok(item))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    })
+    .fuse()
+}
+
+/// Stream a JSON root array of a known length into expanded-list TOON output.
+///
+/// This composes [`json_array_items_from_reader`] with
+/// [`crate::write_toon_from_array_items`]. The header is written without reading input;
+/// each element is parsed, normalized, and completely written before requesting the next.
+/// Nested arrays still select their canonical layouts, and safe key folding is supported.
+/// Replacers are rejected because they can change the declared count.
+///
+/// The count must be known independently: JSON does not declare it before the elements.
+/// Too few or too many elements, a missing closing bracket, or trailing content are errors.
+/// Output can contain a partial document on failure. Stage it separately when publication
+/// must be atomic. The caller controls buffering, flushing, and any final newline.
+///
+/// # Errors
+///
+/// Invalid options/counts fail before reading or writing. Input, parsing, count, nesting,
+/// and original writer I/O errors propagate immediately and stop further input requests.
+pub fn write_toon_from_json_array(
+    length: usize,
+    reader: impl BufRead,
+    options: Option<EncodeOptions>,
+    writer: &mut (impl Write + ?Sized),
+) -> Result<()> {
+    crate::write_toon_from_array_items(
+        length,
+        json_array_items_from_reader(reader),
+        options,
+        writer,
+    )
+}
+
+struct JsonArrayReader<R> {
+    reader: FirstEofReader<R>,
+    text: Vec<u8>,
+    started: bool,
+    after_item: bool,
+    index: usize,
+}
+
+fn json_array_read_error(error: io::Error) -> ToonError {
+    ToonError::io("Failed to read JSON input", None, error)
+}
+
+const fn json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+impl<R: BufRead> JsonArrayReader<R> {
+    fn syntax(&self, message: impl std::fmt::Display) -> ToonError {
+        ToonError::json(format!(
+            "Failed to parse JSON array at element {}: {message}",
+            self.index + 1
+        ))
+    }
+
+    fn peek(&mut self) -> Result<Option<u8>> {
+        loop {
+            match self.reader.fill_buf() {
+                Ok(bytes) => return Ok(bytes.first().copied()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(json_array_read_error(error)),
+            }
+        }
+    }
+
+    fn non_whitespace(&mut self) -> Result<Option<u8>> {
+        loop {
+            let available = match self.reader.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(json_array_read_error(error)),
+            };
+            if available.is_empty() {
+                return Ok(None);
+            }
+            let count = available
+                .iter()
+                .take_while(|&&byte| json_whitespace(byte))
+                .count();
+            let next = available.get(count).copied();
+            self.reader.consume(count);
+            if next.is_some() {
+                return Ok(next);
+            }
+        }
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.peek()? == Some(0xef) {
+            for expected in [0xef, 0xbb, 0xbf] {
+                if self.peek()? != Some(expected) {
+                    return Err(self.syntax("invalid UTF-8 byte order mark"));
+                }
+                self.reader.consume(1);
+            }
+        }
+        if self.non_whitespace()? != Some(b'[') {
+            return Err(self.syntax("expected a root JSON array"));
+        }
+        self.reader.consume(1);
+        self.started = true;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Option<JsonValue>> {
+        self.reader.consume(1);
+        if self.non_whitespace()?.is_some() {
+            return Err(self.syntax("trailing content after the root array"));
+        }
+        Ok(None)
+    }
+
+    fn next_item(&mut self) -> Result<Option<JsonValue>> {
+        if !self.started {
+            self.start()?;
+        }
+        let mut next = self.non_whitespace()?;
+        if next == Some(b']') {
+            return self.finish();
+        }
+        if self.after_item {
+            if next != Some(b',') {
+                return Err(self.syntax("expected ',' or ']' after an array element"));
+            }
+            self.reader.consume(1);
+            next = self.non_whitespace()?;
+        }
+        let Some(first) = next else {
+            return Err(self.syntax("unexpected end of input inside the root array"));
+        };
+        if !matches!(
+            first,
+            b'"' | b'[' | b'{' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+        ) {
+            return Err(self.syntax("expected a JSON array element"));
+        }
+        self.read_item(first)?;
+        let text = std::str::from_utf8(&self.text).map_err(|error| self.syntax(error))?;
+        let value = parse_json_str(text).map_err(|error| self.syntax(error))?;
+        self.after_item = true;
+        self.index += 1;
+        Ok(Some(JsonValue::from(value)))
+    }
+
+    fn read_item(&mut self, first: u8) -> Result<()> {
+        self.text.clear();
+        let mut frame = JsonItemFrame {
+            primitive: !matches!(first, b'"' | b'[' | b'{'),
+            ends: Vec::new(),
+            in_string: false,
+            escaped: false,
+        };
+        loop {
+            let available = match self.reader.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(json_array_read_error(error)),
+            };
+            if available.is_empty() {
+                return Err(self.syntax("unexpected end of input inside the root array"));
+            }
+            let (count, complete) = frame.scan(available).map_err(|message| {
+                ToonError::json(format!(
+                    "Failed to parse JSON array at element {}: {message}",
+                    self.index + 1
+                ))
+            })?;
+            self.text.extend_from_slice(&available[..count]);
+            self.reader.consume(count);
+            if complete {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Frame one value only; `serde_json` remains responsible for its JSON grammar, escaping,
+/// UTF-8, number rounding and duplicate-key semantics. Scan borrowed chunks before copying.
+struct JsonItemFrame {
+    primitive: bool,
+    ends: Vec<u8>,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl JsonItemFrame {
+    fn scan(&mut self, bytes: &[u8]) -> std::result::Result<(usize, bool), &'static str> {
+        for (index, &byte) in bytes.iter().enumerate() {
+            if self.primitive {
+                if json_whitespace(byte) || matches!(byte, b',' | b']') {
+                    return Ok((index, true));
+                }
+            } else if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                    if self.ends.is_empty() {
+                        return Ok((index + 1, true));
+                    }
+                }
+            } else {
+                match byte {
+                    b'"' => self.in_string = true,
+                    b'[' | b'{' => {
+                        if self.ends.len() + 1 >= crate::decode::decoders::MAX_NESTING_DEPTH {
+                            return Err(
+                                "nesting depth exceeds 127 levels including the root array",
+                            );
+                        }
+                        self.ends.push(if byte == b'[' { b']' } else { b'}' });
+                    }
+                    b']' | b'}' => {
+                        if self.ends.pop() != Some(byte) {
+                            return Err("mismatched closing delimiter inside an array element");
+                        }
+                        if self.ends.is_empty() {
+                            return Ok((index + 1, true));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok((bytes.len(), false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,5 +973,516 @@ mod tests {
         let stopped_at = calls.get();
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
         assert_eq!(calls.get(), stopped_at);
+    }
+}
+
+#[cfg(test)]
+mod array_reader_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum IoFailure {
+        Input,
+        Output,
+    }
+
+    impl std::fmt::Display for IoFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "{self:?}")
+        }
+    }
+
+    impl std::error::Error for IoFailure {}
+
+    #[derive(Default)]
+    struct ReadState {
+        fills: Cell<usize>,
+        consumed: Cell<usize>,
+        ended: Cell<bool>,
+        dropped: Cell<bool>,
+    }
+
+    struct ObservedReader<'a> {
+        input: &'a [u8],
+        position: usize,
+        chunk: usize,
+        state: &'a ReadState,
+        interrupts: bool,
+        interrupt_next: bool,
+        fail_after: Option<usize>,
+    }
+
+    impl<'a> ObservedReader<'a> {
+        const fn new(input: &'a [u8], state: &'a ReadState, chunk: usize) -> Self {
+            Self {
+                input,
+                position: 0,
+                chunk,
+                state,
+                interrupts: false,
+                interrupt_next: false,
+                fail_after: None,
+            }
+        }
+    }
+
+    impl Read for ObservedReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            let available = self.fill_buf()?;
+            let count = output.len().min(available.len());
+            output[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for ObservedReader<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            assert!(!self.state.ended.get(), "read after first physical EOF");
+            self.state.fills.set(self.state.fills.get() + 1);
+            if self.interrupts && self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.interrupt_next = self.interrupts;
+            if self.fail_after.is_some_and(|end| self.position == end) {
+                return Err(io::Error::other(IoFailure::Input));
+            }
+            if self.position == self.input.len() {
+                self.state.ended.set(true);
+                return Ok(&[]);
+            }
+            let end = (self.position + self.chunk)
+                .min(self.input.len())
+                .min(self.fail_after.unwrap_or(self.input.len()));
+            Ok(&self.input[self.position..end])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.position += amount;
+            self.state.consumed.set(self.position);
+        }
+    }
+
+    impl Drop for ObservedReader<'_> {
+        fn drop(&mut self) {
+            self.state.dropped.set(true);
+        }
+    }
+
+    #[test]
+    fn array_items_preserve_json_semantics_across_chunk_and_escape_boundaries() {
+        let input = concat!(
+            "\u{feff} \r\n[null,true,false,-0,1.25,",
+            r#""Unicode: \uD83D\uDE00 ☃; delimiters: ],}; quote: \"; slash: \\""#,
+            r#",[],{},[1,{"a":["x",null]}],{"same":1,"same":{"last":2}},"#,
+            r#"1e400,-1e400,0.3333333333333333333333,1.7976931348623157e308,"#,
+            r#"{"$serde_json::private::Number":"1e400","1e400":"literal"}]"#,
+            " \t\n",
+        );
+        let expected_json = serde_json::json!([
+            null, true, false, 0, 1.25,
+            "Unicode: 😀 ☃; delimiters: ],}; quote: \"; slash: \\",
+            [], {}, [1, {"a": ["x", null]}], {"same": {"last": 2}},
+            null, null, 1.0 / 3.0, f64::MAX,
+            {"$serde_json::private::Number": "1e400", "1e400": "literal"}
+        ]);
+        let JsonValue::Array(expected) = JsonValue::from(expected_json) else {
+            unreachable!();
+        };
+        for chunk in [1, 2, 3, 7, 64, 4096] {
+            let state = ReadState::default();
+            let mut reader = ObservedReader::new(input.as_bytes(), &state, chunk);
+            reader.interrupts = true;
+            let actual = json_array_items_from_reader(reader)
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(actual, expected, "chunk size {chunk}");
+            assert!(state.ended.get());
+            assert!(state.dropped.get());
+            assert_eq!(state.consumed.get(), input.len());
+        }
+        let long_number = format!("[1{}e-5000]", "0".repeat(5000));
+        assert_eq!(
+            json_array_items_from_reader(long_number.as_bytes())
+                .collect::<Result<Vec<_>>>()
+                .unwrap(),
+            [JsonValue::from(1.0)]
+        );
+    }
+
+    #[test]
+    fn array_reader_is_lazy_demand_driven_fused_and_releases_its_source() {
+        let input = br#"[{"a":[1,2]},"tail",false]  "#;
+        let state = ReadState::default();
+        let mut items = json_array_items_from_reader(ObservedReader::new(input, &state, 1));
+        assert_eq!(state.fills.get(), 0);
+        assert!(!state.dropped.get());
+        assert_eq!(
+            items.next().unwrap().unwrap(),
+            JsonValue::from(serde_json::json!({"a": [1, 2]}))
+        );
+        assert_eq!(state.consumed.get(), br#"[{"a":[1,2]}"#.len());
+        assert_eq!(items.next().unwrap().unwrap(), JsonValue::from("tail"));
+        assert_eq!(state.consumed.get(), br#"[{"a":[1,2]},"tail""#.len());
+        assert_eq!(items.next().unwrap().unwrap(), JsonValue::from(false));
+        assert!(!state.dropped.get());
+        assert!(items.next().is_none());
+        assert!(state.ended.get());
+        assert!(state.dropped.get());
+        let calls = state.fills.get();
+        for _ in 0..3 {
+            assert!(items.next().is_none());
+        }
+        assert_eq!(state.fills.get(), calls);
+
+        let state = ReadState::default();
+        let mut items = json_array_items_from_reader(ObservedReader::new(input, &state, 1));
+        assert!(items.next().unwrap().is_ok());
+        let consumed = state.consumed.get();
+        drop(items);
+        assert!(state.dropped.get());
+        assert_eq!(state.consumed.get(), consumed);
+
+        for input in [b"[42".as_slice(), b"[]", b"[bad]"] {
+            let state = ReadState::default();
+            let mut items = json_array_items_from_reader(ObservedReader::new(input, &state, 1));
+            if input == b"[]" {
+                assert!(items.next().is_none());
+            } else {
+                assert!(items.next().unwrap().is_err());
+            }
+            assert!(state.dropped.get(), "{input:?}");
+            assert!(items.next().is_none());
+        }
+    }
+
+    #[test]
+    fn array_reader_rejects_malformed_documents_and_trailing_content() {
+        for input in [
+            b"".as_slice(),
+            b"{}",
+            b"null",
+            b"42",
+            b"[",
+            b"[1,",
+            b"[1,]",
+            b"[,1]",
+            b"[1 2]",
+            b"[\"a\"true]",
+            b"[{}false]",
+            b"[0.1.2]",
+            b"[01]",
+            b"[+1]",
+            b"[NaN]",
+            b"[1e]",
+            b"[{]",
+            b"[[}]",
+            br#"["bad\x"]"#,
+            b"[\"unterminated]",
+            b"[true]false",
+            b"[true] [false]",
+            b"[1] \xff",
+            b"[\xff]",
+            b"[\"\xff\"]",
+            b"\xef",
+            b"\xef\xbb",
+            b"\xef\xbb\xbf\xef\xbb\xbf[]",
+            b" \xef\xbb\xbf[]",
+            b"[\x0b1]",
+            b"[1]\x0c",
+        ] {
+            for chunk in [1, 7] {
+                let state = ReadState::default();
+                let mut items =
+                    json_array_items_from_reader(ObservedReader::new(input, &state, chunk));
+                loop {
+                    match items.next() {
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) => break,
+                        None => {
+                            panic!("accepted malformed input {input:?} with chunk size {chunk}")
+                        }
+                    }
+                }
+                assert!(state.dropped.get(), "{input:?}");
+                let calls = state.fills.get();
+                assert!(items.next().is_none());
+                assert_eq!(state.fills.get(), calls);
+            }
+        }
+    }
+
+    #[test]
+    fn array_reader_counts_the_enclosing_array_in_nesting_limits() {
+        for objects in [false, true] {
+            let (open, close) = if objects {
+                (r#"{"a":"#, "}")
+            } else {
+                ("[", "]")
+            };
+            let input = format!("[{}0{}]", open.repeat(126), close.repeat(126));
+            let mut items = json_array_items_from_reader(input.as_bytes());
+            let item = items.next().unwrap().unwrap();
+            let mut current = &item;
+            for _ in 0..126 {
+                current = match current {
+                    JsonValue::Array(values) => &values[0],
+                    JsonValue::Object(entries) => &entries[0].1,
+                    JsonValue::Primitive(_) => panic!("lost a container"),
+                };
+            }
+            assert_eq!(current, &JsonValue::from(0.0));
+            assert!(items.next().is_none());
+            let input = format!("[{}0{}]", open.repeat(127), close.repeat(127));
+            let state = ReadState::default();
+            let mut items =
+                json_array_items_from_reader(ObservedReader::new(input.as_bytes(), &state, 1));
+            let error = items.next().unwrap().unwrap_err();
+            assert!(error.to_string().contains("nesting depth"));
+            assert!(state.consumed.get() < input.len());
+            assert!(state.dropped.get());
+            assert!(items.next().is_none());
+        }
+    }
+
+    #[test]
+    fn array_reader_keeps_original_input_failures_at_every_phase() {
+        let input = b"\xef\xbb\xbf[{\"id\":1},\"two\",false] \n";
+        for fail_after in 0..=input.len() {
+            let state = ReadState::default();
+            let mut reader = ObservedReader::new(input, &state, 3);
+            reader.fail_after = Some(fail_after);
+            let mut items = json_array_items_from_reader(reader);
+            let error = loop {
+                match items.next() {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => break error,
+                    None => panic!("lost failure at byte {fail_after}"),
+                }
+            };
+            let ToonError::Io {
+                operation, source, ..
+            } = error
+            else {
+                panic!("input error replaced at byte {fail_after}: {error}");
+            };
+            assert_eq!(operation, "Failed to read JSON input");
+            assert_eq!(
+                source.get_ref().unwrap().downcast_ref::<IoFailure>(),
+                Some(&IoFailure::Input)
+            );
+            assert!(state.dropped.get());
+            let calls = state.fills.get();
+            assert!(items.next().is_none());
+            assert_eq!(state.fills.get(), calls);
+        }
+    }
+
+    struct FailingWriter {
+        allowance: usize,
+        written: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.written == self.allowance {
+                return Err(io::Error::other(IoFailure::Output));
+            }
+            let count = bytes.len().min(self.allowance - self.written);
+            self.written += count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn array_writer_validates_counts_and_options() {
+        let mut output = Vec::new();
+        write_toon_from_json_array(2, br#"[{"id":1},{"id":2}]"#.as_slice(), None, &mut output)
+            .unwrap();
+        assert_eq!(output, b"[2]:\n  - id: 1\n  - id: 2");
+        for (length, input, expected_prefix) in [
+            (1, "[]", "[1]:"),
+            (0, "[1]", "[0]:"),
+            (1, "[1,2]", "[1]:\n  - 1"),
+            (1, "[1] trailing", "[1]:\n  - 1"),
+            (1, "[1,]", "[1]:\n  - 1"),
+        ] {
+            let mut output = Vec::new();
+            assert!(
+                write_toon_from_json_array(length, input.as_bytes(), None, &mut output).is_err()
+            );
+            assert_eq!(output, expected_prefix.as_bytes());
+        }
+        for (length, options) in [
+            (
+                1,
+                EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                EncodeOptions {
+                    replacer: Some(std::sync::Arc::new(|_, _, _| panic!("replacer called"))),
+                    ..Default::default()
+                },
+            ),
+            (
+                crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH + 1,
+                EncodeOptions::default(),
+            ),
+        ] {
+            let state = ReadState::default();
+            let reader = ObservedReader::new(b"[1]", &state, 1);
+            let mut output = Vec::new();
+            assert!(
+                write_toon_from_json_array(length, reader, Some(options), &mut output).is_err()
+            );
+            assert_eq!(state.fills.get(), 0);
+            assert!(state.dropped.get());
+            assert_eq!(output, [] as [u8; 0]);
+        }
+    }
+
+    #[test]
+    fn array_writer_preserves_output_failures_and_stops_reading() {
+        for allowance in [0, 7] {
+            let state = ReadState::default();
+            let reader = ObservedReader::new(br#"[{"id":1},{"id":2}]"#, &state, 1);
+            let mut writer = FailingWriter {
+                allowance,
+                written: 0,
+            };
+            let error = write_toon_from_json_array(2, reader, None, &mut writer).unwrap_err();
+            let ToonError::Io { source, .. } = error else {
+                panic!("writer error replaced: {error}");
+            };
+            assert_eq!(
+                source.get_ref().unwrap().downcast_ref::<IoFailure>(),
+                Some(&IoFailure::Output)
+            );
+            assert!(state.dropped.get());
+            if allowance == 0 {
+                assert_eq!(state.fills.get(), 0);
+            } else {
+                assert_eq!(state.consumed.get(), br#"[{"id":1}"#.len());
+            }
+        }
+    }
+
+    #[test]
+    fn json_array_reader_composes_with_nested_toon_layouts_and_safe_folding() {
+        let input = br#"[{"config":{"enabled":true},"items":[{"a":1,"b":"x"},{"a":2,"b":"y"}]},["|",",","\t"],false]"#;
+        let expected = JsonValue::from(serde_json::from_slice::<serde_json::Value>(input).unwrap());
+        for delimiter in [',', '|', '\t'] {
+            let options = Some(EncodeOptions {
+                delimiter: Some(delimiter),
+                indent: Some(4),
+                key_folding: Some(crate::options::KeyFoldingMode::Safe),
+                ..Default::default()
+            });
+            let mut output = Vec::new();
+            write_toon_from_json_array(3, input.as_slice(), options, &mut output).unwrap();
+            let decoded = crate::try_decode_from_reader(
+                output.as_slice(),
+                Some(crate::DecodeOptions {
+                    indent: Some(4),
+                    expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    #[test]
+    fn array_writer_emits_each_generated_record_before_requesting_another() {
+        struct Records<'a> {
+            next: usize,
+            total: usize,
+            chunk: std::io::Cursor<Vec<u8>>,
+            written: &'a Cell<usize>,
+            required: usize,
+        }
+        impl Read for Records<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if output.is_empty() {
+                    return Ok(0);
+                }
+                let count = self.chunk.read(output)?;
+                if count > 0 {
+                    return Ok(count);
+                }
+                assert_eq!(
+                    self.written.get(),
+                    self.required,
+                    "read a new record before writing its predecessor"
+                );
+                match self.next.cmp(&self.total) {
+                    std::cmp::Ordering::Less => {
+                        let separator = if self.next == 0 { '[' } else { ',' };
+                        self.chunk = std::io::Cursor::new(
+                            format!("{separator}{{\"id\":{}}}", self.next).into_bytes(),
+                        );
+                        self.required += format!("\n  - id: {}", self.next).len();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        self.chunk = std::io::Cursor::new(vec![b']']);
+                    }
+                    std::cmp::Ordering::Greater => return Ok(0),
+                }
+                self.next += 1;
+                self.chunk.read(output)
+            }
+        }
+        struct Counter<'a>(&'a Cell<usize>);
+        impl Write for Counter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.set(self.0.get() + bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let total = 10_000;
+        let written = Cell::new(0);
+        let records = Records {
+            next: 0,
+            total,
+            chunk: std::io::Cursor::new(Vec::new()),
+            written: &written,
+            required: format!("[{total}]:").len(),
+        };
+        write_toon_from_json_array(
+            total,
+            BufReader::with_capacity(64, records),
+            None,
+            &mut Counter(&written),
+        )
+        .unwrap();
+        let expected = format!("[{total}]:").len()
+            + (0..total)
+                .map(|id| format!("\n  - id: {id}").len())
+                .sum::<usize>();
+        assert_eq!(written.get(), expected);
     }
 }

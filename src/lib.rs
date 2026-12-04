@@ -32,7 +32,10 @@ pub use encode::{
 };
 pub use json::{json_stringify, write_json};
 #[cfg(feature = "serde")]
-pub use json_input::{encode_json_reader, write_toon_from_json};
+pub use json_input::{
+    encode_json_reader, json_array_items_from_reader, write_toon_from_json,
+    write_toon_from_json_array,
+};
 pub use json_stream::{json_stream_from_events, write_json_from_events, write_json_from_toon};
 pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,

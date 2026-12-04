@@ -371,7 +371,8 @@ Common flags:
 - `-o, --output <file>` (`-` or omitted: stdout)
 - `-e, --encode`
 - `-d, --decode`
-- `--stream`: decode directly from input lines to JSON output without retaining the document
+- `--stream`: decode directly to JSON, or encode a JSON root array with `--array-length`
+- `--array-length <n>`: known root-array count for `--stream` encoding
 - `--jsonl` decodes a root TOON array into one compact JSON value per line
 - `--delimiter <d>`: `,` or `comma`, `\t`, `tab` or a TAB character, `|` or `pipe`
 - `--indent <n>`: 0 to 16; encode needs at least 1; on decode it controls TOON input
@@ -404,16 +405,29 @@ cat large.toon | toon --decode --stream
 
 # Produce compact JSON and token estimates while preserving the input's nested structure
 toon large.toon --stream --stats --json-indent 0 -o compact.json
+
+# Encode a JSON root array whose item count is known, retaining one record at a time
+toon records.json --stream --array-length 100000 --stats -o records.toon
 ```
 
-`--stream` retains the current input line, its pending events, and open-container state.
+When decoding, `--stream` retains the current input line, its pending events, and open-container state.
 Object members are emitted in source order, including repeated names; they are not merged.
 Use ordinary decoding for a single JSON document with object merging or safe path expansion.
-`--stream` cannot be combined with encoding. `--no-strict` still controls TOON
+`--no-strict` still controls TOON
 syntax and count validation. Use `--json-indent 0` for compact JSON, or a positive value
 for different output spacing. `--indent` continues to describe the TOON input; when
 `--json-indent` is omitted, JSON output uses that same indentation as before. The output
 override also works with ordinary decoding, `--stats`, and `--expand-paths safe`.
+
+When encoding, `--stream --array-length N` reads a JSON root array one element at a time.
+The known count supplies the TOON header before the input has been consumed. The root uses
+expanded-list layout; nested values still use canonical inline or tabular layouts and
+support `--delimiter`, `--indent`, `--key-folding`, and `--flatten-depth`. Each element's
+JSON text and parsed value must fit in memory, but the complete array is never collected.
+`--stats` also counts input and output incrementally. The actual count, closing bracket,
+and trailing input are validated; a mismatch is an error even with `--no-strict`.
+Use ordinary encoding when the count is unknown or when canonical root tabular layout is
+preferred. Streaming file output retains the same atomic replacement behavior.
 
 For JSON Lines output, pass `--jsonl` to a root array. Each item is decoded with ordinary
 duplicate-key handling and optional safe path expansion. Every output record ends in a
@@ -678,6 +692,28 @@ array layouts and lengths. It reads the source through a bounded buffer, retains
 the current numeric token, and writes one formatted TOON line at a time. Use `encode_json_reader`
 to consume those lines as an iterator. Both APIs accept one leading UTF-8 BOM. The writer leaves
 flushing and any final newline to the caller.
+
+For a large JSON root array, `json_array_items_from_reader(reader)` yields one
+`Result<JsonValue>` at a time. It shares the JSON number normalization and duplicate-key
+semantics of ordinary JSON input, accepts one leading BOM, and stops when dropped. Drain
+the iterator to validate the array's closing bracket and the complete document. Its memory
+depends on the largest element's JSON text and value rather than the whole array.
+
+If the count is known, `write_toon_from_json_array(length, reader, options, writer)` connects
+that source directly to the counted-item encoder. The root uses expanded-list layout, while
+nested arrays keep their canonical layouts and safe key folding remains available. The
+writer verifies the actual count and all trailing input before returning success. It can
+leave partial output on failure and does not flush or append a final newline.
+
+```rust
+use toon::write_toon_from_json_array;
+
+let input = br#"[{"id":1},{"id":2}]"#.as_slice();
+let mut output = Vec::new();
+write_toon_from_json_array(2, input, None, &mut output)?;
+assert_eq!(output, b"[2]:\n  - id: 1\n  - id: 2");
+# Ok::<(), toon::error::ToonError>(())
+```
 
 JSON text inputs use JavaScript's binary64 number model across library, reader, CLI, and
 WebAssembly encoding. Valid numbers that overflow, such as `1e400` and `-1e400`, normalize to

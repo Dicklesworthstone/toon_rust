@@ -23,9 +23,14 @@ pub fn run() -> Result<()> {
     let args = Args::parse();
     let mode = args.detect_mode();
 
-    if args.stream && mode != Mode::Decode {
+    if args.stream && mode != Mode::Decode && args.array_length.is_none() {
         return Err(ToonError::message(
-            "--stream requires decoding: use --decode or a .toon input file",
+            "--stream requires decoding or --array-length N for encoding a JSON root array",
+        ));
+    }
+    if args.array_length.is_some() && mode != Mode::Encode {
+        return Err(ToonError::message(
+            "--array-length requires encoding a JSON root array",
         ));
     }
     if args.json_indent.is_some() && mode != Mode::Decode {
@@ -70,18 +75,22 @@ fn run_encode(args: &Args) -> Result<()> {
         replacer: None,
     };
 
-    let (lines, json_tokens) = read_encoded_input(args, options)?;
-    let mut output_count = TokenCounter::new(false);
-    write_output_with(args, |writer| {
+    if let Some(length) = args.array_length {
+        run_streaming_encode(args, length, options)?;
+    } else {
+        let (lines, json_tokens) = read_encoded_input(args, options)?;
+        let mut output_count = TokenCounter::new(false);
+        write_output_with(args, |writer| {
+            if args.stats {
+                lines.write_to(&mut CountedWriter::new(writer, &mut output_count))?;
+            } else {
+                lines.write_to(writer)?;
+            }
+            Ok(())
+        })?;
         if args.stats {
-            lines.write_to(&mut CountedWriter::new(writer, &mut output_count))?;
-        } else {
-            lines.write_to(writer)?;
+            report_stats(json_tokens, output_count.estimate());
         }
-        Ok(())
-    })?;
-    if args.stats {
-        report_stats(json_tokens, output_count.estimate());
     }
 
     // Success message to stderr if writing to file
@@ -93,6 +102,64 @@ fn run_encode(args: &Args) -> Result<()> {
         ));
     }
 
+    Ok(())
+}
+
+fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> Result<()> {
+    let mut input_count = TokenCounter::new(true);
+    let mut output_count = TokenCounter::new(false);
+    let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
+        write_output_with(args, |writer| {
+            let write_error = |error| match args.output_file() {
+                Some(path) => ToonError::file_write(path.to_path_buf(), error),
+                None => ToonError::stdout_write(error),
+            };
+            let encode = |reader: &mut dyn BufRead, writer: &mut dyn Write| {
+                let mut input_failed = false;
+                let items = crate::json_array_items_from_reader(reader).map(|item| {
+                    item.map_err(|error| {
+                        input_failed = true;
+                        match error {
+                            ToonError::Io { source, .. } => read_error(source),
+                            error => error,
+                        }
+                    })
+                });
+                crate::write_toon_from_array_items(length, items, Some(options), writer).map_err(
+                    |error| match error {
+                        ToonError::Io { source, .. } if !input_failed => write_error(source),
+                        error => error,
+                    },
+                )
+            };
+            let result = if args.stats {
+                let mut reader = BufReader::new(CountedReader::new(reader, &mut input_count));
+                encode(
+                    &mut reader,
+                    &mut CountedWriter::new(writer, &mut output_count),
+                )
+            } else {
+                encode(reader, writer)
+            };
+            result.map_err(DocumentError::Conversion)
+        })
+    };
+    if args.is_stdin() {
+        convert(&mut io::stdin().lock(), &ToonError::stdin_read)?;
+    } else {
+        let path = args
+            .input
+            .as_ref()
+            .ok_or_else(|| ToonError::message("No input file specified"))?;
+        // Open before preparing output so same-path and symlink conversions remain atomic.
+        let file = File::open(path).map_err(|error| ToonError::file_read(path.clone(), error))?;
+        convert(&mut BufReader::new(file), &|error| {
+            ToonError::file_read(path.clone(), error)
+        })?;
+    }
+    if args.stats {
+        report_stats(input_count.estimate(), output_count.estimate());
+    }
     Ok(())
 }
 
