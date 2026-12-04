@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use crate::encode::folding::try_fold_key_chain_with_siblings;
 use crate::encode::normalize::{is_json_primitive, validate_nesting_depth};
-use crate::encode::primitives::{encode_key, encode_primitive, format_header};
+#[cfg(test)]
+use crate::encode::primitives::WRITE_CHUNK_BYTES;
+use crate::encode::primitives::{ToonWriter, encode_key, encode_primitive, format_header};
 use crate::options::{KeyFoldingMode, ResolvedEncodeOptions};
 use crate::shared::constants::{DOT, LIST_ITEM_MARKER, LIST_ITEM_PREFIX};
-use crate::{JsonArray, JsonObject, JsonValue};
+use crate::{JsonArray, JsonObject, JsonPrimitive, JsonValue};
 
 /// Encode a value using resolved options.
 ///
@@ -38,6 +40,156 @@ pub(crate) enum EncodeStep {
     Continue,
     Line(String),
     Done,
+}
+
+/// Preserve the same traversal steps while letting writers borrow scalar contents.
+enum OutputStep {
+    Continue,
+    Line(OutputLine),
+    Done,
+}
+
+#[derive(Clone)]
+struct LinePrefix {
+    indent: usize,
+    list_item: bool,
+    key: Option<String>,
+}
+
+impl LinePrefix {
+    const fn new(depth: usize, indent_size: usize, list_item: bool, key: Option<String>) -> Self {
+        Self {
+            indent: depth.saturating_mul(indent_size),
+            list_item,
+            key,
+        }
+    }
+
+    fn render(&self) -> String {
+        let key = self.key.as_deref().map(encode_key).unwrap_or_default();
+        if self.list_item {
+            indented_list_item(1, &key, self.indent)
+        } else {
+            indented_line(1, &key, self.indent)
+        }
+    }
+
+    fn write_to<W: std::io::Write + ?Sized>(
+        &self,
+        writer: &mut ToonWriter<'_, W>,
+    ) -> std::io::Result<()> {
+        writer.spaces(self.indent)?;
+        if self.list_item {
+            writer.text(LIST_ITEM_PREFIX)?;
+        }
+        if let Some(key) = &self.key {
+            writer.key(key)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ArrayPrefix {
+    line: LinePrefix,
+    length: usize,
+    tabular: bool,
+}
+
+impl ArrayPrefix {
+    fn suffix(&self, delimiter: char) -> String {
+        let mut suffix = format_header(self.length, None, None, delimiter);
+        if self.tabular {
+            suffix.pop();
+            suffix.push('{');
+        }
+        suffix
+    }
+
+    fn render(&self, delimiter: char) -> String {
+        let mut line = self.line.render();
+        line.push_str(&self.suffix(delimiter));
+        line
+    }
+
+    fn write_to<W: std::io::Write + ?Sized>(
+        &self,
+        delimiter: char,
+        writer: &mut ToonWriter<'_, W>,
+    ) -> std::io::Result<()> {
+        self.line.write_to(writer)?;
+        writer.text(&self.suffix(delimiter))
+    }
+}
+
+enum OutputLine {
+    Primitive {
+        prefix: LinePrefix,
+        value: JsonPrimitive,
+    },
+    ObjectKey(LinePrefix),
+    ListMarker(usize),
+    ArrayHeader(ArrayPrefix),
+    Buffered(String),
+}
+
+impl OutputLine {
+    fn render(self, delimiter: char) -> String {
+        match self {
+            Self::Primitive { prefix, value } => {
+                let value = encode_primitive(&value, delimiter);
+                let key = prefix.key.as_deref().map(encode_key);
+                match (prefix.list_item, key.as_deref()) {
+                    (true, Some(key)) => {
+                        indented_list_item_key_value(1, key, &value, prefix.indent)
+                    }
+                    (false, Some(key)) => indented_key_value_line(1, key, &value, prefix.indent),
+                    (true, None) => indented_list_item(1, &value, prefix.indent),
+                    (false, None) if prefix.indent == 0 => value,
+                    (false, None) => indented_line(1, &value, prefix.indent),
+                }
+            }
+            Self::ObjectKey(prefix) => {
+                let key = encode_key(prefix.key.as_deref().expect("object field key"));
+                if prefix.list_item {
+                    indented_list_item_key_colon(1, &key, prefix.indent)
+                } else {
+                    indented_key_colon_line(1, &key, prefix.indent)
+                }
+            }
+            Self::ListMarker(indent) => indented_line(1, LIST_ITEM_MARKER, indent),
+            Self::ArrayHeader(prefix) => prefix.render(delimiter),
+            Self::Buffered(line) => line,
+        }
+    }
+
+    fn write_to(
+        &self,
+        delimiter: char,
+        writer: &mut (impl std::io::Write + ?Sized),
+    ) -> std::io::Result<()> {
+        let mut output = ToonWriter::new(writer);
+        match self {
+            Self::Primitive { prefix, value } => {
+                prefix.write_to(&mut output)?;
+                if prefix.key.is_some() {
+                    output.text(": ")?;
+                }
+                output.primitive(value, delimiter)?;
+            }
+            Self::ObjectKey(prefix) => {
+                prefix.write_to(&mut output)?;
+                output.text(":")?;
+            }
+            Self::ListMarker(indent) => {
+                output.spaces(*indent)?;
+                output.text(LIST_ITEM_MARKER)?;
+            }
+            Self::ArrayHeader(prefix) => prefix.write_to(delimiter, &mut output)?,
+            Self::Buffered(line) => output.text(line)?,
+        }
+        output.finish()
+    }
 }
 
 #[derive(Clone)]
@@ -127,6 +279,7 @@ struct ArrayLayout {
 #[derive(Clone)]
 struct InlineArray {
     remaining: std::vec::IntoIter<JsonValue>,
+    prefix: Option<ArrayPrefix>,
     buffer: String,
     next_separator: char,
 }
@@ -142,20 +295,8 @@ impl InlineArray {
     }
 }
 
-const WRITE_CHUNK_BYTES: usize = 8 * 1024;
-
-fn write_line_buffer(
-    buffer: &[u8],
-    writer: &mut (impl std::io::Write + ?Sized),
-) -> std::io::Result<()> {
-    for chunk in buffer.chunks(WRITE_CHUNK_BYTES) {
-        writer.write_all(chunk)?;
-    }
-    Ok(())
-}
-
 /// A line can advance one field/cell or row-order inspection at a time.
-/// Line iterators retain the complete buffer; writers flush it between steps.
+/// Line iterators retain the complete buffer; writers borrow remaining scalar contents.
 trait IncrementalLine {
     /// Return whether the complete line is now in the buffer.
     fn step(&mut self, delimiter: char) -> bool;
@@ -166,22 +307,14 @@ trait IncrementalLine {
         &mut self,
         delimiter: char,
         writer: &mut (impl std::io::Write + ?Sized),
-    ) -> std::io::Result<()> {
-        loop {
-            let buffer = self.buffer();
-            if buffer.len() >= WRITE_CHUNK_BYTES {
-                write_line_buffer(buffer.as_bytes(), writer)?;
-                buffer.clear();
-            }
-            if self.step(delimiter) {
-                return write_line_buffer(self.buffer().as_bytes(), writer);
-            }
-        }
-    }
+    ) -> std::io::Result<()>;
 }
 
 impl IncrementalLine for InlineArray {
     fn step(&mut self, delimiter: char) -> bool {
+        if let Some(prefix) = self.prefix.take() {
+            self.buffer = prefix.render(delimiter);
+        }
         if self.remaining.len() > 0 {
             self.append_cell(delimiter);
         }
@@ -191,17 +324,43 @@ impl IncrementalLine for InlineArray {
     fn buffer(&mut self) -> &mut String {
         &mut self.buffer
     }
+
+    fn write_remaining(
+        &mut self,
+        delimiter: char,
+        writer: &mut (impl std::io::Write + ?Sized),
+    ) -> std::io::Result<()> {
+        let mut output = ToonWriter::new(writer);
+        if let Some(prefix) = self.prefix.take() {
+            prefix.write_to(delimiter, &mut output)?;
+        }
+        output.text(&self.buffer)?;
+        self.buffer.clear();
+        for value in self.remaining.by_ref() {
+            let JsonValue::Primitive(value) = value else {
+                unreachable!("validated inline array");
+            };
+            output.character(self.next_separator)?;
+            self.next_separator = delimiter;
+            output.primitive(&value, delimiter)?;
+        }
+        output.finish()
+    }
 }
 
 #[derive(Clone)]
 struct TableHeader {
     fields: Arc<Vec<String>>,
     next: usize,
+    prefix: Option<ArrayPrefix>,
     buffer: String,
 }
 
 impl IncrementalLine for TableHeader {
     fn step(&mut self, delimiter: char) -> bool {
+        if let Some(prefix) = self.prefix.take() {
+            self.buffer = prefix.render(delimiter);
+        }
         let Some(field) = self.fields.get(self.next) else {
             return true;
         };
@@ -220,6 +379,31 @@ impl IncrementalLine for TableHeader {
 
     fn buffer(&mut self) -> &mut String {
         &mut self.buffer
+    }
+
+    fn write_remaining(
+        &mut self,
+        delimiter: char,
+        writer: &mut (impl std::io::Write + ?Sized),
+    ) -> std::io::Result<()> {
+        let mut output = ToonWriter::new(writer);
+        if let Some(prefix) = self.prefix.take() {
+            prefix.write_to(delimiter, &mut output)?;
+        }
+        output.text(&self.buffer)?;
+        self.buffer.clear();
+        let had_remaining_fields = self.next < self.fields.len();
+        while let Some(field) = self.fields.get(self.next) {
+            if self.next > 0 {
+                output.character(delimiter)?;
+            }
+            self.next += 1;
+            output.key(field)?;
+        }
+        if had_remaining_fields {
+            output.text("}:")?;
+        }
+        output.finish()
     }
 }
 
@@ -243,11 +427,18 @@ struct TableRow {
     fields: Arc<Vec<String>>,
     state: TableRowState,
     emitted: usize,
+    indent: Option<usize>,
     buffer: String,
 }
 
+enum RowStep {
+    Continue,
+    Cell(JsonPrimitive),
+    Done,
+}
+
 impl TableRow {
-    fn new(
+    const fn new(
         entries: JsonObject,
         fields: Arc<Vec<String>>,
         depth: usize,
@@ -257,24 +448,20 @@ impl TableRow {
             fields,
             state: TableRowState::CheckOrder { entries, next: 0 },
             emitted: 0,
-            buffer: indented_line(depth, "", indent_size),
+            indent: Some(depth.saturating_mul(indent_size)),
+            buffer: String::new(),
         }
     }
 
-    fn append_cell(&mut self, value: JsonValue, delimiter: char) {
+    fn accept_cell(&mut self, value: JsonValue) -> RowStep {
         let JsonValue::Primitive(value) = value else {
             unreachable!("validated tabular row");
         };
-        if self.emitted > 0 {
-            self.buffer.push(delimiter);
-        }
-        self.buffer.push_str(&encode_primitive(&value, delimiter));
         self.emitted += 1;
+        RowStep::Cell(value)
     }
-}
 
-impl IncrementalLine for TableRow {
-    fn step(&mut self, delimiter: char) -> bool {
+    fn advance(&mut self) -> RowStep {
         match std::mem::replace(&mut self.state, TableRowState::Done) {
             TableRowState::CheckOrder { entries, next } => {
                 self.state = if let Some((key, _)) = entries.get(next) {
@@ -292,17 +479,14 @@ impl IncrementalLine for TableRow {
                 } else {
                     TableRowState::Ordered(entries.into_iter())
                 };
-                false
+                RowStep::Continue
             }
             TableRowState::Ordered(mut entries) => {
                 let (_, value) = entries.next().expect("validated nonempty tabular row");
-                self.append_cell(value, delimiter);
-                if entries.len() == 0 {
-                    true
-                } else {
+                if entries.len() > 0 {
                     self.state = TableRowState::Ordered(entries);
-                    false
                 }
+                self.accept_cell(value)
             }
             TableRowState::Index {
                 mut remaining,
@@ -314,7 +498,7 @@ impl IncrementalLine for TableRow {
                 } else {
                     TableRowState::Indexed(values)
                 };
-                false
+                RowStep::Continue
             }
             TableRowState::Indexed(mut values) => {
                 // Remove the owned key with its value so index retirement is also
@@ -322,20 +506,61 @@ impl IncrementalLine for TableRow {
                 let (_, value) = values
                     .remove_entry(&self.fields[self.emitted])
                     .expect("validated tabular field");
-                self.append_cell(value, delimiter);
-                if values.is_empty() {
-                    true
-                } else {
+                if !values.is_empty() {
                     self.state = TableRowState::Indexed(values);
-                    false
                 }
+                self.accept_cell(value)
             }
-            TableRowState::Done => true,
+            TableRowState::Done => RowStep::Done,
+        }
+    }
+}
+
+impl IncrementalLine for TableRow {
+    fn step(&mut self, delimiter: char) -> bool {
+        if let Some(indent) = self.indent.take() {
+            self.buffer.extend(std::iter::repeat_n(' ', indent));
+        }
+        match self.advance() {
+            RowStep::Continue => false,
+            RowStep::Cell(value) => {
+                if self.emitted > 1 {
+                    self.buffer.push(delimiter);
+                }
+                self.buffer.push_str(&encode_primitive(&value, delimiter));
+                matches!(self.state, TableRowState::Done)
+            }
+            RowStep::Done => true,
         }
     }
 
     fn buffer(&mut self) -> &mut String {
         &mut self.buffer
+    }
+
+    fn write_remaining(
+        &mut self,
+        delimiter: char,
+        writer: &mut (impl std::io::Write + ?Sized),
+    ) -> std::io::Result<()> {
+        let mut output = ToonWriter::new(writer);
+        if let Some(indent) = self.indent.take() {
+            output.spaces(indent)?;
+        }
+        output.text(&self.buffer)?;
+        self.buffer.clear();
+        loop {
+            match self.advance() {
+                RowStep::Continue => {}
+                RowStep::Cell(value) => {
+                    if self.emitted > 1 {
+                        output.character(delimiter)?;
+                    }
+                    output.primitive(&value, delimiter)?;
+                }
+                RowStep::Done => return output.finish(),
+            }
+        }
     }
 }
 
@@ -446,9 +671,10 @@ impl EncodeLines {
     /// Lines are separated by a single newline, with no leading or trailing separator.
     /// The caller owns flushing. If the iterator has already yielded lines, only its
     /// remaining lines are written. An exhausted iterator leaves the sink untouched.
-    /// Inline arrays, table headers, and table rows retain their indentation/key prefix
-    /// plus a small output buffer and one encoded field/cell. Reordered rows retain an
-    /// index while moving their cells into the first row's column order.
+    /// Keys and string values are escaped directly into a bounded output buffer, including
+    /// root/object scalars, array prefixes, and inline/table cells. Previously formatted
+    /// portions of a partially consumed line are retained until written. Reordered rows
+    /// retain an index while moving their cells into the first row's column order.
     ///
     /// # Errors
     ///
@@ -482,16 +708,16 @@ impl EncodeLines {
                 self.stack.pop();
                 continue;
             }
-            match self.step() {
-                EncodeStep::Continue => {}
-                EncodeStep::Line(line) => {
+            match self.output_step() {
+                OutputStep::Continue => {}
+                OutputStep::Line(line) => {
                     if !first {
                         writer.write_all(b"\n")?;
                     }
                     first = false;
-                    writer.write_all(line.as_bytes())?;
+                    line.write_to(self.options.delimiter, writer)?;
                 }
-                EncodeStep::Done => break,
+                OutputStep::Done => break,
             }
         }
         Ok(())
@@ -596,7 +822,7 @@ impl EncodeLines {
         mut key: String,
         mut value: JsonValue,
         mut context: ObjectContext,
-    ) -> EncodeStep {
+    ) -> OutputStep {
         if let Some(folded) = try_fold_key_chain_with_siblings(
             &key,
             &value,
@@ -622,16 +848,13 @@ impl EncodeLines {
             }
         }
         let depth = context.depth;
-        let encoded_key = encode_key(&key);
         match value {
-            JsonValue::Primitive(primitive) => EncodeStep::Line(indented_key_value_line(
-                depth,
-                &encoded_key,
-                &encode_primitive(&primitive, self.options.delimiter),
-                self.options.indent,
-            )),
+            JsonValue::Primitive(value) => OutputStep::Line(OutputLine::Primitive {
+                prefix: LinePrefix::new(depth, self.options.indent, false, Some(key)),
+                value,
+            }),
             JsonValue::Array(items) => {
-                self.begin_array(Some(encoded_key), items, depth, false, depth + 1, true)
+                self.begin_array(Some(key), items, depth, false, depth + 1, true)
             }
             JsonValue::Object(entries) => {
                 if !entries.is_empty() {
@@ -645,11 +868,12 @@ impl EncodeLines {
                     child_context.flatten_depth = context.flatten_depth;
                     self.push_object(entries, child_context);
                 }
-                EncodeStep::Line(indented_key_colon_line(
+                OutputStep::Line(OutputLine::ObjectKey(LinePrefix::new(
                     depth,
-                    &encoded_key,
                     self.options.indent,
-                ))
+                    false,
+                    Some(key),
+                )))
             }
         }
     }
@@ -662,7 +886,7 @@ impl EncodeLines {
         list_item: bool,
         child_depth: usize,
         allow_tabular: bool,
-    ) -> EncodeStep {
+    ) -> OutputStep {
         self.stack.push(EncodeFrame::ArrayLayout(ArrayLayout {
             items,
             key,
@@ -672,25 +896,21 @@ impl EncodeLines {
             allow_tabular,
             scan: ArrayScan::Start,
         }));
-        EncodeStep::Continue
+        OutputStep::Continue
     }
 
-    fn finish_array(&mut self, layout: ArrayLayout, header: Option<Vec<String>>) -> EncodeStep {
-        let heading = format_header(
-            layout.items.len(),
-            layout.key.as_deref(),
-            None,
-            self.options.delimiter,
-        );
-        let mut line = if layout.list_item {
-            indented_list_item(layout.depth, &heading, self.options.indent)
-        } else {
-            indented_line(layout.depth, &heading, self.options.indent)
+    fn finish_array(&mut self, layout: ArrayLayout, header: Option<Vec<String>>) -> OutputStep {
+        let prefix = ArrayPrefix {
+            line: LinePrefix::new(
+                layout.depth,
+                self.options.indent,
+                layout.list_item,
+                layout.key,
+            ),
+            length: layout.items.len(),
+            tabular: header.is_some(),
         };
         if let Some(header) = header {
-            let colon = line.pop();
-            debug_assert_eq!(colon, Some(':'));
-            line.push('{');
             let header = Arc::new(header);
             self.stack.push(EncodeFrame::Tabular {
                 rows: layout.items.into_iter(),
@@ -700,17 +920,19 @@ impl EncodeLines {
             self.stack.push(EncodeFrame::TableHeader(TableHeader {
                 fields: header,
                 next: 0,
-                buffer: line,
+                prefix: Some(prefix),
+                buffer: String::new(),
             }));
-            return EncodeStep::Continue;
+            return OutputStep::Continue;
         }
         if matches!(layout.scan, ArrayScan::Primitives(_)) {
             self.stack.push(EncodeFrame::Inline(InlineArray {
                 remaining: layout.items.into_iter(),
-                buffer: line,
+                prefix: Some(prefix),
+                buffer: String::new(),
                 next_separator: ' ',
             }));
-            return EncodeStep::Continue;
+            return OutputStep::Continue;
         }
         if !layout.items.is_empty() {
             self.stack.push(EncodeFrame::List {
@@ -718,10 +940,10 @@ impl EncodeLines {
                 depth: layout.child_depth,
             });
         }
-        EncodeStep::Line(line)
+        OutputStep::Line(OutputLine::ArrayHeader(prefix))
     }
 
-    fn array_step(&mut self, mut layout: ArrayLayout) -> EncodeStep {
+    fn array_step(&mut self, mut layout: ArrayLayout) -> OutputStep {
         let scan = std::mem::replace(&mut layout.scan, ArrayScan::Start);
         layout.scan = match scan {
             ArrayScan::Start => match layout.items.first() {
@@ -781,60 +1003,60 @@ impl EncodeLines {
             }
         };
         self.stack.push(EncodeFrame::ArrayLayout(layout));
-        EncodeStep::Continue
+        OutputStep::Continue
     }
 
-    fn list_item_step(&mut self, value: JsonValue, depth: usize) -> EncodeStep {
+    fn list_item_step(&mut self, value: JsonValue, depth: usize) -> OutputStep {
         match value {
-            JsonValue::Primitive(primitive) => EncodeStep::Line(indented_list_item(
-                depth,
-                &encode_primitive(&primitive, self.options.delimiter),
-                self.options.indent,
-            )),
+            JsonValue::Primitive(value) => OutputStep::Line(OutputLine::Primitive {
+                prefix: LinePrefix::new(depth, self.options.indent, true, None),
+                value,
+            }),
             JsonValue::Array(items) => self.begin_array(None, items, depth, true, depth + 1, false),
             JsonValue::Object(entries) => {
                 if entries.is_empty() {
-                    return EncodeStep::Line(indented_line(
-                        depth,
-                        LIST_ITEM_MARKER,
-                        self.options.indent,
+                    return OutputStep::Line(OutputLine::ListMarker(
+                        depth.saturating_mul(self.options.indent),
                     ));
                 }
                 // Include the first key in the sibling index for later folds.
                 let context = self.object_context(depth + 1);
                 self.push_object_with_first(entries, context, Some(depth));
-                EncodeStep::Continue
+                OutputStep::Continue
             }
         }
     }
 
-    fn first_object_field_step(&mut self, key: &str, value: JsonValue, depth: usize) -> EncodeStep {
-        let encoded_key = encode_key(key);
+    fn first_object_field_step(
+        &mut self,
+        key: String,
+        value: JsonValue,
+        depth: usize,
+    ) -> OutputStep {
         match value {
-            JsonValue::Primitive(primitive) => EncodeStep::Line(indented_list_item_key_value(
-                depth,
-                &encoded_key,
-                &encode_primitive(&primitive, self.options.delimiter),
-                self.options.indent,
-            )),
+            JsonValue::Primitive(value) => OutputStep::Line(OutputLine::Primitive {
+                prefix: LinePrefix::new(depth, self.options.indent, true, Some(key)),
+                value,
+            }),
             JsonValue::Array(items) => {
-                self.begin_array(Some(encoded_key), items, depth, true, depth + 2, true)
+                self.begin_array(Some(key), items, depth, true, depth + 2, true)
             }
             JsonValue::Object(entries) => {
                 if !entries.is_empty() {
                     let context = self.object_context(depth + 2);
                     self.push_object(entries, context);
                 }
-                EncodeStep::Line(indented_list_item_key_colon(
+                OutputStep::Line(OutputLine::ObjectKey(LinePrefix::new(
                     depth,
-                    &encoded_key,
                     self.options.indent,
-                ))
+                    true,
+                    Some(key),
+                )))
             }
         }
     }
 
-    fn object_keys_step(&mut self, mut preparation: ObjectPreparation) -> EncodeStep {
+    fn object_keys_step(&mut self, mut preparation: ObjectPreparation) -> OutputStep {
         if let Some((key, _)) = preparation.entries.get(preparation.next) {
             preparation.siblings.insert(key);
             if let Some(keys) = &mut preparation.root_literal_keys
@@ -855,19 +1077,19 @@ impl EncodeLines {
                 first_list_item_depth: preparation.first_list_item_depth,
             });
         }
-        EncodeStep::Continue
+        OutputStep::Continue
     }
 
     fn incremental_step<L: IncrementalLine>(
         &mut self,
         mut line: L,
         wrap: impl FnOnce(L) -> EncodeFrame,
-    ) -> EncodeStep {
+    ) -> OutputStep {
         if line.step(self.options.delimiter) {
-            EncodeStep::Line(std::mem::take(line.buffer()))
+            OutputStep::Line(OutputLine::Buffered(std::mem::take(line.buffer())))
         } else {
             self.stack.push(wrap(line));
-            EncodeStep::Continue
+            OutputStep::Continue
         }
     }
 
@@ -875,18 +1097,27 @@ impl EncodeLines {
     /// one header field, array/table cell, or other output line. Individual scalar
     /// formatting remains synchronous; callers can yield between traversal units.
     pub(crate) fn step(&mut self) -> EncodeStep {
+        match self.output_step() {
+            OutputStep::Continue => EncodeStep::Continue,
+            OutputStep::Line(line) => EncodeStep::Line(line.render(self.options.delimiter)),
+            OutputStep::Done => EncodeStep::Done,
+        }
+    }
+
+    fn output_step(&mut self) -> OutputStep {
         match self.stack.pop() {
-            None => EncodeStep::Done,
+            None => OutputStep::Done,
             Some(frame) => match frame {
                 EncodeFrame::Root(value) => match value {
-                    JsonValue::Primitive(primitive) => {
-                        EncodeStep::Line(encode_primitive(&primitive, self.options.delimiter))
-                    }
+                    JsonValue::Primitive(value) => OutputStep::Line(OutputLine::Primitive {
+                        prefix: LinePrefix::new(0, self.options.indent, false, None),
+                        value,
+                    }),
                     JsonValue::Array(items) => self.begin_array(None, items, 0, false, 1, true),
                     JsonValue::Object(entries) => {
                         let context = self.object_context(0);
                         self.push_object(entries, context);
-                        EncodeStep::Continue
+                        OutputStep::Continue
                     }
                 },
                 EncodeFrame::ArrayItem(value) => self.list_item_step(value, 1),
@@ -903,13 +1134,13 @@ impl EncodeLines {
                             first_list_item_depth: None,
                         });
                         if let Some(depth) = first_list_item_depth {
-                            self.first_object_field_step(&key, value, depth)
+                            self.first_object_field_step(key, value, depth)
                         } else {
                             self.field_step(key, value, context)
                         }
                     } else {
                         self.retire_context(context);
-                        EncodeStep::Continue
+                        OutputStep::Continue
                     }
                 }
                 EncodeFrame::ArrayLayout(layout) => self.array_step(layout),
@@ -923,7 +1154,7 @@ impl EncodeLines {
                         self.stack.push(EncodeFrame::List { items, depth });
                         self.list_item_step(value, depth)
                     } else {
-                        EncodeStep::Continue
+                        OutputStep::Continue
                     }
                 }
                 EncodeFrame::Tabular {
@@ -945,19 +1176,19 @@ impl EncodeLines {
                     {
                         self.stack.push(EncodeFrame::RetireStrings(header));
                     }
-                    EncodeStep::Continue
+                    OutputStep::Continue
                 }
                 EncodeFrame::RetireKeys(mut index) => {
                     if index.retire_one() {
                         self.stack.push(EncodeFrame::RetireKeys(index));
                     }
-                    EncodeStep::Continue
+                    OutputStep::Continue
                 }
                 EncodeFrame::RetireStrings(mut strings) => {
                     if strings.pop().is_some() {
                         self.stack.push(EncodeFrame::RetireStrings(strings));
                     }
-                    EncodeStep::Continue
+                    OutputStep::Continue
                 }
             },
         }
@@ -1094,6 +1325,149 @@ mod tests {
     use super::*;
     use crate::encode::encode_lines_iter;
     use crate::options::EncodeOptions;
+
+    #[derive(Default)]
+    struct BoundedSink(Vec<u8>);
+
+    impl std::io::Write for BoundedSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(
+                bytes.len() <= WRITE_CHUNK_BYTES,
+                "unbounded scalar/key write"
+            );
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("caller owns flushing")
+        }
+    }
+
+    fn assert_bounded_encoding(value: JsonValue, delimiter: char, expected: &str) {
+        let lines = encode_lines_iter(
+            value,
+            Some(EncodeOptions {
+                delimiter: Some(delimiter),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(lines.clone().collect::<Vec<_>>().join("\n"), expected);
+        let mut sink = BoundedSink::default();
+        lines.write_to(&mut sink).unwrap();
+        assert_eq!(sink.0, expected.as_bytes());
+    }
+
+    #[test]
+    fn large_scalar_and_key_writes_match_independent_bytes_in_every_layout() {
+        let raw = "helloé💙".repeat(2_048);
+        let quoted = "é\"\\\n\r\t".repeat(2_048);
+        let token = format!("\"{}\"", "é\\\"\\\\\\n\\r\\t".repeat(2_048));
+        let text = JsonValue::from(quoted.clone());
+        let key = quoted;
+        let field = |value| JsonValue::Object(vec![(key.clone(), value)]);
+        let list = |value| JsonValue::Array(vec![value, JsonValue::from(false)]);
+        for (delimiter, suffix) in [(',', ""), ('|', "|"), ('\t', "\t")] {
+            let cases = [
+                (JsonValue::from(raw.clone()), raw.clone()),
+                (text.clone(), token.clone()),
+                (field(text.clone()), format!("{token}: {token}")),
+                (field(JsonValue::Object(vec![])), format!("{token}:")),
+                (
+                    field(JsonValue::Array(vec![])),
+                    format!("{token}[0{suffix}]:"),
+                ),
+                (
+                    field(JsonValue::Array(vec![
+                        text.clone(),
+                        JsonValue::from(raw.clone()),
+                    ])),
+                    format!("{token}[2{suffix}]: {token}{delimiter}{raw}"),
+                ),
+                (
+                    JsonValue::Array(vec![text.clone(), JsonValue::Object(vec![])]),
+                    format!("[2{suffix}]:\n  - {token}\n  -"),
+                ),
+                (
+                    list(JsonValue::Object(vec![
+                        (key.clone(), text.clone()),
+                        ("tail".into(), text.clone()),
+                    ])),
+                    format!("[2{suffix}]:\n  - {token}: {token}\n    tail: {token}\n  - false"),
+                ),
+                (
+                    list(field(JsonValue::Object(vec![(
+                        "deep".into(),
+                        text.clone(),
+                    )]))),
+                    format!("[2{suffix}]:\n  - {token}:\n      deep: {token}\n  - false"),
+                ),
+            ];
+            for (value, expected) in cases {
+                assert_bounded_encoding(value, delimiter, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn large_tabular_cells_and_headers_stream_after_partial_line_formatting() {
+        let key = "field\n中".repeat(2_048);
+        let field = format!("\"{}\"", "field\\n中".repeat(2_048));
+        let text = "a\"\\\t💙".repeat(2_048);
+        let token = format!("\"{}\"", "a\\\"\\\\\\t💙".repeat(2_048));
+        let table = JsonValue::Array(vec![
+            JsonValue::Object(vec![
+                (key.clone(), JsonValue::from(text.clone())),
+                ("other".into(), JsonValue::from(false)),
+            ]),
+            JsonValue::Object(vec![
+                ("other".into(), JsonValue::from(text)),
+                (key.clone(), JsonValue::from(true)),
+            ]),
+        ]);
+        for (delimiter, suffix) in [(',', ""), ('|', "|"), ('\t', "\t")] {
+            let expected = format!(
+                "[2{suffix}]{{{field}{delimiter}other}}:\n  {token}{delimiter}false\n  true{delimiter}{token}"
+            );
+            assert_bounded_encoding(table.clone(), delimiter, &expected);
+            let nested = JsonValue::Array(vec![
+                JsonValue::Object(vec![(key.clone(), table.clone())]),
+                JsonValue::from(false),
+            ]);
+            assert_bounded_encoding(
+                nested,
+                delimiter,
+                &format!(
+                    "[2{suffix}]:\n  - {field}[2{suffix}]{{{field}{delimiter}other}}:\n      {token}{delimiter}false\n      true{delimiter}{token}\n  - false"
+                ),
+            );
+
+            let mut lines = encode_lines_iter(
+                table.clone(),
+                Some(EncodeOptions {
+                    delimiter: Some(delimiter),
+                    ..Default::default()
+                }),
+            );
+            while !matches!(lines.stack.last(), Some(EncodeFrame::TableHeader(_))) {
+                assert!(matches!(lines.step(), EncodeStep::Continue));
+            }
+            assert!(matches!(lines.step(), EncodeStep::Continue));
+            let mut sink = BoundedSink::default();
+            lines.clone().write_to(&mut sink).unwrap();
+            assert_eq!(sink.0, expected.as_bytes());
+            assert_eq!(lines.next().as_deref(), expected.lines().next());
+            while !matches!(
+                lines.stack.last(),
+                Some(EncodeFrame::TableRow(TableRow { emitted: 1, .. }))
+            ) {
+                assert!(matches!(lines.step(), EncodeStep::Continue));
+            }
+            let mut sink = BoundedSink::default();
+            lines.write_to(&mut sink).unwrap();
+            assert_eq!(sink.0, expected.split_once('\n').unwrap().1.as_bytes());
+        }
+    }
 
     fn advance_to_array_retirement(lines: &mut EncodeLines, expected_tabular: bool) {
         for _ in 0..100_000 {
@@ -2065,6 +2439,7 @@ mod tests {
         let mut header = TableHeader {
             fields: Arc::clone(&fields),
             next: 0,
+            prefix: None,
             buffer: "[1]{".into(),
         };
         let mut writer = FailingTableWriter {

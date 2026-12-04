@@ -6,6 +6,114 @@ use crate::shared::constants::{DEFAULT_DELIMITER, DOUBLE_QUOTE};
 use crate::shared::string_utils::escape_string;
 use crate::shared::validation::{is_safe_unquoted, is_valid_unquoted_key};
 
+pub(crate) const WRITE_CHUNK_BYTES: usize = 8 * 1024;
+
+/// Coalesce borrowed TOON fragments without retaining an encoded string or line.
+/// This deliberately does not flush on Drop: a failed write must remain the last write.
+pub(crate) struct ToonWriter<'a, W: std::io::Write + ?Sized> {
+    writer: &'a mut W,
+    buffer: [u8; WRITE_CHUNK_BYTES],
+    used: usize,
+}
+
+impl<'a, W: std::io::Write + ?Sized> ToonWriter<'a, W> {
+    pub(crate) const fn new(writer: &'a mut W) -> Self {
+        Self {
+            writer,
+            buffer: [0; WRITE_CHUNK_BYTES],
+            used: 0,
+        }
+    }
+
+    pub(crate) fn text(&mut self, value: &str) -> std::io::Result<()> {
+        let mut bytes = value.as_bytes();
+        while !bytes.is_empty() {
+            let count = bytes.len().min(WRITE_CHUNK_BYTES - self.used);
+            self.buffer[self.used..self.used + count].copy_from_slice(&bytes[..count]);
+            self.used += count;
+            bytes = &bytes[count..];
+            if self.used == WRITE_CHUNK_BYTES {
+                self.write_buffer()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn character(&mut self, value: char) -> std::io::Result<()> {
+        self.text(value.encode_utf8(&mut [0; 4]))
+    }
+
+    pub(crate) fn spaces(&mut self, mut count: usize) -> std::io::Result<()> {
+        while count > 0 {
+            let chunk = count.min(WRITE_CHUNK_BYTES - self.used);
+            self.buffer[self.used..self.used + chunk].fill(b' ');
+            self.used += chunk;
+            count -= chunk;
+            if self.used == WRITE_CHUNK_BYTES {
+                self.write_buffer()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn primitive(
+        &mut self,
+        value: &JsonPrimitive,
+        delimiter: char,
+    ) -> std::io::Result<()> {
+        match value {
+            JsonPrimitive::Null => self.text("null"),
+            JsonPrimitive::Bool(true) => self.text("true"),
+            JsonPrimitive::Bool(false) => self.text("false"),
+            JsonPrimitive::Number(value) => self.text(&format_number(*value)),
+            JsonPrimitive::String(value) if is_safe_unquoted(value, delimiter) => self.text(value),
+            JsonPrimitive::String(value) => self.quoted(value),
+        }
+    }
+
+    pub(crate) fn key(&mut self, value: &str) -> std::io::Result<()> {
+        if is_valid_unquoted_key(value) {
+            self.text(value)
+        } else {
+            self.quoted(value)
+        }
+    }
+
+    fn quoted(&mut self, value: &str) -> std::io::Result<()> {
+        self.text("\"")?;
+        let mut start = 0;
+        for (index, byte) in value.bytes().enumerate() {
+            let escaped = match byte {
+                b'\\' => "\\\\",
+                b'\"' => "\\\"",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                _ => continue,
+            };
+            // Escaped characters are ASCII, so these offsets are UTF-8 boundaries.
+            self.text(&value[start..index])?;
+            self.text(escaped)?;
+            start = index + 1;
+        }
+        self.text(&value[start..])?;
+        self.text("\"")
+    }
+
+    fn write_buffer(&mut self) -> std::io::Result<()> {
+        self.writer.write_all(&self.buffer[..self.used])?;
+        self.used = 0;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> std::io::Result<()> {
+        if self.used > 0 {
+            self.write_buffer()?;
+        }
+        Ok(())
+    }
+}
+
 #[must_use]
 pub fn encode_primitive(value: &JsonPrimitive, delimiter: char) -> String {
     match value {
@@ -295,6 +403,75 @@ pub fn format_json_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct FragmentWriteFailure;
+
+    impl std::fmt::Display for FragmentWriteFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("fragment sink closed")
+        }
+    }
+
+    impl std::error::Error for FragmentWriteFailure {}
+
+    struct ShortFragmentWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+        calls: usize,
+        failed: bool,
+    }
+
+    impl std::io::Write for ShortFragmentWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(!self.failed, "write attempted after a terminal error");
+            assert!(bytes.len() <= WRITE_CHUNK_BYTES);
+            self.calls += 1;
+            if self.calls == 2 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let count = bytes.len().min(17).min(self.limit - self.bytes.len());
+            if count == 0 {
+                self.failed = true;
+                return Err(std::io::Error::other(FragmentWriteFailure));
+            }
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("caller owns flushing")
+        }
+    }
+
+    #[test]
+    fn borrowed_fragments_preserve_utf8_escapes_short_writes_and_original_failures() {
+        let value = JsonPrimitive::String("é\"\\\n\r\t\0💙".repeat(2_048));
+        let expected = format!("\"{}\"", "é\\\"\\\\\\n\\r\\t\0💙".repeat(2_048));
+        for limit in [usize::MAX, 0, 1, 8_191, 8_192, 8_193, expected.len() - 1] {
+            let mut sink = ShortFragmentWriter {
+                bytes: Vec::new(),
+                limit,
+                calls: 0,
+                failed: false,
+            };
+            let result = (|| {
+                let mut writer = ToonWriter::new(&mut sink);
+                writer.primitive(&value, ',')?;
+                writer.finish()
+            })();
+            if limit == usize::MAX {
+                result.unwrap();
+                assert_eq!(sink.bytes, expected.as_bytes());
+                assert!(!sink.failed);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.get_ref().unwrap().is::<FragmentWriteFailure>());
+                assert_eq!(sink.bytes, expected.as_bytes()[..limit]);
+                assert!(sink.failed);
+            }
+        }
+    }
 
     #[test]
     fn encode_null_primitive() {

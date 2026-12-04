@@ -616,8 +616,9 @@ quoting, delimiters, and number normalization as the ordinary encoder. A zero-ro
 produces the canonical empty-array header. Folding options have no effect on flat primitive
 rows; replacers are rejected because they could change the promised schema or row count.
 
-Additional retained data is proportional to the schema, one source row, and one encoded
-cell. Indentation is written in fixed-size chunks. The writer checks for one extra row to
+Additional retained data is proportional to the schema, one source row, and a fixed 8 KiB
+output buffer. Keys and string cells are escaped into that buffer without complete encoded
+copies. The writer checks for one extra row to
 validate the count, stops requesting rows after any error, and leaves flushing and a final
 newline to the caller. A late source, shape, count, or output error can leave a partial TOON
 document in the destination.
@@ -630,7 +631,7 @@ late source errors. EOF and errors permanently exhaust the iterator, even if its
 would otherwise resume.
 
 The line iterator builds one complete formatted row at a time. The direct writer above keeps
-its smaller, one-cell formatting buffer. Both APIs share schema, option, width, and count
+its fixed output buffer. Both APIs share schema, option, width, and count
 validation. Fallible lines compose directly with the streaming decoder:
 
 ```rust
@@ -778,11 +779,11 @@ cancellation cleanup remain synchronous; the budget bounds traversal units rathe
 elapsed time.
 
 Line iterators and streams retain one complete output line until it can be returned.
-`EncodeLines::write_to` instead writes wide inline arrays, table headers, and table rows in
-small chunks. Retained output storage includes the indentation/key prefix, a small chunk,
-and one encoded field or cell, in addition to the owned input and any column-order index.
-Reordered rows use the first
-row's field order. A writer error stops output immediately and retains its original error
+`EncodeLines::write_to` instead escapes keys and strings into a fixed 8 KiB buffer, including
+root and object scalars, keyed array prefixes, inline arrays, table headers, and table rows.
+It retains the owned input and any column-order index, plus any prefix already formatted
+before switching from iteration to writing. Reordered rows use the first row's field order.
+A writer error stops output immediately and retains its original error
 payload; the caller owns buffering, flushing, and any final newline.
 
 For an asynchronous row source with a known schema and count, use

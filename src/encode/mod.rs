@@ -348,7 +348,8 @@ impl<I: Iterator> ArrayItems<I> {
 /// the declared schema or row count. Primitive normalization and quoting match the owned
 /// encoder, including non-finite numbers becoming null.
 ///
-/// Additional memory is bounded by the schema, one source row, and one encoded cell.
+/// Additional memory is bounded by the schema, one source row, and a fixed output buffer.
+/// Keys and string cells are escaped directly into that buffer, without encoded copies.
 /// The caller controls buffering, flushing, and any final newline. Input, count, width,
 /// or output errors can leave a partial document in the destination. A row with an invalid
 /// width is rejected before writing its newline, and no more rows are read after an error.
@@ -369,30 +370,22 @@ where
     S: AsRef<str>,
     R: AsRef<[crate::JsonPrimitive]>,
 {
-    use crate::encode::primitives::encode_primitive;
+    use crate::encode::primitives::ToonWriter;
 
-    const SPACES: [u8; 64] = [b' '; 64];
-
-    let prepared = prepare_row_encoding(fields, length, options)?;
-    writer.write_all(prepared.header.as_bytes())?;
-    let delimiter = prepared.delimiter.to_string();
-    let mut rows = ValidatedRows::new(rows.into_iter(), prepared.columns, length);
+    let prepared = prepare_row_schema(fields, length, options)?;
+    prepared.write_header(writer)?;
+    let mut rows = ValidatedRows::new(rows.into_iter(), prepared.names.len(), length);
     while let Some(result) = rows.next_with(|values| {
-        writer.write_all(b"\n")?;
-        for _ in 0..prepared.indent / SPACES.len() {
-            writer.write_all(&SPACES)?;
-        }
-        let remainder = prepared.indent % SPACES.len();
-        if remainder > 0 {
-            writer.write_all(&SPACES[..remainder])?;
-        }
+        let mut output = ToonWriter::new(writer);
+        output.text("\n")?;
+        output.spaces(prepared.indent)?;
         for (column, value) in values.iter().enumerate() {
             if column > 0 {
-                writer.write_all(delimiter.as_bytes())?;
+                output.character(prepared.delimiter)?;
             }
-            writer.write_all(encode_primitive(value, prepared.delimiter).as_bytes())?;
+            output.primitive(value, prepared.delimiter)?;
         }
-        Ok(())
+        Ok(output.finish()?)
     }) {
         result?;
     }
@@ -492,13 +485,63 @@ struct RowEncoding {
     delimiter: char,
 }
 
+struct RowSchema<'a> {
+    names: Vec<&'a str>,
+    length: usize,
+    indent: usize,
+    delimiter: char,
+}
+
+impl RowSchema<'_> {
+    fn write_header(&self, writer: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        let mut output = primitives::ToonWriter::new(writer);
+        let mut header = primitives::format_header(self.length, None, None, self.delimiter);
+        header.pop();
+        output.text(&header)?;
+        if self.length > 0 {
+            output.text("{")?;
+            for (column, name) in self.names.iter().enumerate() {
+                if column > 0 {
+                    output.character(self.delimiter)?;
+                }
+                output.key(name)?;
+            }
+            output.text("}")?;
+        }
+        output.text(":")?;
+        output.finish()
+    }
+}
+
 fn prepare_row_encoding<S: AsRef<str>>(
     fields: &[S],
     length: usize,
     options: Option<EncodeOptions>,
 ) -> Result<RowEncoding> {
-    use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH;
     use crate::encode::primitives::{encode_key, format_header};
+
+    let prepared = prepare_row_schema(fields, length, options)?;
+    let encoded_fields: Vec<String> = prepared.names.iter().map(|name| encode_key(name)).collect();
+    let header = format_header(
+        length,
+        None,
+        (length > 0).then_some(encoded_fields.as_slice()),
+        prepared.delimiter,
+    );
+    Ok(RowEncoding {
+        header,
+        columns: prepared.names.len(),
+        indent: prepared.indent,
+        delimiter: prepared.delimiter,
+    })
+}
+
+fn prepare_row_schema<S: AsRef<str>>(
+    fields: &[S],
+    length: usize,
+    options: Option<EncodeOptions>,
+) -> Result<RowSchema<'_>> {
+    use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH;
     use crate::error::ToonError;
 
     let resolved = try_resolve_encode_options(options)?;
@@ -527,16 +570,9 @@ fn prepare_row_encoding<S: AsRef<str>>(
             )));
         }
     }
-    let encoded_fields: Vec<String> = names.iter().map(|name| encode_key(name)).collect();
-    let header = format_header(
+    Ok(RowSchema {
+        names,
         length,
-        None,
-        (length > 0).then_some(encoded_fields.as_slice()),
-        resolved.delimiter,
-    );
-    Ok(RowEncoding {
-        header,
-        columns: fields.len(),
         indent: resolved.indent,
         delimiter: resolved.delimiter,
     })
@@ -1966,6 +2002,70 @@ mod tests {
                 ..Default::default()
             }),
         );
+    }
+
+    #[test]
+    fn row_writer_streams_large_schema_names_and_cells_before_reading_again() {
+        use std::cell::Cell;
+
+        struct Sink<'a> {
+            bytes: Vec<u8>,
+            written: &'a Cell<usize>,
+        }
+        impl std::io::Write for Sink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= 8 * 1024, "unbounded schema or scalar write");
+                self.bytes.extend_from_slice(bytes);
+                self.written.set(self.bytes.len());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("caller owns flushing")
+            }
+        }
+
+        let name = "field\n中".repeat(2_048);
+        let encoded_name = format!("\"{}\"", "field\\n中".repeat(2_048));
+        let value = "é\"\\\n\r\t💙".repeat(2_048);
+        let token = format!("\"{}\"", "é\\\"\\\\\\n\\r\\t💙".repeat(2_048));
+        for (delimiter, suffix) in [(',', ""), ('|', "|"), ('\t', "\t")] {
+            let header = format!("[1{suffix}]{{{encoded_name}{delimiter}tail}}:");
+            let expected = format!("{header}\n  {token}{delimiter}true");
+            let written = Cell::new(0);
+            let mut reads = 0;
+            let rows = std::iter::from_fn(|| {
+                reads += 1;
+                if reads == 1 {
+                    assert_eq!(written.get(), header.len(), "header must precede rows");
+                    Some(Ok([
+                        JsonPrimitive::String(value.clone()),
+                        JsonPrimitive::Bool(true),
+                    ]))
+                } else {
+                    assert_eq!(reads, 2, "first EOF must be terminal");
+                    assert_eq!(written.get(), expected.len(), "finish row before lookahead");
+                    None
+                }
+            });
+            let mut sink = Sink {
+                bytes: Vec::new(),
+                written: &written,
+            };
+            write_toon_from_rows(
+                &[name.as_str(), "tail"],
+                1,
+                rows,
+                Some(EncodeOptions {
+                    delimiter: Some(delimiter),
+                    ..Default::default()
+                }),
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(sink.bytes, expected.as_bytes());
+            assert_eq!(reads, 2);
+        }
     }
 
     #[test]
