@@ -6,6 +6,7 @@ use std::path::PathBuf;
 // `bin_name`: usage lines name the program `toon` like the version line does, whatever path or
 // name the binary was started under.
 #[command(name = "toon", bin_name = "toon", version, about, long_about = None)]
+#[command(group(clap::ArgGroup::new("streaming_input").args(["stream", "jsonl"])))]
 #[allow(clippy::struct_excessive_bools)]
 #[command(after_help = "EXAMPLES:
     toon input.json                  # Encode JSON to TOON (stdout)
@@ -16,6 +17,7 @@ use std::path::PathBuf;
     toon data.toon --json-indent 0   # Decode nested TOON to compact JSON
     toon data.toon --jsonl           # Emit one compact JSON record per root-array item
     toon data.json --stream --array-length 1000  # Encode a known-length JSON array incrementally
+    toon data.jsonl --encode --jsonl --array-length 1000  # Encode JSON Lines into a TOON array
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
     /// Input file path (omit or use "-" to read from stdin)
@@ -47,16 +49,24 @@ pub struct Args {
     )]
     pub stream: bool,
 
-    /// Known root-array length for streaming JSON encoding (requires --stream)
-    #[arg(long, value_name = "N", requires = "stream", conflicts_with_all = ["decode", "jsonl"])]
-    pub array_length: Option<usize>,
-
-    /// Decode a root TOON array to one compact JSON value per line
+    /// Known root-array length for --stream or --encode --jsonl encoding
     #[arg(
         long,
-        conflicts_with_all = ["encode", "stream"],
+        value_name = "N",
+        requires = "streaming_input",
+        conflicts_with = "decode"
+    )]
+    pub array_length: Option<usize>,
+
+    /// Decode to JSON Lines, or encode them with --encode --array-length N
+    #[arg(
+        long,
+        conflicts_with = "stream",
         long_help = "Decode a root TOON array to one compact JSON value per line, including from stdin. \
          An empty array produces no records. Supports --expand-paths safe and --stats. \
+         With --encode --array-length N, read one JSON value per physical line and encode \
+         a counted TOON root array. Empty input has zero records; blank records are errors. \
+         LF, CRLF, an unterminated final record, and one initial UTF-8 BOM are accepted. \
          A late input error can leave earlier records on stdout. Regular output files are \
          replaced only after the entire input succeeds."
     )]

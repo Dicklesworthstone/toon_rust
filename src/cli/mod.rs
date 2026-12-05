@@ -30,7 +30,12 @@ pub fn run() -> Result<()> {
     }
     if args.array_length.is_some() && mode != Mode::Encode {
         return Err(ToonError::message(
-            "--array-length requires encoding a JSON root array",
+            "--array-length requires encoding a JSON root array or JSON Lines",
+        ));
+    }
+    if args.jsonl && mode == Mode::Encode && args.array_length.is_none() {
+        return Err(ToonError::message(
+            "--encode --jsonl requires --array-length N",
         ));
     }
     if args.json_indent.is_some() && mode != Mode::Decode {
@@ -115,22 +120,25 @@ fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> R
                 None => ToonError::stdout_write(error),
             };
             let encode = |reader: &mut dyn BufRead, writer: &mut dyn Write| {
-                let mut input_failed = false;
-                let items = crate::json_array_items_from_reader(reader).map(|item| {
-                    item.map_err(|error| {
-                        input_failed = true;
-                        match error {
-                            ToonError::Io { source, .. } => read_error(source),
-                            error => error,
-                        }
-                    })
-                });
-                crate::write_toon_from_array_items(length, items, Some(options), writer).map_err(
-                    |error| match error {
-                        ToonError::Io { source, .. } if !input_failed => write_error(source),
-                        error => error,
-                    },
-                )
+                if args.jsonl {
+                    encode_item_source(
+                        crate::json_lines_from_reader(reader),
+                        length,
+                        options,
+                        read_error,
+                        writer,
+                        write_error,
+                    )
+                } else {
+                    encode_item_source(
+                        crate::json_array_items_from_reader(reader),
+                        length,
+                        options,
+                        read_error,
+                        writer,
+                        write_error,
+                    )
+                }
             };
             let result = if args.stats {
                 let mut reader = BufReader::new(CountedReader::new(reader, &mut input_count));
@@ -161,6 +169,33 @@ fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> R
         report_stats(input_count.estimate(), output_count.estimate());
     }
     Ok(())
+}
+
+/// Keep input failures distinct from output failures for both streamed JSON sources.
+fn encode_item_source(
+    items: impl Iterator<Item = Result<crate::JsonValue>>,
+    length: usize,
+    options: EncodeOptions,
+    read_error: &dyn Fn(io::Error) -> ToonError,
+    writer: &mut dyn Write,
+    write_error: impl FnOnce(io::Error) -> ToonError,
+) -> Result<()> {
+    let mut input_failed = false;
+    let items = items.map(|item| {
+        item.map_err(|error| {
+            input_failed = true;
+            match error {
+                ToonError::Io { source, .. } => read_error(source),
+                error => error,
+            }
+        })
+    });
+    crate::write_toon_from_array_items(length, items, Some(options), writer).map_err(|error| {
+        match error {
+            ToonError::Io { source, .. } if !input_failed => write_error(source),
+            error => error,
+        }
+    })
 }
 
 fn read_encoded_input(
@@ -453,8 +488,8 @@ fn write_output_with(
 ) -> Result<()> {
     let write_document = |writer: &mut dyn Write| {
         write_document(writer)?;
-        if !args.jsonl {
-            // JSON Lines writes its own record terminators.
+        if !args.jsonl || args.encode {
+            // JSON Lines decoding writes its own record terminators.
             writer.write_all(b"\n")?;
         }
         Ok(())

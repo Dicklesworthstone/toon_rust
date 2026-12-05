@@ -72,6 +72,16 @@ toon_rust = { path = "../toon_rust" }
 - `try_decode_stream(lines, options) -> Result<Vec<JsonStreamEvent>>` (async wrapper)
 - `decode_stream(lines, options) -> Vec<JsonStreamEvent>` (async wrapper)
 
+- `json_lines_from_reader(reader) -> impl FusedIterator<Item = Result<JsonValue>>` (`serde` feature)
+  - Reads one JSON value per physical line with bounded per-record memory. Accepts LF/CRLF,
+    an unterminated final record, and one initial BOM; rejects blank or malformed records.
+    Empty input yields no records. Errors and the first EOF release the source and fuse the iterator.
+
+- `write_toon_from_json_lines(length, reader, options, writer) -> Result<()>` (`serde` feature)
+  - Encodes a known record count into an expanded-list TOON root array without collecting
+    the source. Nested formatting and safe folding use the ordinary encoder. Count, record,
+    nesting, and I/O errors stop the pipeline. The caller owns atomic output and flushing.
+
 ### Core Types
 
 - `JsonValue`
@@ -129,6 +139,9 @@ Flags:
 - `-o, --output <FILE>`: output file (stdout if omitted)
 - `-e, --encode`: force encode
 - `-d, --decode`: force decode
+- `--jsonl`: emit one compact JSON value per root-array item; combine with
+  `--encode --array-length N` to read JSON Lines and encode a counted TOON root array
+- `--array-length <N>`: declared count for `--stream` or `--encode --jsonl` encoding
 - `--delimiter <,|\t|\|>`: default ','
 - `--indent <0..=16>`: default 2
 - `--no-strict`: disable strict decoding checks
@@ -146,6 +159,7 @@ tru input.json -o output.toon
 cat data.json | tru --encode
 cat data.toon | tru --decode
 tru input.json --stats
+tru records.jsonl --encode --jsonl --array-length 100000 -o records.toon
 ```
 
 ## Integration Patterns

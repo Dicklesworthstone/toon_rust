@@ -372,8 +372,9 @@ Common flags:
 - `-e, --encode`
 - `-d, --decode`
 - `--stream`: decode directly to JSON, or encode a JSON root array with `--array-length`
-- `--array-length <n>`: known root-array count for `--stream` encoding
-- `--jsonl` decodes a root TOON array into one compact JSON value per line
+- `--array-length <n>`: known root-array count for `--stream` or `--encode --jsonl` encoding
+- `--jsonl`: decode a root TOON array into compact JSON Lines, or read JSON Lines with
+  `--encode --array-length N`
 - `--delimiter <d>`: `,` or `comma`, `\t`, `tab` or a TAB character, `|` or `pipe`
 - `--indent <n>`: 0 to 16; encode needs at least 1; on decode it controls TOON input
   indentation and the default JSON output indentation
@@ -408,6 +409,9 @@ toon large.toon --stream --stats --json-indent 0 -o compact.json
 
 # Encode a JSON root array whose item count is known, retaining one record at a time
 toon records.json --stream --array-length 100000 --stats -o records.toon
+
+# Encode a counted JSON Lines source without collecting its records
+toon records.jsonl --encode --jsonl --array-length 100000 --stats -o records.toon
 ```
 
 When decoding, `--stream` retains the current input line, its pending events, and open-container state.
@@ -437,6 +441,21 @@ newline. An empty array produces an empty output file.
 printf '[2]{id,user.name}:\n  1,Ada\n  2,Lin\n' | toon --jsonl --expand-paths safe
 # {"id":1,"user":{"name":"Ada"}}
 # {"id":2,"user":{"name":"Lin"}}
+```
+
+To encode JSON Lines, use `--encode --jsonl --array-length N`. Each physical line must contain
+one complete JSON value; blank lines and multiple values on a line are errors. LF, CRLF,
+an unterminated final record, and one initial UTF-8 BOM are accepted. Empty input is valid
+with a declared count of zero. JSON numbers, duplicate keys, nested layouts, and safe key
+folding follow the ordinary encoder's rules. The actual count and every record are checked,
+including invalid records after the declared count. Memory depends on the largest record,
+not the complete source. Output files retain atomic replacement and `--stats` counts the
+original JSON Lines input incrementally.
+
+```bash
+# A semantic decode/encode pipeline retaining one record at each stage
+toon records.toon --jsonl --expand-paths safe |
+  toon --encode --jsonl --array-length 100000 --key-folding safe -o folded.toon
 ```
 
 Ordinary `--stats` reads and validates the complete input and materializes its value before
@@ -712,6 +731,28 @@ use toon::write_toon_from_json_array;
 let input = br#"[{"id":1},{"id":2}]"#.as_slice();
 let mut output = Vec::new();
 write_toon_from_json_array(2, input, None, &mut output)?;
+assert_eq!(output, b"[2]:\n  - id: 1\n  - id: 2");
+# Ok::<(), toon::error::ToonError>(())
+```
+
+For JSON Lines sources, `json_lines_from_reader(reader)` yields one `Result<JsonValue>` per
+physical line. It rejects blank records, accepts LF/CRLF and an optional final newline, and
+permits a single BOM only at the beginning of the first record. Empty input yields no values.
+The iterator preserves reader errors, releases its source on errors or the first EOF, and
+stops further reads when dropped. Its number and duplicate-key semantics match JSON array input.
+
+`write_toon_from_json_lines(length, reader, options, writer)` connects that reader to the
+same counted-item encoder. It validates options before reading or writing, writes each record
+before requesting the next, checks the declared count and nesting (including the root array),
+and propagates original I/O errors. A late failure may leave a partial TOON prefix; the caller
+owns atomic publication, flushing, and any final newline.
+
+```rust
+use toon::write_toon_from_json_lines;
+
+let records = b"{\"id\":1}\n{\"id\":2}\n".as_slice();
+let mut output = Vec::new();
+write_toon_from_json_lines(2, records, None, &mut output)?;
 assert_eq!(output, b"[2]:\n  - id: 1\n  - id: 2");
 # Ok::<(), toon::error::ToonError>(())
 ```

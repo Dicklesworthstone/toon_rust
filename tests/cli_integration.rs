@@ -1953,3 +1953,173 @@ fn jsonl_rejects_incompatible_modes_before_creating_output() {
         assert!(!path.exists());
     }
 }
+
+#[test]
+fn jsonl_encodes_records_from_stdin_and_files_with_raw_input_statistics() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("records.jsonl");
+    let input = format!(
+        "\u{feff}{{\"id\":1}}\r\n1e{}\n\"two\\nlines\"",
+        "9".repeat(512)
+    );
+    let expected = "[3]:\n  - id: 1\n  - null\n  - \"two\\nlines\"\n";
+    fs::write(&path, &input).unwrap();
+    for stats in [false, true] {
+        for from_file in [false, true] {
+            let mut command = toon_with_stats(stats);
+            command.args(["--encode", "--jsonl", "--array-length", "3"]);
+            if from_file {
+                command.arg(&path);
+            } else {
+                command.write_stdin(input.clone());
+            }
+            let assertion = command.assert().success().stdout(expected);
+            if stats {
+                let tokens = input
+                    .trim_start_matches('\u{feff}')
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .count()
+                    / 4;
+                assertion.stderr(predicate::str::contains(format!(
+                    "Token estimates: ~{tokens} (JSON)"
+                )));
+            }
+        }
+        toon_with_stats(stats)
+            .args(["--encode", "--jsonl", "--array-length", "0"])
+            .write_stdin("")
+            .assert()
+            .success()
+            .stdout("[0]:\n");
+    }
+}
+
+#[test]
+fn jsonl_encode_checks_every_record_and_keeps_same_path_output_atomic() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("records.jsonl");
+    for stats in [false, true] {
+        for (length, input, diagnostic) in [
+            ("2", b"1\n".as_slice(), "Expected"),
+            ("1", b"1\n2\n", "Expected"),
+            ("1", b"1\nfalse trailing\n", "JSON Lines record 2"),
+            ("1", b"1\n\n", "blank records"),
+            ("2", b"1\n\xff\n", "Failed to read file"),
+        ] {
+            fs::write(&path, input).unwrap();
+            toon_with_stats(stats)
+                .args(["--encode", "--jsonl", "--array-length", length])
+                .arg(&path)
+                .arg("-o")
+                .arg(&path)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(diagnostic))
+                .stderr(predicate::str::contains("Token estimates").not())
+                .stderr(predicate::str::contains("Encoded").not());
+            assert_eq!(fs::read(&path).unwrap(), input);
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
+        fs::write(&path, "{\"id\":1}\r\n{\"id\":2}\n").unwrap();
+        toon_with_stats(stats)
+            .args(["--encode", "--jsonl", "--array-length", "2"])
+            .arg(&path)
+            .arg("-o")
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout("");
+        assert_eq!(fs::read(&path).unwrap(), b"[2]:\n  - id: 1\n  - id: 2\n");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn jsonl_encode_composes_with_semantic_decode_and_nested_formatting_options() {
+    let source = "[2]{id,user.name}:\n  1,Ada\n  2,Lin\n";
+    let jsonl = toon()
+        .args(["--jsonl", "--expand-paths", "safe"])
+        .write_stdin(source)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let encoded = toon()
+        .args([
+            "--encode",
+            "--jsonl",
+            "--array-length",
+            "2",
+            "--key-folding",
+            "safe",
+            "--delimiter",
+            "pipe",
+            "--indent",
+            "4",
+        ])
+        .write_stdin(jsonl.clone())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(encoded.starts_with(b"[2|]:\n    - id: 1"));
+    assert!(
+        std::str::from_utf8(&encoded)
+            .unwrap()
+            .contains("user.name: Ada")
+    );
+    toon()
+        .args(["--jsonl", "--expand-paths", "safe", "--indent", "4"])
+        .write_stdin(encoded)
+        .assert()
+        .success()
+        .stdout(jsonl);
+}
+
+#[test]
+fn jsonl_encoding_requires_explicit_mode_and_count_before_output_creation() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("new.toon");
+    for flags in [
+        vec!["--encode", "--jsonl"],
+        vec!["--jsonl", "--array-length", "1"],
+        vec!["--decode", "--jsonl", "--array-length", "1"],
+        vec!["--encode", "--jsonl", "--stream", "--array-length", "1"],
+    ] {
+        toon()
+            .args(flags)
+            .arg("-o")
+            .arg(&path)
+            .write_stdin("false\n")
+            .assert()
+            .failure()
+            .stdout("");
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn jsonl_encoding_keeps_failed_output_in_output_error_context() {
+    for stats in [false, true] {
+        toon_with_stats(stats)
+            .args([
+                "--encode",
+                "--jsonl",
+                "--array-length",
+                "1",
+                "-o",
+                "/dev/full",
+            ])
+            .write_stdin("{\"id\":1}\n")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Failed to write file"))
+            .stderr(predicate::str::contains("Token estimates").not())
+            .stderr(predicate::str::contains("Encoded").not());
+    }
+}

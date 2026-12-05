@@ -441,6 +441,139 @@ pub fn write_toon_from_json_array(
     )
 }
 
+/// Read UTF-8 JSON Lines one record at a time without collecting the document.
+///
+/// Every physical line must contain exactly one JSON value. Blank or whitespace-only
+/// records are errors; an empty input has no records. LF and CRLF are accepted, and the
+/// last record need not end in a newline. One UTF-8 BOM is accepted at the start of the
+/// first record only. JSON strings containing escaped newlines remain single records.
+/// Number normalization and duplicate-key handling match [`encode_json_reader`].
+///
+/// Construction performs no reads. The reader's buffer and the largest record's text and
+/// value bound memory use. A completed record is returned before reading the next line.
+/// The first EOF and all errors release the source and permanently exhaust the iterator.
+/// Dropping the iterator cancels further reading. Drain it to validate every record.
+///
+/// # Errors
+///
+/// Yields original reader errors, invalid UTF-8, or an error identifying the invalid JSON
+/// record. Each record has the ordinary JSON parser's nesting limit; when composing with
+/// a counted TOON encoder, its enclosing root array also counts towards the depth limit.
+pub fn json_lines_from_reader(
+    reader: impl BufRead,
+) -> impl FusedIterator<Item = Result<JsonValue>> {
+    let mut state = Some(JsonLinesReader {
+        reader: Some(reader),
+        text: Vec::new(),
+        record: 0,
+    });
+    std::iter::from_fn(move || {
+        let mut current = state.take()?;
+        match current.next_record() {
+            Ok(Some(value)) => {
+                if current.reader.is_some() {
+                    state = Some(current);
+                }
+                Some(Ok(value))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    })
+    .fuse()
+}
+
+/// Stream a known number of JSON Lines records into a TOON root array.
+///
+/// Uses [`json_lines_from_reader`] and [`crate::write_toon_from_array_items`], retaining
+/// one record at a time. The root uses expanded-list layout, while nested values keep
+/// canonical formatting and optional safe key folding. Each record is completely written
+/// before reading the next. The caller owns buffering, flushing, and any final newline.
+///
+/// # Errors
+///
+/// Invalid options, replacers, and excessive declared counts fail before reading or
+/// writing. Record, count, depth, and original I/O errors stop the conversion immediately.
+/// A late error can leave partial output; stage the destination when atomicity is needed.
+///
+/// ```
+/// use toon::write_toon_from_json_lines;
+///
+/// let mut output = Vec::new();
+/// write_toon_from_json_lines(2, b"{\"id\":1}\n{\"id\":2}\n".as_slice(), None, &mut output)?;
+/// assert_eq!(output, b"[2]:\n  - id: 1\n  - id: 2");
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn write_toon_from_json_lines(
+    length: usize,
+    reader: impl BufRead,
+    options: Option<EncodeOptions>,
+    writer: &mut (impl Write + ?Sized),
+) -> Result<()> {
+    crate::write_toon_from_array_items(length, json_lines_from_reader(reader), options, writer)
+}
+
+struct JsonLinesReader<R> {
+    reader: Option<R>,
+    text: Vec<u8>,
+    record: usize,
+}
+
+impl<R: BufRead> JsonLinesReader<R> {
+    fn next_record(&mut self) -> Result<Option<JsonValue>> {
+        self.text.clear();
+        // Observe EOF at the byte boundary so a final unterminated record releases its
+        // source before being returned, and a non-fused source is never polled again.
+        while let Some(reader) = self.reader.as_mut() {
+            let available = match reader.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(json_lines_read_error(error)),
+            };
+            if available.is_empty() {
+                self.reader = None;
+                break;
+            }
+            let newline = available.iter().position(|&byte| byte == b'\n');
+            let count = newline.map_or(available.len(), |index| index + 1);
+            self.text.extend_from_slice(&available[..count]);
+            reader.consume(count);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if self.text.is_empty() {
+            return Ok(None);
+        }
+        let bytes = if self.record == 0 {
+            self.text
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(&self.text)
+        } else {
+            &self.text
+        };
+        self.record = self.record.saturating_add(1);
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            json_lines_read_error(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+        let syntax = |message: &dyn std::fmt::Display| {
+            ToonError::json(format!(
+                "Failed to parse JSON Lines record {}: {message}",
+                self.record
+            ))
+        };
+        if bytes.iter().all(|&byte| json_whitespace(byte)) {
+            return Err(syntax(&"blank records are not allowed"));
+        }
+        let value = parse_json_str(text).map_err(|error| syntax(&error))?;
+        Ok(Some(JsonValue::from(value)))
+    }
+}
+
+fn json_lines_read_error(error: io::Error) -> ToonError {
+    ToonError::io("Failed to read JSON Lines input", None, error)
+}
+
 struct JsonArrayReader<R> {
     reader: FirstEofReader<R>,
     text: Vec<u8>,
@@ -980,6 +1113,338 @@ mod tests {
 mod array_reader_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn json_lines_preserve_record_semantics_across_short_reads() {
+        let input = concat!(
+            "\u{feff}",
+            r#"{"same":1,"same":2,"text":"é 😀\nquoted: \"","1e400":"literal"}"#,
+            "\r\n1e400\n-1e400\r\n0.3333333333333333333333\n",
+            "[true,null,{\"items\":[]}]\nfalse",
+        );
+        let expected = vec![
+            JsonValue::from(serde_json::json!({
+                "same": 2, "text": "é 😀\nquoted: \"", "1e400": "literal"
+            })),
+            JsonValue::from(crate::JsonPrimitive::Null),
+            JsonValue::from(crate::JsonPrimitive::Null),
+            JsonValue::from(1.0 / 3.0),
+            JsonValue::from(serde_json::json!([true, null, {"items": []}])),
+            JsonValue::from(false),
+        ];
+        for chunk in [1, 2, 3, 7, 64, 4096] {
+            let state = ReadState::default();
+            let mut reader = ObservedReader::new(input.as_bytes(), &state, chunk);
+            reader.interrupts = true;
+            let actual = json_lines_from_reader(reader)
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(actual, expected, "chunk size {chunk}");
+            assert!(state.ended.get());
+            assert!(state.dropped.get());
+            assert_eq!(state.consumed.get(), input.len());
+        }
+        let long_number = format!("1{}e-5000\n", "0".repeat(5000));
+        assert_eq!(
+            json_lines_from_reader(long_number.as_bytes())
+                .collect::<Result<Vec<_>>>()
+                .unwrap(),
+            [JsonValue::from(1.0)]
+        );
+    }
+
+    #[test]
+    fn json_lines_are_lazy_fused_and_release_input_at_first_eof_or_cancellation() {
+        let input = b"true\nfalse";
+        let state = ReadState::default();
+        let mut items = json_lines_from_reader(ObservedReader::new(input, &state, 1));
+        assert_eq!(state.fills.get(), 0);
+        assert_eq!(items.next().unwrap().unwrap(), JsonValue::from(true));
+        assert_eq!(state.consumed.get(), b"true\n".len());
+        assert!(!state.dropped.get());
+        assert_eq!(items.next().unwrap().unwrap(), JsonValue::from(false));
+        assert!(state.ended.get());
+        assert!(state.dropped.get());
+        let calls = state.fills.get();
+        for _ in 0..3 {
+            assert!(items.next().is_none());
+        }
+        assert_eq!(state.fills.get(), calls);
+
+        let state = ReadState::default();
+        let mut items = json_lines_from_reader(ObservedReader::new(input, &state, 64));
+        assert!(items.next().unwrap().is_ok());
+        drop(items);
+        assert!(state.dropped.get());
+        assert_eq!(state.consumed.get(), b"true\n".len());
+
+        let state = ReadState::default();
+        let mut empty = json_lines_from_reader(ObservedReader::new(b"", &state, 1));
+        assert!(empty.next().is_none());
+        assert!(state.dropped.get());
+        assert!(empty.next().is_none());
+    }
+
+    #[test]
+    fn json_lines_reject_blank_malformed_and_non_utf8_records_without_reading_ahead() {
+        for (record, utf8_error) in [
+            (b"\n".as_slice(), false),
+            (b" \t\r\n", false),
+            (b"{} []\n", false),
+            (b"{\n", false),
+            (b"[1e400,]\n", false),
+            (b"\"bad\\x\"\n", false),
+            (b"\"bare\n", false),
+            (b"\xef\xbb\xbftrue\n", false),
+            (b"\xff\n", true),
+        ] {
+            let input = [b"true\n".as_slice(), record, b"false\n"].concat();
+            let state = ReadState::default();
+            let mut items = json_lines_from_reader(ObservedReader::new(&input, &state, 4096));
+            assert_eq!(items.next().unwrap().unwrap(), JsonValue::from(true));
+            let error = items.next().unwrap().unwrap_err();
+            if utf8_error {
+                let ToonError::Io { source, .. } = error else {
+                    panic!("UTF-8 error lost its input context: {error}");
+                };
+                assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+            } else {
+                assert!(error.to_string().contains("JSON Lines record 2"));
+            }
+            assert_eq!(state.consumed.get(), b"true\n".len() + record.len());
+            assert!(state.dropped.get());
+            let calls = state.fills.get();
+            assert!(items.next().is_none());
+            assert_eq!(state.fills.get(), calls);
+        }
+        for input in [
+            b"\xef".as_slice(),
+            b"\xef\xbb",
+            b"\xef\xbb\xbf\xef\xbb\xbf1",
+        ] {
+            assert!(json_lines_from_reader(input).next().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn json_lines_preserve_original_reader_failures_before_and_after_records() {
+        let input = b"\xef\xbb\xbf{\"id\":1}\r\nfalse\n";
+        for fail_after in 0..=input.len() {
+            let state = ReadState::default();
+            let mut reader = ObservedReader::new(input, &state, 3);
+            reader.fail_after = Some(fail_after);
+            let mut items = json_lines_from_reader(reader);
+            let error = loop {
+                match items.next() {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => break error,
+                    None => panic!("lost failure at byte {fail_after}"),
+                }
+            };
+            let ToonError::Io {
+                operation, source, ..
+            } = error
+            else {
+                panic!("input error replaced at byte {fail_after}: {error}");
+            };
+            assert_eq!(operation, "Failed to read JSON Lines input");
+            assert_eq!(
+                source.get_ref().unwrap().downcast_ref::<IoFailure>(),
+                Some(&IoFailure::Input)
+            );
+            assert!(state.dropped.get());
+            assert!(items.next().is_none());
+        }
+    }
+
+    #[test]
+    fn json_lines_writer_validates_counts_and_stops_at_output_failure() {
+        for (length, input, expected_prefix) in [
+            (1, "", "[1]:"),
+            (0, "1\n", "[0]:"),
+            (1, "1\n2\n", "[1]:\n  - 1"),
+            (1, "1\nfalse trailing\n", "[1]:\n  - 1"),
+            (1, "1\n\n", "[1]:\n  - 1"),
+        ] {
+            let mut output = Vec::new();
+            assert!(
+                write_toon_from_json_lines(length, input.as_bytes(), None, &mut output).is_err()
+            );
+            assert_eq!(output, expected_prefix.as_bytes());
+        }
+        for allowance in [0, 7] {
+            let state = ReadState::default();
+            let reader = ObservedReader::new(b"{\"id\":1}\n{\"id\":2}\n", &state, 1);
+            let mut writer = FailingWriter {
+                allowance,
+                written: 0,
+            };
+            let error = write_toon_from_json_lines(2, reader, None, &mut writer).unwrap_err();
+            let ToonError::Io { source, .. } = error else {
+                panic!("writer error replaced: {error}");
+            };
+            assert_eq!(
+                source.get_ref().unwrap().downcast_ref::<IoFailure>(),
+                Some(&IoFailure::Output)
+            );
+            assert!(state.dropped.get());
+            assert_eq!(
+                state.consumed.get(),
+                if allowance == 0 {
+                    0
+                } else {
+                    b"{\"id\":1}\n".len()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn json_lines_writer_rejects_configuration_before_reading_or_writing() {
+        for (length, options) in [
+            (
+                1,
+                EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                EncodeOptions {
+                    replacer: Some(std::sync::Arc::new(|_, _, _| panic!("replacer called"))),
+                    ..Default::default()
+                },
+            ),
+            (
+                crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH + 1,
+                EncodeOptions::default(),
+            ),
+        ] {
+            let state = ReadState::default();
+            let reader = ObservedReader::new(b"false\n", &state, 1);
+            let mut output = Vec::new();
+            assert!(
+                write_toon_from_json_lines(length, reader, Some(options), &mut output).is_err()
+            );
+            assert_eq!(state.fills.get(), 0);
+            assert!(state.dropped.get());
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn json_lines_writer_shares_nested_layout_folding_and_depth_validation() {
+        let input = concat!(
+            r#"{"config":{"enabled":true},"items":[{"a":1,"b":"x"},{"a":2,"b":"y"}]}"#,
+            "\n[\"|\",\",\",\"\\t\"]\nfalse\n",
+        );
+        let expected = JsonValue::Array(
+            json_lines_from_reader(input.as_bytes())
+                .collect::<Result<Vec<_>>>()
+                .unwrap(),
+        );
+        for delimiter in [',', '|', '\t'] {
+            let options = Some(EncodeOptions {
+                delimiter: Some(delimiter),
+                indent: Some(4),
+                key_folding: Some(crate::options::KeyFoldingMode::Safe),
+                ..Default::default()
+            });
+            let mut output = Vec::new();
+            write_toon_from_json_lines(3, input.as_bytes(), options, &mut output).unwrap();
+            let decoded = crate::try_decode_from_reader(
+                output.as_slice(),
+                Some(crate::DecodeOptions {
+                    indent: Some(4),
+                    expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert_eq!(decoded, expected);
+        }
+        for depth in [126, 127] {
+            let input = format!("{}0{}\n", "[".repeat(depth), "]".repeat(depth));
+            let mut output = Vec::new();
+            let result = write_toon_from_json_lines(1, input.as_bytes(), None, &mut output);
+            if depth == 126 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("Nesting depth"));
+                assert_eq!(output, b"[1]:");
+            }
+        }
+    }
+
+    #[test]
+    fn json_lines_writer_emits_generated_records_before_requesting_the_next() {
+        struct Records<'a> {
+            next: usize,
+            total: usize,
+            chunk: std::io::Cursor<Vec<u8>>,
+            written: &'a Cell<usize>,
+            required: usize,
+        }
+        impl Read for Records<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if output.is_empty() {
+                    return Ok(0);
+                }
+                let count = self.chunk.read(output)?;
+                if count > 0 {
+                    return Ok(count);
+                }
+                assert_eq!(self.written.get(), self.required, "record read ahead");
+                if self.next == self.total {
+                    return Ok(0);
+                }
+                self.chunk =
+                    std::io::Cursor::new(format!("{{\"id\":{}}}\n", self.next).into_bytes());
+                self.required += format!("\n  - id: {}", self.next).len();
+                self.next += 1;
+                self.chunk.read(output)
+            }
+        }
+        struct Counter<'a>(&'a Cell<usize>);
+        impl Write for Counter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.set(self.0.get() + bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let total = 10_000;
+        let written = Cell::new(0);
+        let records = Records {
+            next: 0,
+            total,
+            chunk: std::io::Cursor::new(Vec::new()),
+            written: &written,
+            required: format!("[{total}]:").len(),
+        };
+        write_toon_from_json_lines(
+            total,
+            BufReader::with_capacity(64, records),
+            None,
+            &mut Counter(&written),
+        )
+        .unwrap();
+        let expected = format!("[{total}]:").len()
+            + (0..total)
+                .map(|id| format!("\n  - id: {id}").len())
+                .sum::<usize>();
+        assert_eq!(written.get(), expected);
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum IoFailure {
