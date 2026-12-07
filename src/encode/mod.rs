@@ -11,8 +11,8 @@ pub mod async_encode;
 
 #[cfg(feature = "async-stream")]
 pub use async_encode::{
-    AsyncEncodeEventStream, AsyncEncodeRowStream, AsyncEncodeStream, encode_async,
-    encode_events_async, encode_lines_async,
+    AsyncEncodeEventStream, AsyncEncodeObjectRowStream, AsyncEncodeRowStream, AsyncEncodeStream,
+    encode_async, encode_events_async, encode_lines_async,
 };
 
 use crate::encode::normalize::{discard_value, try_normalize_json_value};
@@ -996,45 +996,9 @@ impl ObjectRowSchema {
         mut input: ObjectRowInput,
         row: usize,
     ) -> Result<Vec<crate::JsonPrimitive>> {
-        use crate::error::ToonError;
-
-        let Some(JsonValue::Object(entries)) = &input.0 else {
-            return Err(ToonError::message(format!(
-                "Object row {row} must be an object"
-            )));
-        };
-        self.order.clear();
-        for (key, value) in entries {
-            let Some(field) = self.fields.get_mut(key) else {
-                return Err(ToonError::message(format!(
-                    "Object row {row} contains unexpected field {key:?}"
-                )));
-            };
-            if field.seen_in == row {
-                return Err(ToonError::message(format!(
-                    "Object row {row} contains duplicate field {key:?}"
-                )));
-            }
-            if !matches!(value, JsonValue::Primitive(_)) {
-                return Err(ToonError::message(format!(
-                    "Object row {row} field {key:?} must contain a primitive value"
-                )));
-            }
-            field.seen_in = row;
-            self.order.push(field.column);
-        }
-        if self.order.len() != self.fields.len() {
-            // Select the first missing schema column deterministically, independent of
-            // HashMap iteration order. This scan is needed only for an invalid record.
-            let (key, _) = self
-                .fields
-                .iter()
-                .filter(|(_, field)| field.seen_in != row)
-                .min_by_key(|(_, field)| field.column)
-                .expect("incomplete object row has a missing schema field");
-            return Err(ToonError::message(format!(
-                "Object row {row} is missing field {key:?}"
-            )));
+        {
+            let mut checks = ObjectRowChecks::new(self, &input, row)?;
+            while !checks.step()? {}
         }
 
         // No unchecked subtree is removed from the guard until the entire row has been
@@ -1050,6 +1014,110 @@ impl ObjectRowSchema {
             values[column] = value;
         }
         Ok(values)
+    }
+}
+
+enum ObjectRowCheckState<'a> {
+    Fields {
+        entries: std::slice::Iter<'a, (String, JsonValue)>,
+        fields: &'a mut std::collections::HashMap<String, ObjectRowField>,
+        order: &'a mut Vec<usize>,
+    },
+    Missing {
+        fields: std::collections::hash_map::Iter<'a, String, ObjectRowField>,
+        first: Option<(&'a str, usize)>,
+    },
+    Done,
+}
+
+/// Validate one field per step without moving any unchecked value out of its guard.
+/// Both drivers share key validation, error precedence, and deterministic missing fields.
+struct ObjectRowChecks<'a> {
+    state: ObjectRowCheckState<'a>,
+    row: usize,
+}
+
+impl<'a> ObjectRowChecks<'a> {
+    fn new(schema: &'a mut ObjectRowSchema, input: &'a ObjectRowInput, row: usize) -> Result<Self> {
+        let Some(JsonValue::Object(entries)) = &input.0 else {
+            return Err(crate::error::ToonError::message(format!(
+                "Object row {row} must be an object"
+            )));
+        };
+        schema.order.clear();
+        Ok(Self {
+            state: ObjectRowCheckState::Fields {
+                entries: entries.iter(),
+                fields: &mut schema.fields,
+                order: &mut schema.order,
+            },
+            row,
+        })
+    }
+
+    fn step(&mut self) -> Result<bool> {
+        use crate::error::ToonError;
+
+        let row = self.row;
+        match std::mem::replace(&mut self.state, ObjectRowCheckState::Done) {
+            ObjectRowCheckState::Fields {
+                mut entries,
+                fields,
+                order,
+            } => {
+                if let Some((key, value)) = entries.next() {
+                    let Some(field) = fields.get_mut(key) else {
+                        return Err(ToonError::message(format!(
+                            "Object row {row} contains unexpected field {key:?}"
+                        )));
+                    };
+                    if field.seen_in == row {
+                        return Err(ToonError::message(format!(
+                            "Object row {row} contains duplicate field {key:?}"
+                        )));
+                    }
+                    if !matches!(value, JsonValue::Primitive(_)) {
+                        return Err(ToonError::message(format!(
+                            "Object row {row} field {key:?} must contain a primitive value"
+                        )));
+                    }
+                    field.seen_in = row;
+                    order.push(field.column);
+                    self.state = ObjectRowCheckState::Fields {
+                        entries,
+                        fields,
+                        order,
+                    };
+                    return Ok(false);
+                }
+                if order.len() == fields.len() {
+                    return Ok(true);
+                }
+                self.state = ObjectRowCheckState::Missing {
+                    fields: fields.iter(),
+                    first: None,
+                };
+                Ok(false)
+            }
+            ObjectRowCheckState::Missing {
+                mut fields,
+                mut first,
+            } => {
+                if let Some((key, field)) = fields.next() {
+                    if field.seen_in != row && first.is_none_or(|(_, column)| field.column < column)
+                    {
+                        first = Some((key.as_str(), field.column));
+                    }
+                    self.state = ObjectRowCheckState::Missing { fields, first };
+                    return Ok(false);
+                }
+                let (key, _) = first.expect("incomplete object row has a missing schema field");
+                Err(ToonError::message(format!(
+                    "Object row {row} is missing field {key:?}"
+                )))
+            }
+            ObjectRowCheckState::Done => Ok(true),
+        }
     }
 }
 

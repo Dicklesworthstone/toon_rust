@@ -1059,6 +1059,17 @@ source errors appear once, then the stream stays exhausted and releases its sour
 Dropping it also releases the source without further polling. Each item is one complete
 line without a newline; source polling and formatting one row remain synchronous.
 
+For object records, `toon::encode::AsyncEncodeObjectRowStream::try_new(fields, count,
+records, options)` accepts a fallible asynchronous source of values convertible into
+`JsonValue`. Each object must contain exactly the declared primitive fields; input field
+order may vary, and output follows the schema. Missing, extra, duplicate, or nested fields
+fail before any part of that row is emitted. The header is available before the first
+source poll. Field validation, missing-field scans, cell ordering, line formatting, and
+disposal of rejected records share a cooperative work budget, including across small
+records. Obtained unchecked records remain guarded during suspension and cancellation.
+Individual keys, scalars, conversions, allocations, and cancellation teardown still run
+to completion. Drain the stream to validate the final count and late source errors.
+
 For asynchronous sources of nested or heterogeneous records, use
 `toon::encode::async_encode::AsyncEncodeArrayItemStream`. Supply the declared item count
 and a fallible `Stream` whose successful values convert into `JsonValue`. The first line
@@ -1142,6 +1153,40 @@ declared count and trailing input: a late error cannot retract earlier records. 
 appear once; errors, EOF, and cancellation release the source and stop further polling.
 Individual source polls, headers, cells, allocations, and cancellation teardown still run
 synchronously.
+
+Use `AsyncDecodeArrayStream::try_at_path(lines, "/payload/rows", options)` to select
+records inside a wrapped TOON document without retaining the surrounding document.
+The pointer is validated and owned at construction. Selection follows literal source
+keys and canonical array indexes; safe path expansion runs after selection and accounts
+for the original enclosing depth. Repeated referenced members or ancestors are rejected
+as ambiguous. Skipped prefixes and tails yield cooperatively and are fully validated
+when the stream is drained.
+
+Selected object records can feed the schema encoder directly:
+
+```rust
+use asupersync::stream::{Stream, StreamExt};
+use toon::decode::AsyncDecodeArrayStream;
+use toon::encode::AsyncEncodeObjectRowStream;
+use toon::error::Result;
+
+async fn extract_table(lines: impl Stream<Item = Result<String>>, count: usize) -> Result<()> {
+    let records = AsyncDecodeArrayStream::try_at_path(lines, "/payload/rows", None)?;
+    let mut table = AsyncEncodeObjectRowStream::try_new(&["id", "name"], count, records, None)?;
+    while let Some(line) = table.next().await {
+        println!("{}", line?);
+    }
+    Ok(())
+}
+```
+
+For raw selected-array events, use
+`toon::decode::AsyncDecodeArrayEventStream::try_new(lines, path, options)`. It preserves
+source-order duplicate fields and each key's quotation metadata, and leaves dotted keys
+literal. It emits the selected array's opening and closing events, then continues checking
+the document tail. Drain it even after the closing event to detect malformed suffixes or
+duplicate referenced ancestors. Both selected adapters support sources without `Unpin`,
+preserve original source errors, and stop polling after an error, EOF, or cancellation.
 
 `toon::decode::try_decode_from_async_lines(lines, options).await` builds a complete
 `JsonValue` directly from the same asynchronous source, including duplicate-object merging

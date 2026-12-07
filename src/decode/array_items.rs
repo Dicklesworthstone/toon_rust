@@ -42,7 +42,7 @@ impl ArrayItemBuilder {
         Self::with_ancestors(options, 1)
     }
 
-    fn with_ancestors(options: &ResolvedDecodeOptions, array_ancestors: usize) -> Self {
+    pub(super) fn with_ancestors(options: &ResolvedDecodeOptions, array_ancestors: usize) -> Self {
         Self {
             builder: NodeBuilder::with_options(options),
             work: ItemWork::Idle,
@@ -355,7 +355,7 @@ enum SelectionFrame {
     },
 }
 
-struct ArraySelection {
+pub(super) struct ArraySelection {
     path: ArrayPath,
     frames: Vec<SelectionFrame>,
     selected_depth: Option<usize>,
@@ -363,7 +363,16 @@ struct ArraySelection {
 }
 
 impl ArraySelection {
-    fn accept(&mut self, event: &JsonStreamEvent) -> Result<bool> {
+    pub(super) const fn new(path: ArrayPath) -> Self {
+        Self {
+            path,
+            frames: Vec::new(),
+            selected_depth: None,
+            found: false,
+        }
+    }
+
+    pub(super) fn accept(&mut self, event: &JsonStreamEvent) -> Result<bool> {
         let forward = self.selected_depth.is_some();
         match event {
             JsonStreamEvent::Key { key, .. } => self.key(key)?,
@@ -482,7 +491,7 @@ impl ArraySelection {
         Ok(())
     }
 
-    fn finish(&self) -> Result<()> {
+    pub(super) fn finish(&self) -> Result<()> {
         if !self.found {
             return Err(ToonError::message(format!(
                 "Array path {:?} was not found in the TOON document",
@@ -497,12 +506,7 @@ fn selected_array_events(
     events: impl Iterator<Item = Result<JsonStreamEvent>>,
     path: ArrayPath,
 ) -> impl FusedIterator<Item = Result<JsonStreamEvent>> {
-    let selection = ArraySelection {
-        path,
-        frames: Vec::new(),
-        selected_depth: None,
-        found: false,
-    };
+    let selection = ArraySelection::new(path);
     let mut state = Some((events, selection));
     std::iter::from_fn(move || {
         let (mut events, mut selection) = state.take()?;

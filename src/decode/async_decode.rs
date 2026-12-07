@@ -23,12 +23,13 @@
 //! ```
 
 use crate::JsonStreamEvent;
-use crate::decode::array_items::{ArrayItemBuilder, ArrayItemStep};
+use crate::decode::array_items::{ArrayItemBuilder, ArrayItemStep, ArraySelection};
 use crate::decode::decoders::{
     DecodeAdvance, DecodeStep, DecodeStream, IncrementalDecoder, ResultLines,
 };
 use crate::error::Result;
 use crate::options::{DecodeOptions, DecodeStreamOptions, resolve_decode_options};
+use crate::shared::array_path::ArrayPath;
 use asupersync::stream::{Stream, StreamExt};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -212,7 +213,136 @@ impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeLineStream<S> {
     }
 }
 
-/// Decode a root TOON array into owned elements from a fallible asynchronous line source.
+/// Stream a selected TOON array from a fallible asynchronous line source.
+///
+/// The JSON Pointer follows the exact-key and contextual-index rules of
+/// [`super::decode_array_stream_at_path_from_lines`]. Construction validates and owns the
+/// pointer without polling the source. Sources need not implement [`Unpin`]. Only the
+/// pointer, current input line, pending events, and open-container state are retained.
+///
+/// Events preserve source-order members, repeated field names, and key quotation metadata
+/// within the selected array. Dotted paths remain literal; use
+/// [`AsyncDecodeArrayStream::try_at_path`] for duplicate resolution and safe path expansion.
+/// Repeated referenced members and ancestors are ambiguous and rejected in both strict
+/// modes. The selected closing event does not end validation: drain the stream to check
+/// skipped values and the full document tail.
+///
+/// Source readiness is forwarded through the caller's task context. Parsing, event
+/// delivery, and selection yield between bounded batches, including while skipping a long
+/// prefix or tail. Individual source polls, headers, cells, and keys run to completion.
+/// Selection, source, and decoding errors are yielded once with original source payloads
+/// preserved, then the source is released and the stream stays exhausted. Dropping the
+/// stream stops further input polling immediately.
+///
+/// ```
+/// use asupersync::stream::{Stream, StreamExt};
+/// use toon::decode::AsyncDecodeArrayEventStream;
+/// use toon::error::Result;
+/// use toon::JsonStreamEvent;
+///
+/// async fn consume<S: Stream<Item = Result<String>>>(lines: S) -> Result<usize> {
+///     let mut events = AsyncDecodeArrayEventStream::try_new(lines, "/payload/rows", None)?;
+///     let mut values = 0;
+///     while let Some(event) = events.next().await {
+///         if matches!(event?, JsonStreamEvent::Primitive { .. }) {
+///             values += 1;
+///         }
+///     }
+///     Ok(values)
+/// }
+/// ```
+pub struct AsyncDecodeArrayEventStream<S: Stream<Item = Result<String>>> {
+    state: Option<(AsyncDecodeLineStream<S>, ArraySelection)>,
+    steps: usize,
+}
+
+impl<S: Stream<Item = Result<String>>> AsyncDecodeArrayEventStream<S> {
+    /// Validate the pointer, then pin the source without requesting input.
+    ///
+    /// An empty pointer selects the root array. Escape `~` and `/` in object keys as
+    /// `~0` and `~1`; array indexes must be canonical decimal integers.
+    ///
+    /// # Errors
+    ///
+    /// Invalid pointer syntax or excessive pointer depth fails before polling the source.
+    /// Missing paths, non-array targets, and input errors are reported while streaming.
+    pub fn try_new(lines: S, path: &str, options: Option<DecodeStreamOptions>) -> Result<Self> {
+        let path = ArrayPath::parse(path)?;
+        Ok(Self::with_path(lines, path, options))
+    }
+
+    fn with_path(lines: S, path: ArrayPath, options: Option<DecodeStreamOptions>) -> Self {
+        Self {
+            state: Some((
+                AsyncDecodeLineStream::new(lines, options),
+                ArraySelection::new(path),
+            )),
+            steps: 0,
+        }
+    }
+}
+
+impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeArrayEventStream<S> {
+    type Item = Result<JsonStreamEvent>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            let Some((events, selection)) = this.state.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if this.steps == STEPS_PER_YIELD {
+                this.steps = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.steps += 1;
+            match Pin::new(events).poll_next(cx) {
+                Poll::Pending => {
+                    this.steps = 0;
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(Ok(event))) => match selection.accept(&event) {
+                    Ok(true) => return Poll::Ready(Some(Ok(event))),
+                    Ok(false) => {}
+                    Err(error) => {
+                        this.state = None;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                },
+                Poll::Ready(Some(Err(error))) => {
+                    this.state = None;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Ready(None) => {
+                    let (_, selection) = this.state.take().expect("active array selector");
+                    return Poll::Ready(selection.finish().err().map(Err));
+                }
+            }
+        }
+    }
+}
+
+enum ArrayEventSource<S: Stream<Item = Result<String>>> {
+    Root(AsyncDecodeLineStream<S>),
+    Selected(AsyncDecodeArrayEventStream<S>),
+}
+
+impl<S: Stream<Item = Result<String>>> Stream for ArrayEventSource<S> {
+    type Item = Result<JsonStreamEvent>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            Self::Root(events) => Pin::new(events).poll_next(cx),
+            Self::Selected(events) => Pin::new(events).poll_next(cx),
+        }
+    }
+}
+
+/// Decode a TOON array into owned elements from a fallible asynchronous line source.
+///
+/// [`Self::new`] selects the root array. [`Self::try_at_path`] selects a nested array by
+/// JSON Pointer without retaining the surrounding document.
 ///
 /// Each item has the same duplicate-key resolution and optional safe path expansion as a
 /// full decode. Inline, tabular and mixed list arrays are supported. Only the current input
@@ -246,7 +376,7 @@ impl<S: Stream<Item = Result<String>>> Stream for AsyncDecodeLineStream<S> {
 /// }
 /// ```
 pub struct AsyncDecodeArrayStream<S: Stream<Item = Result<String>>> {
-    state: Option<(AsyncDecodeLineStream<S>, ArrayItemBuilder)>,
+    state: Option<(ArrayEventSource<S>, ArrayItemBuilder)>,
     steps: usize,
 }
 
@@ -263,9 +393,63 @@ impl<S: Stream<Item = Result<String>>> AsyncDecodeArrayStream<S> {
             }),
         );
         Self {
-            state: Some((events, ArrayItemBuilder::new(&options))),
+            state: Some((
+                ArrayEventSource::Root(events),
+                ArrayItemBuilder::new(&options),
+            )),
             steps: 0,
         }
+    }
+
+    /// Decode a selected array with ordinary per-record resolution and path expansion.
+    ///
+    /// Selection follows [`AsyncDecodeArrayEventStream`], including exact raw keys,
+    /// contextual array indexes, duplicate referenced-member rejection, and full-input
+    /// validation. Safe path expansion counts the array's original enclosing containers.
+    /// Parsing and resolving the current item finish before requesting another event;
+    /// nested list records may require one structural lookahead line.
+    ///
+    /// The pointer is checked and owned without polling the source. All work uses the
+    /// same cooperative materializer as [`Self::new`], and sources may be `!Unpin`.
+    ///
+    /// # Errors
+    ///
+    /// Invalid pointer syntax or excessive pointer depth fails at construction. Missing
+    /// paths, non-array targets, ambiguous referenced members, source/decoding errors, and
+    /// record expansion errors are yielded once, then the stream releases its source and
+    /// remains exhausted. Drain it to validate skipped values and the full document tail.
+    ///
+    /// ```
+    /// use asupersync::stream::{Stream, StreamExt};
+    /// use toon::decode::AsyncDecodeArrayStream;
+    /// use toon::error::Result;
+    ///
+    /// async fn count_rows<S: Stream<Item = Result<String>>>(lines: S) -> Result<usize> {
+    ///     let mut rows = AsyncDecodeArrayStream::try_at_path(lines, "/payload/rows", None)?;
+    ///     let mut count = 0;
+    ///     while let Some(row) = rows.next().await {
+    ///         let _value = row?;
+    ///         count += 1;
+    ///     }
+    ///     Ok(count)
+    /// }
+    /// ```
+    pub fn try_at_path(lines: S, path: &str, options: Option<DecodeOptions>) -> Result<Self> {
+        let path = ArrayPath::parse(path)?;
+        let options = resolve_decode_options(options);
+        let builder = ArrayItemBuilder::with_ancestors(&options, path.len() + 1);
+        let events = AsyncDecodeArrayEventStream::with_path(
+            lines,
+            path,
+            Some(DecodeStreamOptions {
+                indent: Some(options.indent),
+                strict: Some(options.strict),
+            }),
+        );
+        Ok(Self {
+            state: Some((ArrayEventSource::Selected(events), builder)),
+            steps: 0,
+        })
     }
 }
 
@@ -1008,6 +1192,521 @@ mod tests {
             assert!(probe.dropped.get());
             assert_eq!(probe.advances.get(), 2);
         }
+    }
+
+    #[test]
+    fn selected_async_events_preserve_raw_order_and_quoted_repeated_keys() {
+        let input = "skip: ignored\npayload:\n  rows[2]:\n    - a.b: 1\n      \"a.b\": 2\n      a.b: 3\n    - [2]: true,null\nafter: valid";
+        for strict in [false, true] {
+            let options = Some(DecodeStreamOptions {
+                strict: Some(strict),
+                ..Default::default()
+            });
+            let expected = crate::decode_array_stream_at_path_from_lines(
+                input.lines().map(|line| Ok(line.to_owned())),
+                "/payload/rows",
+                options.clone(),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+            for defer in [false, true] {
+                let (source, probe) =
+                    TestLineSource::new(input.lines().map(|line| Ok(line.into())), defer);
+                let path = String::from("/payload/rows");
+                let stream =
+                    AsyncDecodeArrayEventStream::try_new(source, &path, options.clone()).unwrap();
+                drop(path);
+                assert_eq!(probe.polls.get(), 0);
+                let actual = collect_stream(stream).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(probe.drops.get(), 1);
+                let mut output = Vec::new();
+                crate::write_json_from_events(actual.into_iter().map(Ok), 0, &mut output).unwrap();
+                assert_eq!(output, br#"[{"a.b":1,"a.b":2,"a.b":3},[true,null]]"#);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_async_records_match_sync_for_paths_layouts_and_resolution() {
+        use crate::options::ExpandPathsMode;
+
+        for (input, path) in [
+            ("[3\t]: \t1\t", ""),
+            (
+                "before: true\npayload:\n  rows[0]:\nafter: valid",
+                "/payload/rows",
+            ),
+            (
+                "payload:\n  rows[2]{id,user.name}:\n    1,Ada\n    2,Lin",
+                "/payload/rows",
+            ),
+            (
+                "\"a/b\":\n  \"~\":\n    \"\":\n      \"01\"[2]: 1,2",
+                "/a~1b/~0//01",
+            ),
+            (
+                "groups[2]:\n  - rows[1]: false\n  - rows[2]: true,null",
+                "/groups/1/rows",
+            ),
+            (
+                "payload.rows[1]: 1\npayload:\n  rows[1]: 2",
+                "/payload.rows",
+            ),
+            (
+                "rows[2]:\n  - x: 1\n    x: 2\n  - a:\n      x: 1\n    a:\n      y: 2",
+                "/rows",
+            ),
+            ("rows[1]:\n  - a.b: 1\n    \"a.b\": 2\n    a.c: 3", "/rows"),
+        ] {
+            for strict in [false, true] {
+                for expand_paths in [ExpandPathsMode::Off, ExpandPathsMode::Safe] {
+                    let options = Some(DecodeOptions {
+                        strict: Some(strict),
+                        expand_paths: Some(expand_paths),
+                        ..Default::default()
+                    });
+                    let expected = crate::decode_array_items_at_path_from_lines(
+                        input.lines().map(|line| Ok(line.to_owned())),
+                        path,
+                        options.clone(),
+                    )
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .map_err(|error| error.to_string());
+                    for defer in [false, true] {
+                        let (source, probe) =
+                            TestLineSource::new(input.lines().map(|line| Ok(line.into())), defer);
+                        let owned_path = path.to_owned();
+                        let mut stream = AsyncDecodeArrayStream::try_at_path(
+                            source,
+                            &owned_path,
+                            options.clone(),
+                        )
+                        .unwrap();
+                        drop(owned_path);
+                        assert_eq!(probe.polls.get(), 0);
+                        let actual = run(async {
+                            let mut rows = Vec::new();
+                            while let Some(row) = stream.next().await {
+                                rows.push(row?);
+                            }
+                            Ok(rows)
+                        })
+                        .map_err(|error: crate::error::ToonError| error.to_string());
+                        assert_eq!(actual, expected, "{input:?}, {strict}, {expand_paths:?}");
+                        assert_eq!(probe.drops.get(), 1);
+                        let polls = probe.polls.get();
+                        assert!(run(stream.next()).is_none());
+                        assert!(run(stream.next()).is_none());
+                        assert_eq!(probe.polls.get(), polls);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_async_constructors_validate_before_polling_and_forward_readiness() {
+        for path in ["rows", "/~", "/~2", &"/a".repeat(127)] {
+            let (source, probe) = TestLineSource::new(std::iter::empty(), true);
+            assert!(AsyncDecodeArrayEventStream::try_new(source, path, None).is_err());
+            assert_eq!(probe.polls.get(), 0);
+            assert_eq!(probe.drops.get(), 1);
+            let (source, probe) = TestLineSource::new(std::iter::empty(), true);
+            assert!(AsyncDecodeArrayStream::try_at_path(source, path, None).is_err());
+            assert_eq!(probe.polls.get(), 0);
+            assert_eq!(probe.drops.get(), 1);
+        }
+        for poll in [false, true] {
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut context = Context::from_waker(&waker);
+            let (source, probe) = TestLineSource::new(std::iter::empty(), true);
+            let mut stream = AsyncDecodeArrayEventStream::try_new(source, "/rows", None).unwrap();
+            assert_eq!(probe.polls.get(), 0);
+            if poll {
+                assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+                assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+                assert_eq!(probe.polls.get(), 1);
+            }
+            drop(stream);
+            assert_eq!(probe.advances.get(), 0);
+            assert_eq!(probe.drops.get(), 1);
+
+            let (source, probe) = TestLineSource::new(std::iter::empty(), true);
+            let mut stream = AsyncDecodeArrayStream::try_at_path(source, "/rows", None).unwrap();
+            assert_eq!(probe.polls.get(), 0);
+            if poll {
+                assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+                assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+                assert_eq!(probe.polls.get(), 1);
+            }
+            drop(stream);
+            assert_eq!(probe.advances.get(), 0);
+            assert_eq!(probe.drops.get(), 1);
+        }
+    }
+
+    #[test]
+    fn selected_async_streams_validate_tails_after_empty_and_nonempty_targets() {
+        for (header, length) in [("[0]:", 0), ("[1]: 7", 1)] {
+            for (suffix, strict, message) in [
+                ("bad[2]: 1", true, ""),
+                ("bad: \"unterminated", true, ""),
+                ("payload:\n  rows[0]:", true, "Duplicate object member"),
+                ("payload:\n  rows[0]:", false, "Duplicate object member"),
+            ] {
+                let input = format!("payload:\n  rows{header}\nafter: valid\n{suffix}");
+                let (source, probe) =
+                    TestLineSource::new(input.lines().map(|line| Ok(line.into())), true);
+                let mut events = AsyncDecodeArrayEventStream::try_new(
+                    source,
+                    "/payload/rows",
+                    Some(DecodeStreamOptions {
+                        strict: Some(strict),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                assert_eq!(
+                    run(events.next()).unwrap().unwrap(),
+                    JsonStreamEvent::StartArray { length }
+                );
+                if length == 1 {
+                    assert_eq!(
+                        run(events.next()).unwrap().unwrap(),
+                        JsonStreamEvent::Primitive {
+                            value: crate::JsonPrimitive::Number(7.0)
+                        }
+                    );
+                }
+                assert_eq!(
+                    run(events.next()).unwrap().unwrap(),
+                    JsonStreamEvent::EndArray
+                );
+                let error = run(events.next()).unwrap().unwrap_err().to_string();
+                assert!(error.contains(message), "{error}");
+                assert_eq!(probe.drops.get(), 1);
+                let polls = probe.polls.get();
+                assert!(run(events.next()).is_none());
+                assert!(run(events.next()).is_none());
+                assert_eq!(probe.polls.get(), polls);
+
+                let (source, probe) =
+                    TestLineSource::new(input.lines().map(|line| Ok(line.into())), false);
+                let mut rows = AsyncDecodeArrayStream::try_at_path(
+                    source,
+                    "/payload/rows",
+                    Some(DecodeOptions {
+                        strict: Some(strict),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                if length == 1 {
+                    assert_eq!(run(rows.next()).unwrap().unwrap(), JsonValue::from(7.0));
+                }
+                let error = run(rows.next()).unwrap().unwrap_err().to_string();
+                assert!(error.contains(message), "{error}");
+                assert_eq!(probe.drops.get(), 1);
+                let polls = probe.polls.get();
+                assert!(run(rows.next()).is_none());
+                assert!(run(rows.next()).is_none());
+                assert_eq!(probe.polls.get(), polls);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_async_failures_match_sync_and_release_their_sources() {
+        for (input, path) in [
+            ("skip[2]: 1\nrows[1]: 9", "/rows"),
+            ("skip: \"unterminated\nrows[1]: 9", "/rows"),
+            ("rows[2]: 7\nafter: valid", "/rows"),
+            ("other[0]:", "/rows"),
+            ("rows: true", "/rows"),
+            ("rows:\n  id: 7", "/rows"),
+            ("true", ""),
+            ("groups[1]:\n  - rows[1]: 7", "/groups/01/rows"),
+            ("groups[1]:\n  - rows[1]: 7", "/groups/-/rows"),
+            (
+                "payload:\n  other: true\npayload:\n  rows[1]: 2",
+                "/payload/rows",
+            ),
+        ] {
+            for strict in [false, true] {
+                let options = Some(DecodeStreamOptions {
+                    strict: Some(strict),
+                    ..Default::default()
+                });
+                let expected = crate::decode_array_stream_at_path_from_lines(
+                    input.lines().map(|line| Ok(line.to_owned())),
+                    path,
+                    options.clone(),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .map_err(|error| error.to_string());
+                let (source, probe) =
+                    TestLineSource::new(input.lines().map(|line| Ok(line.into())), true);
+                let stream = AsyncDecodeArrayEventStream::try_new(source, path, options).unwrap();
+                let actual = collect_stream(stream).map_err(|error| error.to_string());
+                assert_eq!(actual, expected, "{input:?}, {path}, {strict}");
+                assert_eq!(probe.drops.get(), 1);
+            }
+        }
+    }
+
+    fn selected_source_lines(fail: bool) -> impl Iterator<Item = Result<String>> {
+        ["payload:", "  rows[1]{id}:", "    7"]
+            .into_iter()
+            .map(|line| Ok(line.to_owned()))
+            .chain(fail.then(|| {
+                Err(crate::error::ToonError::io(
+                    "selected source",
+                    None,
+                    std::io::Error::new(std::io::ErrorKind::ConnectionReset, std::fmt::Error),
+                ))
+            }))
+    }
+
+    fn assert_selected_source_error(error: crate::error::ToonError) {
+        let crate::error::ToonError::Io {
+            operation, source, ..
+        } = error
+        else {
+            panic!("source error must keep its original I/O payload");
+        };
+        assert_eq!(operation, "selected source");
+        assert_eq!(source.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(source.get_ref().unwrap().is::<std::fmt::Error>());
+    }
+
+    #[test]
+    fn selected_async_sources_preserve_typed_errors_first_eof_and_fusion() {
+        for fail in [false, true] {
+            for defer in [false, true] {
+                let (source, probe) = TestLineSource::new(selected_source_lines(fail), defer);
+                let mut events =
+                    AsyncDecodeArrayEventStream::try_new(source, "/payload/rows", None).unwrap();
+                for _ in 0..5 {
+                    assert!(run(events.next()).unwrap().is_ok());
+                }
+                assert_eq!(probe.advances.get(), 3);
+                if fail {
+                    assert_selected_source_error(run(events.next()).unwrap().unwrap_err());
+                } else {
+                    assert_eq!(
+                        run(events.next()).unwrap().unwrap(),
+                        JsonStreamEvent::EndArray
+                    );
+                    assert!(run(events.next()).is_none());
+                }
+                assert_eq!(probe.drops.get(), 1);
+                assert_eq!(probe.advances.get(), 4);
+                let polls = probe.polls.get();
+                assert!(run(events.next()).is_none());
+                assert!(run(events.next()).is_none());
+                assert_eq!(probe.polls.get(), polls);
+
+                let (source, probe) = TestLineSource::new(selected_source_lines(fail), defer);
+                let mut rows =
+                    AsyncDecodeArrayStream::try_at_path(source, "/payload/rows", None).unwrap();
+                assert_eq!(
+                    run(rows.next()).unwrap().unwrap(),
+                    JsonValue::Object(vec![("id".into(), 7.0.into())])
+                );
+                assert_eq!(probe.advances.get(), 3);
+                if fail {
+                    assert_selected_source_error(run(rows.next()).unwrap().unwrap_err());
+                } else {
+                    assert!(run(rows.next()).is_none());
+                }
+                assert_eq!(probe.drops.get(), 1);
+                assert_eq!(probe.advances.get(), 4);
+                let polls = probe.polls.get();
+                assert!(run(rows.next()).is_none());
+                assert!(run(rows.next()).is_none());
+                assert_eq!(probe.polls.get(), polls);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_async_events_yield_while_skipping_prefixes_and_tails() {
+        let count = STEPS_PER_YIELD * 8;
+        for cancel in [false, true] {
+            let lines = (0..count)
+                .map(|position| Ok(format!("before{position}: false")))
+                .chain([Ok("rows[1]: 7".to_owned())])
+                .chain((0..count).map(|position| Ok(format!("after{position}: true"))));
+            let (source, probe) = TestLineSource::new(lines, false);
+            let mut events = AsyncDecodeArrayEventStream::try_new(source, "/rows", None).unwrap();
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut context = Context::from_waker(&waker);
+            assert!(Pin::new(&mut events).poll_next(&mut context).is_pending());
+            assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+            assert!(probe.advances.get() < count);
+            assert_eq!(
+                run(events.next()).unwrap().unwrap(),
+                JsonStreamEvent::StartArray { length: 1 }
+            );
+            assert_eq!(
+                run(events.next()).unwrap().unwrap(),
+                JsonStreamEvent::Primitive {
+                    value: crate::JsonPrimitive::Number(7.0)
+                }
+            );
+            assert_eq!(
+                run(events.next()).unwrap().unwrap(),
+                JsonStreamEvent::EndArray
+            );
+            assert!(Pin::new(&mut events).poll_next(&mut context).is_pending());
+            assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+            assert!(probe.advances.get() < count * 2 + 1);
+            if !cancel {
+                assert!(run(events.next()).is_none());
+                assert_eq!(probe.advances.get(), count * 2 + 2);
+                assert_eq!(probe.drops.get(), 1);
+            }
+            let polls = probe.polls.get();
+            drop(events);
+            assert_eq!(probe.drops.get(), 1);
+            assert_eq!(probe.polls.get(), polls);
+        }
+    }
+
+    #[test]
+    fn selected_async_items_resolve_cooperatively_before_polling_another_row() {
+        let count = STEPS_PER_YIELD * 8;
+        for cancel in [false, true] {
+            let fields = (0..count)
+                .map(|position| format!("record.field{position}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let cells = std::iter::repeat_n("true", count)
+                .collect::<Vec<_>>()
+                .join(",");
+            let lines = [
+                Ok("payload:".to_owned()),
+                Ok(format!("  rows[1]{{{fields}}}:")),
+                Ok(format!("    {cells}")),
+            ]
+            .into_iter()
+            .chain(std::iter::from_fn(|| {
+                panic!("selected item must finish before requesting another line")
+            }));
+            let (source, probe) = TestLineSource::new(lines, false);
+            let mut rows = AsyncDecodeArrayStream::try_at_path(
+                source,
+                "/payload/rows",
+                Some(DecodeOptions {
+                    expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut context = Context::from_waker(&waker);
+            for handoff in 1..=3 {
+                assert!(Pin::new(&mut rows).poll_next(&mut context).is_pending());
+                assert_eq!(probe.advances.get(), 3);
+                assert_eq!(counter.0.load(Ordering::Relaxed), handoff);
+            }
+            if !cancel {
+                assert_eq!(
+                    run(rows.next()).unwrap().unwrap(),
+                    JsonValue::Object(vec![(
+                        "record".into(),
+                        JsonValue::Object(
+                            (0..count)
+                                .map(|position| (format!("field{position}"), true.into()))
+                                .collect()
+                        ),
+                    )])
+                );
+                assert_eq!(probe.advances.get(), 3);
+            }
+            drop(rows);
+            assert_eq!(probe.drops.get(), 1);
+            assert_eq!(probe.advances.get(), 3);
+        }
+    }
+
+    #[test]
+    fn selected_async_expansion_counts_original_ancestors() {
+        let options = Some(DecodeOptions {
+            expand_paths: Some(crate::options::ExpandPathsMode::Safe),
+            ..Default::default()
+        });
+        for levels in [124, 125] {
+            let key = vec!["k"; levels].join(".");
+            let input = format!("payload:\n  rows[1]:\n    - {key}: 1");
+            let expected = crate::decode_array_items_at_path_from_lines(
+                input.lines().map(|line| Ok(line.to_owned())),
+                "/payload/rows",
+                options.clone(),
+            )
+            .unwrap()
+            .next()
+            .unwrap()
+            .map_err(|error| error.to_string());
+            let (source, probe) =
+                TestLineSource::new(input.lines().map(|line| Ok(line.into())), true);
+            let mut rows =
+                AsyncDecodeArrayStream::try_at_path(source, "/payload/rows", options.clone())
+                    .unwrap();
+            let actual = run(rows.next()).unwrap().map_err(|error| error.to_string());
+            assert_eq!(actual, expected);
+            assert_eq!(actual.is_ok(), levels == 124);
+            assert_eq!(
+                crate::try_decode(&input, options.clone()).is_ok(),
+                levels == 124
+            );
+            assert!(run(rows.next()).is_none());
+            assert_eq!(probe.drops.get(), 1);
+        }
+    }
+
+    #[test]
+    fn selected_async_records_compose_with_encoding_before_the_next_input_row() {
+        use crate::encode::async_encode::AsyncEncodeArrayItemStream;
+
+        const COUNT: usize = 1024;
+        let written = Cell::new(0);
+        let prefix = [
+            Ok("payload:".to_owned()),
+            Ok(format!("  rows[{COUNT}]{{id}}:")),
+        ];
+        let records = (1..=COUNT).map(|position| {
+            assert_eq!(written.get(), position - 1, "read ahead of output");
+            Ok(format!("    {position}"))
+        });
+        let tail = std::iter::once_with(|| {
+            assert_eq!(written.get(), COUNT, "tail read before publishing records");
+            Ok("after: valid".to_owned())
+        });
+        let (source, probe) =
+            TestLineSource::new(prefix.into_iter().chain(records).chain(tail), true);
+        let rows = AsyncDecodeArrayStream::try_at_path(source, "/payload/rows", None).unwrap();
+        let mut lines = AsyncEncodeArrayItemStream::try_new(COUNT, rows, None).unwrap();
+        assert_eq!(run(lines.next()).unwrap().unwrap(), format!("[{COUNT}]:"));
+        assert_eq!(probe.polls.get(), 0);
+        for position in 1..=COUNT {
+            assert_eq!(
+                run(lines.next()).unwrap().unwrap(),
+                format!("  - id: {position}")
+            );
+            written.set(position);
+        }
+        assert!(run(lines.next()).is_none());
+        assert!(run(lines.next()).is_none());
+        assert_eq!(probe.drops.get(), 1);
+        assert_eq!(probe.advances.get(), COUNT + 4);
     }
 
     fn assert_wide_validation<S: Stream<Item = Result<JsonStreamEvent>> + Unpin>(

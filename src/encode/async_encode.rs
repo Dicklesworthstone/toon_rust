@@ -31,8 +31,9 @@ use crate::encode::encoders::EncodeStep;
 use crate::encode::normalize::{DiscardValue, NormalizationSteps, discard_value};
 use crate::encode::replacer::{ReplacerStep, ReplacerWalk};
 use crate::encode::{
-    EncodeEvents, EncodeLines, RowValidation, format_row_line, prepare_array_item_encoding,
-    prepare_row_encoding, try_encode_lines_iter, try_encode_stream_events_iter,
+    EncodeEvents, EncodeLines, ObjectRowChecks, ObjectRowInput, ObjectRowSchema, RowValidation,
+    format_row_line, prepare_array_item_encoding, prepare_row_encoding, prepare_row_schema,
+    try_encode_lines_iter, try_encode_stream_events_iter,
 };
 use crate::error::{Result, ToonError};
 use crate::options::{EncodeOptions, ResolvedEncodeOptions, try_resolve_encode_options};
@@ -416,6 +417,260 @@ where
             this.since_yield += 1;
         }
         Poll::Ready(result)
+    }
+}
+
+type ObjectRowPreparation =
+    Pin<Box<dyn Future<Output = (ObjectRowSchema, Result<String>, usize)> + Send>>;
+
+/// Encode asynchronous JSON object records as a counted, explicitly ordered TOON table.
+///
+/// Every record must contain exactly the declared fields with primitive values. Input field
+/// order may vary; output follows the schema. Missing, unexpected, duplicate and nested
+/// fields produce the same errors as [`crate::encode::write_toon_from_object_rows`], before
+/// returning any part of that row. Only the current record, output line and schema are held.
+///
+/// The first poll returns the header without polling the source. Sources need not implement
+/// [`Unpin`], and their readiness uses the caller's task context. Field validation, ordering,
+/// formatting and disposal of rejected records share a cooperative work budget. A conversion,
+/// source poll, individual key or scalar, and allocation still run to completion.
+///
+/// Drain the stream to validate the count and trailing source errors. Errors appear once,
+/// then the stream remains exhausted and releases the source. Dropping it stops source
+/// polling and safely disposes of unchecked obtained records, including deeply nested ones;
+/// cancellation disposal is synchronous. Source-owned values remain the source's responsibility.
+/// Each returned line is buffered in full and excludes its newline separator.
+///
+/// ```
+/// use asupersync::stream::{Stream, StreamExt};
+/// use toon::encode::async_encode::AsyncEncodeObjectRowStream;
+/// use toon::{error::Result, JsonValue};
+///
+/// async fn table<S: Stream<Item = Result<JsonValue>>>(rows: S, count: usize) -> Result<()> {
+///     let mut lines = AsyncEncodeObjectRowStream::try_new(&["id", "name"], count, rows, None)?;
+///     while let Some(line) = lines.next().await {
+///         println!("{}", line?);
+///     }
+///     Ok(())
+/// }
+/// ```
+pub struct AsyncEncodeObjectRowStream<S> {
+    rows: Option<Pin<Box<S>>>,
+    validation: RowValidation,
+    schema: Option<ObjectRowSchema>,
+    header: Option<String>,
+    indent: usize,
+    delimiter: char,
+    preparing: Option<ObjectRowPreparation>,
+    since_yield: usize,
+}
+
+impl<S, T> AsyncEncodeObjectRowStream<S>
+where
+    S: Stream<Item = Result<T>>,
+    T: Into<JsonValue>,
+{
+    /// Capture the schema and pin the source without polling it.
+    ///
+    /// Options follow the synchronous object-row encoder. Replacers are rejected because
+    /// they can change the schema or count; folding does not change explicit field names.
+    /// Conversion of each obtained input happens before any suspension, so `T` itself need
+    /// not be [`Send`]. Send sources still produce a Send stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid schema, option or declared-count errors immediately. Actual record
+    /// shape, counts and source errors are checked as the stream is consumed.
+    pub fn try_new<F: AsRef<str>>(
+        fields: &[F],
+        length: usize,
+        rows: S,
+        options: Option<EncodeOptions>,
+    ) -> Result<Self> {
+        let prepared = prepare_row_schema(fields, length, options)?;
+        let schema = ObjectRowSchema::new(&prepared.names);
+        let encoded = prepared.line_encoding();
+        Ok(Self {
+            rows: Some(Box::pin(rows)),
+            validation: RowValidation::new(encoded.columns, length),
+            schema: Some(schema),
+            header: Some(encoded.header),
+            indent: encoded.indent,
+            delimiter: encoded.delimiter,
+            preparing: None,
+            since_yield: 0,
+        })
+    }
+
+    fn prepare_row(&mut self, input: ObjectRowInput, row: Result<usize>) {
+        let mut schema = self.schema.take().expect("idle object row has its schema");
+        let mut budget = PreparationBudget {
+            used: self.since_yield,
+        };
+        let indent = self.indent;
+        let delimiter = self.delimiter;
+        self.preparing = Some(Box::pin(async move {
+            let result = match row {
+                Ok(row) => {
+                    prepare_object_line(&mut schema, input, row, &mut budget, indent, delimiter)
+                        .await
+                }
+                Err(error) => {
+                    discard_object_input(input, &mut budget).await;
+                    Err(error)
+                }
+            };
+            (schema, result, budget.used)
+        }));
+    }
+}
+
+async fn discard_object_input(mut input: ObjectRowInput, budget: &mut PreparationBudget) {
+    let value = input
+        .0
+        .take()
+        .expect("guarded object row has not been consumed");
+    discard_input(PendingInput::new(value), budget).await;
+}
+
+async fn prepare_object_line(
+    schema: &mut ObjectRowSchema,
+    mut input: ObjectRowInput,
+    row: usize,
+    budget: &mut PreparationBudget,
+    indent: usize,
+    delimiter: char,
+) -> Result<String> {
+    let checked = async {
+        let mut checks = ObjectRowChecks::new(schema, &input, row)?;
+        loop {
+            budget.step().await;
+            if checks.step()? {
+                return Ok(());
+            }
+        }
+    }
+    .await;
+    if let Err(error) = checked {
+        discard_object_input(input, budget).await;
+        return Err(error);
+    }
+
+    // No unchecked value leaves its guard until every field has been proven primitive.
+    // Initialize and reorder one cell at a time so wide valid rows also cooperate.
+    let mut values = Vec::with_capacity(schema.fields.len());
+    for _ in 0..schema.fields.len() {
+        budget.step().await;
+        values.push(crate::JsonPrimitive::Null);
+    }
+    let Some(JsonValue::Object(entries)) = input.0.take() else {
+        unreachable!("validated object row");
+    };
+    for ((_, value), &column) in entries.into_iter().zip(&schema.order) {
+        budget.step().await;
+        let JsonValue::Primitive(value) = value else {
+            unreachable!("validated primitive object field");
+        };
+        values[column] = value;
+    }
+
+    let mut line = String::new();
+    while line.len() < indent {
+        budget.step().await;
+        line.extend(std::iter::repeat_n(' ', (indent - line.len()).min(64)));
+    }
+    for (column, value) in values.into_iter().enumerate() {
+        budget.step().await;
+        if column > 0 {
+            line.push(delimiter);
+        }
+        line.push_str(&crate::encode::primitives::encode_primitive(
+            &value, delimiter,
+        ));
+    }
+    budget.step().await;
+    Ok(line)
+}
+
+impl<S, T> Stream for AsyncEncodeObjectRowStream<S>
+where
+    S: Stream<Item = Result<T>>,
+    T: Into<JsonValue>,
+{
+    type Item = Result<String>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(header) = this.header.take() {
+            this.since_yield += 1;
+            return Poll::Ready(Some(Ok(header)));
+        }
+        loop {
+            if let Some(preparing) = &mut this.preparing {
+                let (schema, result, used) = match preparing.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result,
+                };
+                this.preparing = None;
+                this.since_yield = used;
+                match result {
+                    Ok(line) => {
+                        this.schema = Some(schema);
+                        return Poll::Ready(Some(Ok(line)));
+                    }
+                    Err(error) => {
+                        this.rows = None;
+                        this.validation.finished = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                }
+            }
+            if this.validation.finished {
+                return Poll::Ready(None);
+            }
+            if this.since_yield == ITEMS_PER_YIELD {
+                this.since_yield = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let row = match this
+                .rows
+                .as_mut()
+                .expect("active object row source")
+                .as_mut()
+                .poll_next(cx)
+            {
+                Poll::Pending => {
+                    this.since_yield = 0;
+                    return Poll::Pending;
+                }
+                Poll::Ready(row) => row,
+            };
+            this.since_yield += 1;
+            match row {
+                Some(Ok(value)) => {
+                    // Guard before checking the count: an excess record may be very deep.
+                    let input = ObjectRowInput::new(value);
+                    let row = this
+                        .validation
+                        .accept_record(Some(Ok(())), |(), row| Ok(row))
+                        .expect("active object row validation");
+                    if row.is_err() {
+                        this.rows = None;
+                    }
+                    this.prepare_row(input, row);
+                }
+                terminal => {
+                    this.rows = None;
+                    let result = this
+                        .validation
+                        .accept_record(terminal.map(|result| result.map(|_| ())), |(), _| {
+                            unreachable!("successful records are prepared above")
+                        });
+                    return Poll::Ready(result);
+                }
+            }
+        }
     }
 }
 
@@ -2403,6 +2658,423 @@ mod array_item_tests {
                 .map(|(key, value)| (key.to_string(), value))
                 .collect(),
         )
+    }
+
+    mod object_rows {
+        use super::*;
+        use crate::decode::AsyncDecodeArrayStream;
+
+        #[test]
+        fn async_object_rows_match_schema_order_normalization_and_all_delimiters() {
+            let records = [
+                object([
+                    ("名字", JsonValue::from(f64::INFINITY)),
+                    ("user:name", JsonValue::from("a,b|c\t\n\"")),
+                    ("", JsonValue::from(-0.0)),
+                ]),
+                object([
+                    ("user:name", JsonValue::from("")),
+                    ("", JsonValue::from(false)),
+                    ("名字", JsonValue::from(1.5)),
+                ]),
+            ];
+            for delimiter in [',', '|', '\t'] {
+                for indent in [1, 65] {
+                    for count in [0, records.len()] {
+                        let options = Some(EncodeOptions {
+                            delimiter: Some(delimiter),
+                            indent: Some(indent),
+                            key_folding: Some(KeyFoldingMode::Safe),
+                            ..Default::default()
+                        });
+                        let fields = ["", "user:name", "名字"];
+                        let mut expected = Vec::new();
+                        crate::write_toon_from_object_rows(
+                            &fields,
+                            count,
+                            records[..count].iter().cloned().map(Ok),
+                            options.clone(),
+                            &mut expected,
+                        )
+                        .unwrap();
+                        for deferred in [false, true] {
+                            let (source, probe) =
+                                Source::new(records[..count].iter().cloned().map(Ok), deferred);
+                            let stream = {
+                                let owned_fields = fields.map(str::to_owned);
+                                AsyncEncodeObjectRowStream::try_new(
+                                    &owned_fields,
+                                    count,
+                                    source,
+                                    options.clone(),
+                                )
+                                .unwrap()
+                            };
+                            assert_eq!(probe.polls.get(), 0);
+                            assert_eq!(collect(stream).unwrap().join("\n").as_bytes(), expected);
+                            assert_eq!(probe.reads.get(), count + 1);
+                            assert!(probe.dropped.get());
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn async_object_rows_reject_records_with_exact_sync_errors_and_stop() {
+            let invalid = [
+                JsonValue::from(true),
+                object([]),
+                object([("y", JsonValue::from(1.0))]),
+                object([("x", JsonValue::Array(vec![]))]),
+                object([("x", JsonValue::from(1.0)), ("x", JsonValue::from(2.0))]),
+            ];
+            for value in invalid {
+                let expected = crate::write_toon_from_object_rows(
+                    &["x"],
+                    1,
+                    [Ok(value.clone())],
+                    None,
+                    &mut Vec::new(),
+                )
+                .unwrap_err()
+                .to_string();
+                let source = std::iter::once(Ok(value))
+                    .chain(std::iter::once_with(|| panic!("read after invalid record")));
+                let (source, probe) = Source::new(source, true);
+                let mut stream =
+                    AsyncEncodeObjectRowStream::try_new(&["x"], 1, source, None).unwrap();
+                assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "[1]{x}:");
+                assert_eq!(
+                    poll_ready(&mut stream).unwrap().unwrap_err().to_string(),
+                    expected
+                );
+                assert!(probe.dropped.get());
+                let polls = probe.polls.get();
+                assert!(poll_ready(&mut stream).is_none());
+                assert!(poll_ready(&mut stream).is_none());
+                assert_eq!(probe.polls.get(), polls);
+            }
+
+            for count in [0, 2] {
+                let row = object([("x", JsonValue::from(1.0))]);
+                let expected = crate::write_toon_from_object_rows(
+                    &["x"],
+                    count,
+                    [Ok(row.clone())],
+                    None,
+                    &mut Vec::new(),
+                )
+                .unwrap_err()
+                .to_string();
+                let (source, probe) = Source::new(std::iter::once(Ok(row)), false);
+                let mut stream =
+                    AsyncEncodeObjectRowStream::try_new(&["x"], count, source, None).unwrap();
+                assert!(poll_ready(&mut stream).unwrap().is_ok());
+                if count > 0 {
+                    assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "  1");
+                }
+                assert_eq!(
+                    poll_ready(&mut stream).unwrap().unwrap_err().to_string(),
+                    expected
+                );
+                assert!(probe.dropped.get());
+                assert!(poll_ready(&mut stream).is_none());
+            }
+        }
+
+        #[test]
+        fn async_object_rows_preserve_pending_original_errors_and_first_eof() {
+            for late in [false, true] {
+                let source = std::iter::once_with(|| Ok(object([("x", JsonValue::from(true))])))
+                    .take(usize::from(late))
+                    .chain(std::iter::once_with(|| Err(original_error())))
+                    .chain(std::iter::once_with(|| panic!("polled after source error")));
+                let (source, probe) = Source::new(source, true);
+                let mut stream =
+                    AsyncEncodeObjectRowStream::try_new(&["x"], 1, source, None).unwrap();
+                assert!(poll_ready(&mut stream).unwrap().is_ok());
+                assert_eq!(probe.polls.get(), 0);
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+                assert_eq!(probe.reads.get(), 0);
+                if late {
+                    assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "  true");
+                    assert_eq!(probe.reads.get(), 1);
+                }
+                let ToonError::Io { source, .. } = poll_ready(&mut stream).unwrap().unwrap_err()
+                else {
+                    panic!("source error must retain its type");
+                };
+                assert!(source.get_ref().unwrap().is::<OriginalFailure>());
+                assert!(probe.dropped.get());
+                let polls = probe.polls.get();
+                assert!(poll_ready(&mut stream).is_none());
+                assert_eq!(probe.polls.get(), polls);
+            }
+
+            let calls = Cell::new(0);
+            let source = std::iter::from_fn(|| {
+                calls.set(calls.get() + 1);
+                assert_eq!(calls.get(), 1, "nonfused source was resumed");
+                None::<Result<JsonValue>>
+            });
+            let (source, probe) = Source::new(source, false);
+            let mut stream = AsyncEncodeObjectRowStream::try_new(&["x"], 0, source, None).unwrap();
+            assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "[0]:");
+            assert!(poll_ready(&mut stream).is_none());
+            assert!(probe.dropped.get());
+            assert!(poll_ready(&mut stream).is_none());
+            assert_eq!(calls.get(), 1);
+        }
+
+        #[test]
+        fn async_object_rows_yield_during_validation_ordering_and_formatting() {
+            let fields: Vec<_> = (0..512).map(|index| format!("f{index:03}")).collect();
+            for missing in [false, true] {
+                let row = JsonValue::Object(if missing {
+                    Vec::new()
+                } else {
+                    fields
+                        .iter()
+                        .rev()
+                        .map(|name| (name.clone(), JsonValue::from(name.as_str())))
+                        .collect()
+                });
+                let (source, probe) = Source::new(
+                    std::iter::once(Ok(row))
+                        .chain(std::iter::once_with(|| panic!("read ahead of row output"))),
+                    false,
+                );
+                let mut stream =
+                    AsyncEncodeObjectRowStream::try_new(&fields, 1, source, None).unwrap();
+                assert!(poll_ready(&mut stream).unwrap().is_ok());
+                let wakes = Arc::new(AtomicUsize::new(0));
+                struct CountWakes(Arc<AtomicUsize>);
+                impl Wake for CountWakes {
+                    fn wake(self: Arc<Self>) {
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let waker = Waker::from(Arc::new(CountWakes(Arc::clone(&wakes))));
+                let mut context = Context::from_waker(&waker);
+                let mut yields = 0;
+                let result = loop {
+                    match Pin::new(&mut stream).poll_next(&mut context) {
+                        Poll::Pending => {
+                            yields += 1;
+                            assert_eq!(probe.reads.get(), 1);
+                            assert_eq!(wakes.load(Ordering::Relaxed), yields);
+                        }
+                        Poll::Ready(Some(result)) => break result,
+                        Poll::Ready(None) => panic!("row or validation error was lost"),
+                    }
+                };
+                assert!(yields >= if missing { 8 } else { 32 });
+                if missing {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "Object row 1 is missing field \"f000\""
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), format!("  {}", fields.join(",")));
+                }
+                drop(stream);
+                assert!(probe.dropped.get());
+                assert_eq!(probe.reads.get(), 1);
+            }
+
+            let (source, probe) = Source::new(
+                (0..200).map(|_| Ok(object([("x", JsonValue::from(true))]))),
+                false,
+            );
+            let mut stream =
+                AsyncEncodeObjectRowStream::try_new(&["x"], 200, source, None).unwrap();
+            let mut context = Context::from_waker(Waker::noop());
+            let mut yields = 0;
+            let mut lines = 0;
+            loop {
+                match Pin::new(&mut stream).poll_next(&mut context) {
+                    Poll::Ready(Some(line)) => {
+                        line.unwrap();
+                        lines += 1;
+                    }
+                    Poll::Ready(None) => break,
+                    Poll::Pending => yields += 1,
+                }
+            }
+            assert_eq!(lines, 201);
+            assert!(
+                yields > 10,
+                "small records must share one persistent budget"
+            );
+            assert!(probe.dropped.get());
+        }
+
+        #[test]
+        fn async_object_rows_validate_configuration_before_reading() {
+            let options = [
+                Some(EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                }),
+                Some(EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                }),
+                Some(EncodeOptions {
+                    replacer: Some(Arc::new(|_, _, _| panic!("replacer must not run"))),
+                    ..Default::default()
+                }),
+            ];
+            for options in options {
+                let (source, probe) = Source::new(std::iter::empty::<Result<JsonValue>>(), false);
+                assert!(AsyncEncodeObjectRowStream::try_new(&["x"], 0, source, options).is_err());
+                assert_eq!(probe.polls.get(), 0);
+                assert!(probe.dropped.get());
+            }
+            for fields in [vec![], vec!["x", "x"]] {
+                let (source, probe) = Source::new(std::iter::empty::<Result<JsonValue>>(), false);
+                assert!(AsyncEncodeObjectRowStream::try_new(&fields, 0, source, None).is_err());
+                assert_eq!(probe.polls.get(), 0);
+                assert!(probe.dropped.get());
+            }
+            let (source, probe) = Source::new(std::iter::empty::<Result<JsonValue>>(), false);
+            assert!(AsyncEncodeObjectRowStream::try_new(&["x"], usize::MAX, source, None).is_err());
+            assert_eq!(probe.polls.get(), 0);
+            assert!(probe.dropped.get());
+        }
+
+        #[test]
+        fn async_object_rows_convert_borrowed_inputs_once_and_preserve_send() {
+            struct Borrowed<'a> {
+                value: &'a str,
+                conversions: &'a Cell<usize>,
+            }
+            impl From<Borrowed<'_>> for JsonValue {
+                fn from(input: Borrowed<'_>) -> Self {
+                    input.conversions.set(input.conversions.get() + 1);
+                    object([("x", Self::from(input.value))])
+                }
+            }
+            struct SendSource(std::vec::IntoIter<Result<JsonValue>>);
+            impl Stream for SendSource {
+                type Item = Result<JsonValue>;
+                fn poll_next(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                ) -> Poll<Option<Self::Item>> {
+                    Poll::Ready(self.get_mut().0.next())
+                }
+            }
+            fn assert_send<T: Send>(_: &T) {}
+
+            let conversions = Cell::new(0);
+            let (source, probe) = Source::new(
+                ["one", "two"]
+                    .map(|value| {
+                        Ok(Borrowed {
+                            value,
+                            conversions: &conversions,
+                        })
+                    })
+                    .into_iter(),
+                true,
+            );
+            let mut stream = AsyncEncodeObjectRowStream::try_new(&["x"], 2, source, None).unwrap();
+            assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "[2]{x}:");
+            assert_eq!(conversions.get(), 0);
+            assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "  one");
+            assert_eq!(conversions.get(), 1);
+            assert_eq!(probe.reads.get(), 1);
+            assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "  two");
+            assert!(poll_ready(&mut stream).is_none());
+            assert_eq!(conversions.get(), 2);
+
+            let source = SendSource(vec![Ok(object([("x", JsonValue::from(true))]))].into_iter());
+            let stream = AsyncEncodeObjectRowStream::try_new(&["x"], 1, source, None).unwrap();
+            assert_send(&stream);
+            assert_eq!(collect(stream).unwrap(), ["[1]{x}:", "  true"]);
+        }
+
+        #[test]
+        #[cfg(not(target_family = "wasm"))]
+        fn async_object_rows_dispose_deep_invalid_and_excess_records_safely() {
+            crate::encode::tests::assert_in_subprocess(
+                "encode::async_encode::array_item_tests::object_rows::async_object_rows_dispose_deep_invalid_and_excess_records_safely",
+                || {
+                    for count in [0, 1] {
+                        for cancel in [false, true] {
+                            let (source, probe) = Source::new(
+                                std::iter::once_with(|| Ok(object([("x", nested(20_000))]))),
+                                false,
+                            );
+                            let mut stream =
+                                AsyncEncodeObjectRowStream::try_new(&["x"], count, source, None)
+                                    .unwrap();
+                            assert!(poll_ready(&mut stream).unwrap().is_ok());
+                            let mut context = Context::from_waker(Waker::noop());
+                            for _ in 0..3 {
+                                assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+                            }
+                            if !cancel {
+                                let error =
+                                    poll_ready(&mut stream).unwrap().unwrap_err().to_string();
+                                assert!(error.contains(if count == 0 {
+                                    "found more"
+                                } else {
+                                    "primitive value"
+                                }));
+                                assert!(poll_ready(&mut stream).is_none());
+                            }
+                            drop(stream);
+                            assert!(probe.dropped.get());
+                            assert_eq!(probe.reads.get(), 1);
+                        }
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn async_object_rows_compose_with_selected_semantic_decoding() {
+            let delivered = Cell::new(0);
+            let input = [
+                "meta: before",
+                "payload:",
+                "  records[2]{name,id}:",
+                "    Ada,1",
+                "    Lin,2",
+                "tail: done",
+            ];
+            let source = input.into_iter().enumerate().map(|(index, line)| {
+                if index == 4 {
+                    assert_eq!(
+                        delivered.get(),
+                        1,
+                        "read next record before publishing current row"
+                    );
+                }
+                if index == 5 {
+                    assert_eq!(delivered.get(), 2, "read tail before publishing records");
+                }
+                Ok(line.to_owned())
+            });
+            let (source, probe) = Source::new(source, true);
+            let rows =
+                AsyncDecodeArrayStream::try_at_path(source, "/payload/records", None).unwrap();
+            let mut encoded =
+                AsyncEncodeObjectRowStream::try_new(&["id", "name"], 2, rows, None).unwrap();
+            assert_eq!(poll_ready(&mut encoded).unwrap().unwrap(), "[2]{id,name}:");
+            assert_eq!(probe.polls.get(), 0);
+            assert_eq!(poll_ready(&mut encoded).unwrap().unwrap(), "  1,Ada");
+            delivered.set(1);
+            assert_eq!(poll_ready(&mut encoded).unwrap().unwrap(), "  2,Lin");
+            delivered.set(2);
+            assert!(poll_ready(&mut encoded).is_none());
+            assert!(probe.dropped.get());
+            assert_eq!(probe.reads.get(), input.len() + 1);
+        }
     }
 
     #[test]
