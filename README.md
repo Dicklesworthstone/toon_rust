@@ -444,6 +444,13 @@ for different output spacing. `--indent` continues to describe the TOON input; w
 `--json-indent` is omitted, JSON output uses that same indentation as before. The output
 override also works with ordinary decoding, `--stats`, and `--expand-paths safe`.
 
+For stdout and special-file destinations, streaming decode flushes each completed JSON
+event before requesting more input. JSONL decode likewise flushes each complete record,
+including when output is directed through `/dev/stdout` or a pipe. A producer can wait for
+the JSON prefix or record before sending the next input line. Regular output files remain
+buffered and are published atomically after the complete input succeeds; public library
+writers continue to leave flushing to their caller.
+
 When encoding, `--stream --array-length N` reads a JSON root array one element at a time.
 The known count supplies the TOON header before the input has been consumed. The root uses
 expanded-list layout by default; nested values still use canonical inline or tabular layouts and

@@ -46,6 +46,7 @@ pub struct Args {
         long_help = "Decode directly to JSON without retaining the document. When decoding, requires \
          --expand-paths off. Object members are emitted in source order, including repeated \
          keys; they are not merged. Supports --stats without buffering the document. \
+         Each decoded event is flushed to stdout or special files before requesting another event. \
          For encoding, provide --array-length N or auto to read a JSON root array one element at a \
          time and emit expanded-list TOON, or a table with --fields. The declared count is checked against the input. \
          Numeric counts publish the header and flush each completed record to stdout or special files before reading more input. \
@@ -104,6 +105,7 @@ pub struct Args {
          a counted TOON root array. Auto stages encoded output in a temporary file and publishes \
          only after the complete input succeeds. Empty input has zero records; blank records are errors. \
          LF, CRLF, an unterminated final record, and one initial UTF-8 BOM are accepted. \
+         Decoded records are flushed to stdout or special files before reading more input. \
          A late input error can leave earlier records on stdout. Regular output files are \
          replaced only after the entire input succeeds."
     )]

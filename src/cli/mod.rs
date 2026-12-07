@@ -414,12 +414,11 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
     let mut input_count = TokenCounter::new(true);
     let mut output_count = TokenCounter::new(false);
     let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
-        write_output_with(args, |writer, _| {
+        write_output_with(args, |writer, direct_output| {
             let write_error = |error| match args.output_file() {
                 Some(path) => ToonError::file_write(path.to_path_buf(), error),
                 None => ToonError::stdout_write(error),
             };
-            let stdout = args.output_file().is_none();
             let decode = |reader: &mut dyn BufRead, writer: &mut dyn Write| {
                 if args.jsonl {
                     if let Some(path) = args.array_path.as_deref() {
@@ -432,7 +431,7 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
                             read_error,
                             writer,
                             &write_error,
-                            stdout,
+                            direct_output,
                         )
                     } else {
                         write_jsonl_items(
@@ -440,18 +439,21 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
                             read_error,
                             writer,
                             &write_error,
-                            stdout,
+                            direct_output,
                         )
                     }
                 } else {
                     stream_decode_reader(
                         reader,
-                        args.array_path.as_deref(),
-                        DecodeStreamOptions {
-                            indent: options.indent,
-                            strict: options.strict,
+                        StreamDecodeOptions {
+                            array_path: args.array_path.as_deref(),
+                            options: DecodeStreamOptions {
+                                indent: options.indent,
+                                strict: options.strict,
+                            },
+                            json_indent,
+                            flush_events: direct_output,
                         },
-                        json_indent,
                         read_error,
                         writer,
                         write_error,
@@ -498,7 +500,7 @@ fn write_jsonl_items(
     read_error: &dyn Fn(io::Error) -> ToonError,
     writer: &mut dyn Write,
     write_error: &dyn Fn(io::Error) -> ToonError,
-    stdout: bool,
+    flush_records: bool,
 ) -> Result<()> {
     for item in items {
         let item = item.map_err(|error| match error {
@@ -507,29 +509,52 @@ fn write_jsonl_items(
         })?;
         json_stringify::write_json(&item, 0, writer).map_err(write_error)?;
         writer.write_all(b"\n").map_err(write_error)?;
-        if stdout {
+        if flush_records {
             writer.flush().map_err(write_error)?;
         }
     }
     Ok(())
 }
 
-fn stream_decode_reader(
-    reader: impl BufRead,
-    array_path: Option<&str>,
+struct StreamDecodeOptions<'a> {
+    array_path: Option<&'a str>,
     options: DecodeStreamOptions,
     json_indent: usize,
+    flush_events: bool,
+}
+
+fn stream_decode_reader(
+    reader: impl BufRead,
+    config: StreamDecodeOptions<'_>,
     read_error: impl Fn(io::Error) -> ToonError,
     writer: &mut (impl Write + ?Sized),
     write_error: impl Fn(io::Error) -> ToonError,
 ) -> Result<()> {
+    let StreamDecodeOptions {
+        array_path,
+        options,
+        json_indent,
+        flush_events,
+    } = config;
     let lines = reader_lines(reader, read_error);
     if let Some(path) = array_path {
         let events = crate::decode_array_stream_at_path_from_lines(lines, path, Some(options))?;
-        json_stream::write_json_with_error_context(events, json_indent, writer, write_error)
+        json_stream::write_json_with_error_context(
+            events,
+            json_indent,
+            writer,
+            flush_events,
+            write_error,
+        )
     } else {
         let events = crate::decode_stream_from_lines(lines, Some(options));
-        json_stream::write_json_with_error_context(events, json_indent, writer, write_error)
+        json_stream::write_json_with_error_context(
+            events,
+            json_indent,
+            writer,
+            flush_events,
+            write_error,
+        )
     }
 }
 
@@ -1119,9 +1144,12 @@ mod tests {
             let mut output = Vec::new();
             stream_decode_reader(
                 reader,
-                None,
-                DecodeStreamOptions::default(),
-                0,
+                StreamDecodeOptions {
+                    array_path: None,
+                    options: DecodeStreamOptions::default(),
+                    json_indent: 0,
+                    flush_events: false,
+                },
                 read_error,
                 &mut output,
                 ToonError::stdout_write,
@@ -1249,9 +1277,12 @@ mod tests {
             let mut output = Vec::new();
             let error = stream_decode_reader(
                 io::Cursor::new([first_line, b"\xff"].concat()),
-                path,
-                DecodeStreamOptions::default(),
-                2,
+                StreamDecodeOptions {
+                    array_path: path,
+                    options: DecodeStreamOptions::default(),
+                    json_indent: 2,
+                    flush_events: false,
+                },
                 ToonError::stdin_read,
                 &mut output,
                 ToonError::stdout_write,
@@ -1270,9 +1301,12 @@ mod tests {
             let mut reader = io::Cursor::new([first_line, b"second: 2\n"].concat());
             let error = stream_decode_reader(
                 &mut reader,
-                path,
-                DecodeStreamOptions::default(),
-                2,
+                StreamDecodeOptions {
+                    array_path: path,
+                    options: DecodeStreamOptions::default(),
+                    json_indent: 2,
+                    flush_events: false,
+                },
                 ToonError::stdin_read,
                 &mut BrokenWriter,
                 ToonError::stdout_write,

@@ -74,7 +74,7 @@ pub fn write_json_from_events(
     indent: usize,
     writer: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    write_json_with_error_context(events, indent, writer, |error| {
+    write_json_with_error_context(events, indent, writer, false, |error| {
         ToonError::io("Failed to write JSON stream", None, error)
     })
 }
@@ -125,11 +125,13 @@ pub fn write_json_from_toon(
     write_json_from_events(events, json_indent, writer)
 }
 
-/// Let the CLI attach the output filename without changing errors from the input source.
+/// Let the CLI publish each event to a direct destination and attach output error context.
+/// Library writers leave flushing to their caller; staged CLI files also keep buffering.
 pub(crate) fn write_json_with_error_context(
     events: impl IntoIterator<Item = Result<JsonStreamEvent>>,
     indent: usize,
     writer: &mut (impl Write + ?Sized),
+    flush_events: bool,
     write_error: impl Fn(std::io::Error) -> ToonError,
 ) -> Result<()> {
     format_events(
@@ -137,6 +139,7 @@ pub(crate) fn write_json_with_error_context(
         indent,
         &mut WriterOutput {
             writer,
+            flush_events,
             write_error,
         },
     )
@@ -146,6 +149,10 @@ pub(crate) fn write_json_with_error_context(
 trait JsonOutput {
     fn text(&mut self, text: &str) -> Result<()>;
     fn spaces(&mut self, count: usize) -> Result<()>;
+
+    fn event_finished(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     fn owned_text(&mut self, text: String) -> Result<()> {
         self.text(&text)
@@ -175,6 +182,7 @@ impl JsonOutput for Vec<String> {
 
 struct WriterOutput<'a, W: Write + ?Sized, F> {
     writer: &'a mut W,
+    flush_events: bool,
     write_error: F,
 }
 
@@ -197,6 +205,13 @@ impl<W: Write + ?Sized, F: Fn(std::io::Error) -> ToonError> JsonOutput for Write
 
     fn string(&mut self, value: &str) -> Result<()> {
         write_json_string(self.writer, value).map_err(&self.write_error)
+    }
+
+    fn event_finished(&mut self) -> Result<()> {
+        if self.flush_events {
+            self.writer.flush().map_err(&self.write_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -388,6 +403,9 @@ fn format_events(
                 }
             }
         }
+        // The next event can require more input. Direct CLI destinations must expose the
+        // completed JSON prefix before that read, including prefixes shorter than a buffer.
+        out.event_finished()?;
     }
 
     validator.finish()
@@ -409,9 +427,155 @@ fn write_primitive(value: &crate::JsonPrimitive, output: &mut impl JsonOutput) -
 mod reader_tests {
     use super::*;
     use crate::decode::reader::FirstEofReader;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::io::{self, Read};
     use std::rc::Rc;
+
+    #[test]
+    fn direct_output_publishes_each_complete_event_before_source_demand() {
+        struct BufferedProbe {
+            pending: Vec<u8>,
+            published: Rc<RefCell<Vec<u8>>>,
+            flushes: Rc<Cell<usize>>,
+        }
+
+        impl Write for BufferedProbe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = bytes.len().min(2);
+                self.pending.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.published.borrow_mut().append(&mut self.pending);
+                self.flushes.set(self.flushes.get() + 1);
+                Ok(())
+            }
+        }
+
+        let prefixes = [
+            "{",
+            "{\"a\":",
+            "{\"a\":[",
+            "{\"a\":[\"λ\\n\\\"\"",
+            "{\"a\":[\"λ\\n\\\"\"]",
+            "{\"a\":[\"λ\\n\\\"\"]}",
+        ];
+        // Direct CLI output publishes every event. Staging and the public writer both
+        // retain their caller-controlled flushing contract without changing JSON bytes.
+        for (direct, public) in [(true, false), (false, false), (false, true)] {
+            let published = Rc::new(RefCell::new(Vec::new()));
+            let flushes = Rc::new(Cell::new(0));
+            let mut writer = BufferedProbe {
+                pending: Vec::new(),
+                published: Rc::clone(&published),
+                flushes: Rc::clone(&flushes),
+            };
+            let mut events = [
+                JsonStreamEvent::StartObject,
+                JsonStreamEvent::Key {
+                    key: "a".into(),
+                    was_quoted: false,
+                },
+                JsonStreamEvent::StartArray { length: 1 },
+                JsonStreamEvent::Primitive {
+                    value: crate::JsonPrimitive::String("λ\n\"".into()),
+                },
+                JsonStreamEvent::EndArray,
+                JsonStreamEvent::EndObject,
+            ]
+            .into_iter();
+            let mut requested = 0;
+            let source = std::iter::from_fn(|| {
+                let prefix = if requested > 0 && direct {
+                    prefixes[requested - 1]
+                } else {
+                    ""
+                };
+                assert_eq!(published.borrow().as_slice(), prefix.as_bytes());
+                assert_eq!(flushes.get(), if direct { requested } else { 0 });
+                requested += 1;
+                events.next().map(Ok)
+            });
+            if public {
+                write_json_from_events(source, 0, &mut writer).unwrap();
+            } else {
+                write_json_with_error_context(
+                    source,
+                    0,
+                    &mut writer,
+                    direct,
+                    ToonError::stdout_write,
+                )
+                .unwrap();
+            }
+            assert_eq!(requested, prefixes.len() + 1);
+            let output = if direct {
+                published.borrow().clone()
+            } else {
+                writer.pending
+            };
+            assert_eq!(output, prefixes.last().unwrap().as_bytes());
+        }
+    }
+
+    #[test]
+    fn direct_output_flush_failure_preserves_payload_and_stops_source_reads() {
+        #[derive(Debug)]
+        struct FlushFailure;
+
+        impl std::fmt::Display for FlushFailure {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("output flush failed")
+            }
+        }
+
+        impl std::error::Error for FlushFailure {}
+
+        #[derive(Default)]
+        struct FailingFlush {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+
+        impl Write for FailingFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert_eq!(self.flushes, 0, "no writes after the first flush failure");
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, FlushFailure))
+            }
+        }
+
+        let polls = Cell::new(0);
+        let source = [JsonStreamEvent::StartObject, JsonStreamEvent::EndObject]
+            .into_iter()
+            .map(|event| {
+                polls.set(polls.get() + 1);
+                Ok(event)
+            });
+        let mut writer = FailingFlush::default();
+        let error = write_json_with_error_context(source, 2, &mut writer, true, |error| {
+            ToonError::io("direct JSON destination", None, error)
+        })
+        .unwrap_err();
+        let ToonError::Io {
+            operation, source, ..
+        } = error
+        else {
+            panic!("expected the original output I/O error")
+        };
+        assert_eq!(operation, "direct JSON destination");
+        assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+        assert!(source.get_ref().unwrap().is::<FlushFailure>());
+        assert_eq!(polls.get(), 1);
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(writer.bytes, b"{");
+    }
 
     #[derive(Default)]
     struct ReadProbe {

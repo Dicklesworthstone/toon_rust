@@ -799,3 +799,220 @@ fn known_count_header_flush_errors_return_before_reading_stdin() {
         }
     }
 }
+
+mod live_decoding {
+    use std::io::{self, Read, Write};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start_decoder(
+        jsonl: bool,
+        selected: bool,
+        stats: bool,
+        destination: Option<&str>,
+    ) -> ChildGuard {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_toon"));
+        command.args([
+            "--decode",
+            if jsonl { "--jsonl" } else { "--stream" },
+            "--json-indent",
+            if selected && !jsonl { "2" } else { "0" },
+        ]);
+        if selected {
+            command.args(["--array-path", "/data/rows"]);
+        }
+        if stats {
+            command.arg("--stats");
+        }
+        if let Some(path) = destination {
+            command.args(["--output", path]);
+        }
+        ChildGuard(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn wait_for_exit(child: &mut ChildGuard) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "decoder waited for more input");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn read_stderr(child: &mut ChildGuard) -> String {
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        stderr
+    }
+
+    fn assert_live_pipe(jsonl: bool, selected: bool, stats: bool, destination: Option<&str>) {
+        let (header, first_row, second_row, tail) = if selected {
+            (
+                "meta: before\ndata:\n  rows[2]{id,name}:\n",
+                "    1,Ada\n",
+                "    2,Lin\n",
+                "tail: after\n",
+            )
+        } else {
+            ("[2]{id,name}:\n", "  1,Ada\n", "  2,Lin\n", "")
+        };
+        let mut phases = Vec::new();
+        let ending = if jsonl {
+            phases.push((
+                format!("{header}{first_row}"),
+                "{\"id\":1,\"name\":\"Ada\"}\n",
+            ));
+            phases.push((second_row.to_owned(), "{\"id\":2,\"name\":\"Lin\"}\n"));
+            ""
+        } else {
+            phases.push((header.to_owned(), "["));
+            if selected {
+                phases.push((
+                    first_row.to_owned(),
+                    "\n  {\n    \"id\": 1,\n    \"name\": \"Ada\"\n  }",
+                ));
+                phases.push((
+                    second_row.to_owned(),
+                    ",\n  {\n    \"id\": 2,\n    \"name\": \"Lin\"\n  }",
+                ));
+                "\n]\n"
+            } else {
+                phases.push((first_row.to_owned(), "{\"id\":1,\"name\":\"Ada\"}"));
+                phases.push((second_row.to_owned(), ",{\"id\":2,\"name\":\"Lin\"}"));
+                "]\n"
+            }
+        };
+
+        let mut child = start_decoder(jsonl, selected, stats, destination);
+        let mut input = child.0.stdin.take().unwrap();
+        let mut output = child.0.stdout.take().unwrap();
+        let lengths: Vec<_> = phases.iter().map(|(_, expected)| expected.len()).collect();
+        let (send, receive) = mpsc::channel();
+        let reading = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut complete = Vec::new();
+            for length in lengths {
+                let mut bytes = vec![0; length];
+                output.read_exact(&mut bytes)?;
+                send.send(bytes.clone()).map_err(io::Error::other)?;
+                complete.extend(bytes);
+            }
+            output.read_to_end(&mut complete)?;
+            Ok(complete)
+        });
+        let mut expected = String::new();
+        for (source, prefix) in phases {
+            input.write_all(source.as_bytes()).unwrap();
+            input.flush().unwrap();
+            let published = receive.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|error| {
+                panic!(
+                    "jsonl={jsonl}, selected={selected}, stats={stats}, destination={destination:?} stalled before {prefix:?}: {error}"
+                )
+            });
+            assert_eq!(published, prefix.as_bytes());
+            assert!(child.0.try_wait().unwrap().is_none());
+            expected.push_str(prefix);
+        }
+        input.write_all(tail.as_bytes()).unwrap();
+        drop(input);
+        let outcome = wait_for_exit(&mut child);
+        let stderr = read_stderr(&mut child);
+        assert!(outcome.success(), "{stderr}");
+        expected.push_str(ending);
+        assert_eq!(reading.join().unwrap().unwrap(), expected.as_bytes());
+        assert_eq!(stderr.contains("Token estimates:"), stats, "{stderr}");
+        assert_eq!(
+            stderr.contains("Decoded `"),
+            destination.is_some(),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn small_json_prefixes_and_jsonl_records_arrive_before_more_input() {
+        let destinations = if cfg!(target_os = "linux") {
+            vec![None, Some("/dev/stdout")]
+        } else {
+            vec![None]
+        };
+        for jsonl in [false, true] {
+            for selected in [false, true] {
+                for stats in [false, true] {
+                    for &destination in &destinations {
+                        assert_live_pipe(jsonl, selected, stats, destination);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decode_flush_failures_return_while_stdin_is_still_open() {
+        for jsonl in [false, true] {
+            for selected in [false, true] {
+                for stats in [false, true] {
+                    let mut child = start_decoder(jsonl, selected, stats, Some("/dev/full"));
+                    let mut input = child.0.stdin.take().unwrap();
+                    let header = if selected {
+                        "meta: before\ndata:\n  rows[2]{id}:\n"
+                    } else {
+                        "[2]{id}:\n"
+                    };
+                    input.write_all(header.as_bytes()).unwrap();
+                    if jsonl {
+                        input
+                            .write_all(if selected { b"    1\n" } else { b"  1\n" })
+                            .unwrap();
+                    }
+                    input.flush().unwrap();
+                    // Neither the next row nor EOF is supplied until the child has failed.
+                    let outcome = wait_for_exit(&mut child);
+                    assert_eq!(outcome.code(), Some(1));
+                    let stderr = read_stderr(&mut child);
+                    assert!(
+                        stderr.starts_with("Failed to write to file '/dev/full': "),
+                        "{stderr}"
+                    );
+                    assert!(!stderr.contains("Failed to read"), "{stderr}");
+                    assert!(!stderr.contains("Token estimates:"), "{stderr}");
+                    assert!(!stderr.contains("Decoded `"), "{stderr}");
+                    let mut stdout = Vec::new();
+                    child
+                        .0
+                        .stdout
+                        .take()
+                        .unwrap()
+                        .read_to_end(&mut stdout)
+                        .unwrap();
+                    assert_eq!(stdout, [] as [u8; 0]);
+                    drop(input);
+                }
+            }
+        }
+    }
+}
