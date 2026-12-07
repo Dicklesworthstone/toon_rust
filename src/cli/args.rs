@@ -18,6 +18,7 @@ use std::path::PathBuf;
     toon data.toon --jsonl           # Emit one compact JSON record per root-array item
     toon data.json --stream --array-length 1000  # Encode a known-length JSON array incrementally
     toon data.jsonl --encode --jsonl --array-length 1000  # Encode JSON Lines into a TOON array
+    toon data.json --stream --array-length 1000 --fields '[\"id\",\"name\"]'  # Stream a table
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
     /// Input file path (omit or use "-" to read from stdin)
@@ -43,7 +44,7 @@ pub struct Args {
          --expand-paths off. Object members are emitted in source order, including repeated \
          keys; they are not merged. Supports --stats without buffering the document. \
          For encoding, provide --array-length N to read a JSON root array one element at a \
-         time and emit expanded-list TOON. The declared count is checked against the input. \
+         time and emit expanded-list TOON, or a table with --fields. The declared count is checked against the input. \
          A late input error can leave partial output on stdout. \
          Regular output files are replaced only after the entire input succeeds."
     )]
@@ -57,6 +58,21 @@ pub struct Args {
         conflicts_with = "decode"
     )]
     pub array_length: Option<usize>,
+
+    /// JSON array of column names for streaming object records as a TOON table
+    #[arg(
+        long,
+        value_name = "JSON",
+        requires = "array_length",
+        conflicts_with = "decode",
+        long_help = "Encode streamed JSON-array or JSON Lines object records as a compact TOON table. \
+         Supply a nonempty JSON array of unique column names, for example '[\"id\",\"name\"]'. \
+         Requires --array-length N and --stream or --encode --jsonl. Every record must \
+         contain exactly these fields with primitive values; missing, extra, or nested fields \
+         are errors. Columns follow schema order even when input keys are reordered. \
+         Field names are literal, and key folding does not affect the table schema."
+    )]
+    pub fields: Option<String>,
 
     /// Decode to JSON Lines, or encode them with --encode --array-length N
     #[arg(
@@ -211,6 +227,7 @@ mod tests {
             decode: false,
             stream: false,
             array_length: None,
+            fields: None,
             jsonl: false,
             delimiter: ',',
             indent: 2,
@@ -233,6 +250,7 @@ mod tests {
             decode: false,
             stream: false,
             array_length: None,
+            fields: None,
             jsonl: false,
             delimiter: ',',
             indent: 2,

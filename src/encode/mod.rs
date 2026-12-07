@@ -1360,7 +1360,7 @@ mod tests {
 
         struct Field(Cell<usize>);
         impl AsRef<str> for Field {
-            fn as_ref(&self) -> &str {
+            fn as_ref(&self) -> &'static str {
                 self.0.set(self.0.get() + 1);
                 assert_eq!(self.0.get(), 1, "schema name converted twice");
                 "id"

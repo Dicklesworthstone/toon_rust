@@ -421,3 +421,171 @@ fn json_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
         _ => false,
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn dangling_output_symlinks_publish_only_complete_jsonl_conversions() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    for stats in [false, true] {
+        let directory = tempfile::TempDir::new().unwrap();
+        let target = directory.path().join("created.toon");
+        let alias = directory.path().join("output.toon");
+        symlink("created.toon", &alias).unwrap();
+        for input in ["1\n{\n", "1\n", "1\n2\n3\n"] {
+            let mut command = assert_cmd::Command::new(env!("CARGO_BIN_EXE_toon"));
+            command.args(["--encode", "--jsonl", "--array-length", "2"]);
+            if stats {
+                command.arg("--stats");
+            }
+            command
+                .arg("--output")
+                .arg(&alias)
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("");
+            assert_eq!(
+                fs::symlink_metadata(&target).unwrap_err().kind(),
+                io::ErrorKind::NotFound,
+                "failed conversion must not create the dangling link target"
+            );
+            assert_eq!(
+                fs::read_link(&alias).unwrap(),
+                std::path::Path::new("created.toon")
+            );
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+        let mut command = assert_cmd::Command::new(env!("CARGO_BIN_EXE_toon"));
+        command.args(["--encode", "--jsonl", "--array-length", "2"]);
+        if stats {
+            command.arg("--stats");
+        }
+        command
+            .arg("--output")
+            .arg(&alias)
+            .write_stdin("1\n2\n")
+            .assert()
+            .success()
+            .stdout("");
+        assert_eq!(fs::read(&target).unwrap(), b"[2]:\n  - 1\n  - 2\n");
+        assert_eq!(
+            fs::read_link(&alias).unwrap(),
+            std::path::Path::new("created.toon")
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_output_symlink_chains_follow_each_links_relative_directory() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let links = directory.path().join("links");
+    let data = directory.path().join("data");
+    fs::create_dir(&links).unwrap();
+    fs::create_dir(&data).unwrap();
+    let alias = directory.path().join("output.toon");
+    let relay = links.join("relay.toon");
+    let directory_alias = directory.path().join("data-alias");
+    symlink("links/relay.toon", &alias).unwrap();
+    symlink("../data-alias/created.toon", &relay).unwrap();
+    symlink("data", &directory_alias).unwrap();
+    let target = data.join("created.toon");
+
+    for (input, succeeds) in [("true\n{\n", false), ("true\nfalse\n", true)] {
+        let result = assert_cmd::Command::new(env!("CARGO_BIN_EXE_toon"))
+            .args(["--encode", "--jsonl", "--array-length", "2"])
+            .arg("--output")
+            .arg(&alias)
+            .write_stdin(input)
+            .assert();
+        if succeeds {
+            result.success().stdout("");
+            assert_eq!(fs::read(&target).unwrap(), b"[2]:\n  - true\n  - false\n");
+            assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
+        } else {
+            result.failure().stdout("");
+            assert_eq!(
+                fs::symlink_metadata(&target).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+        }
+        assert_eq!(
+            fs::read_link(&alias).unwrap(),
+            std::path::Path::new("links/relay.toon")
+        );
+        assert_eq!(
+            fs::read_link(&relay).unwrap(),
+            std::path::Path::new("../data-alias/created.toon")
+        );
+        assert_eq!(
+            fs::read_link(&directory_alias).unwrap(),
+            std::path::Path::new("data")
+        );
+        assert_eq!(fs::read_dir(&links).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 4);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn output_symlink_cycles_preserve_filesystem_errors_and_links() {
+    use predicates::prelude::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let first = directory.path().join("first.toon");
+    let second = directory.path().join("second.toon");
+    symlink("second.toon", &first).unwrap();
+    symlink("first.toon", &second).unwrap();
+    let original_error = fs::metadata(&first).unwrap_err().to_string();
+    assert_cmd::Command::new(env!("CARGO_BIN_EXE_toon"))
+        .args(["--encode", "--jsonl", "--array-length", "1"])
+        .arg("--output")
+        .arg(&first)
+        .write_stdin("true\n")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(original_error));
+    assert_eq!(
+        fs::read_link(first).unwrap(),
+        std::path::Path::new("second.toon")
+    );
+    assert_eq!(
+        fs::read_link(second).unwrap(),
+        std::path::Path::new("first.toon")
+    );
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn output_symlinks_to_stdout_keep_streaming_to_special_files() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let alias = directory.path().join("output.toon");
+    symlink("/dev/stdout", &alias).unwrap();
+    assert_cmd::Command::new(env!("CARGO_BIN_EXE_toon"))
+        .args(["--encode", "--jsonl", "--array-length", "2"])
+        .arg("--output")
+        .arg(&alias)
+        .write_stdin("1\n2\n")
+        .assert()
+        .success()
+        .stdout("[2]:\n  - 1\n  - 2\n");
+    assert_eq!(
+        fs::read_link(alias).unwrap(),
+        std::path::Path::new("/dev/stdout")
+    );
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}

@@ -111,6 +111,7 @@ fn run_encode(args: &Args) -> Result<()> {
 }
 
 fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> Result<()> {
+    let fields = args.fields.as_deref().map(parse_table_fields).transpose()?;
     let mut input_count = TokenCounter::new(true);
     let mut output_count = TokenCounter::new(false);
     let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
@@ -124,6 +125,7 @@ fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> R
                     encode_item_source(
                         crate::json_lines_from_reader(reader),
                         length,
+                        fields.as_deref(),
                         options,
                         read_error,
                         writer,
@@ -133,6 +135,7 @@ fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> R
                     encode_item_source(
                         crate::json_array_items_from_reader(reader),
                         length,
+                        fields.as_deref(),
                         options,
                         read_error,
                         writer,
@@ -171,10 +174,33 @@ fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> R
     Ok(())
 }
 
+fn parse_table_fields(input: &str) -> Result<Vec<String>> {
+    let fields: Vec<String> = serde_json::from_str(input).map_err(|error| {
+        ToonError::message(format!(
+            "Invalid --fields schema: expected a JSON array of column names: {error}"
+        ))
+    })?;
+    if fields.is_empty() {
+        return Err(ToonError::message(
+            "--fields requires at least one column name",
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(fields.len());
+    for field in &fields {
+        if !seen.insert(field.as_str()) {
+            return Err(ToonError::message(format!(
+                "Duplicate column name in --fields: {field:?}"
+            )));
+        }
+    }
+    Ok(fields)
+}
+
 /// Keep input failures distinct from output failures for both streamed JSON sources.
 fn encode_item_source(
     items: impl Iterator<Item = Result<crate::JsonValue>>,
     length: usize,
+    fields: Option<&[String]>,
     options: EncodeOptions,
     read_error: &dyn Fn(io::Error) -> ToonError,
     writer: &mut dyn Write,
@@ -190,11 +216,15 @@ fn encode_item_source(
             }
         })
     });
-    crate::write_toon_from_array_items(length, items, Some(options), writer).map_err(|error| {
-        match error {
-            ToonError::Io { source, .. } if !input_failed => write_error(source),
-            error => error,
+    let result = match fields {
+        Some(fields) => {
+            crate::write_toon_from_object_rows(fields, length, items, Some(options), writer)
         }
+        None => crate::write_toon_from_array_items(length, items, Some(options), writer),
+    };
+    result.map_err(|error| match error {
+        ToonError::Io { source, .. } if !input_failed => write_error(source),
+        error => error,
     })
 }
 
@@ -504,20 +534,32 @@ fn write_output_with(
 }
 
 /// Stage regular files beside the destination, then replace it only after all writes succeed.
-/// Symlinks to regular files keep their links and stage beside the resolved target. Special
-/// files retain direct writes (for example, /dev/stdout).
+/// Symlinks to regular or missing files keep their links and stage beside the resolved target.
+/// Special files retain direct writes (for example, /dev/stdout).
 fn write_file_output(
     path: &Path,
     write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
 ) -> Result<()> {
-    let permissions = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_symlink() && path.is_file() => {
+    let metadata = std::fs::symlink_metadata(path);
+    if metadata
+        .as_ref()
+        .is_ok_and(|metadata| metadata.is_symlink())
+    {
+        let stage_target = match std::fs::metadata(path) {
+            Ok(target) => target.is_file(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => return Err(ToonError::file_create(path.to_path_buf(), error)),
+        };
+        if stage_target {
             // Direct truncation could destroy the still-open input when streaming to an
-            // output symlink that aliases it. Replace the regular target, never the link.
-            let target = std::fs::canonicalize(path)
+            // output symlink that aliases it. A dangling link must not publish a new target
+            // until the whole document succeeds either. Replace the target, never the link.
+            let target = resolve_output_symlink(path)
                 .map_err(|error| ToonError::file_create(path.to_path_buf(), error))?;
             return write_file_output(&target, write_document);
         }
+    }
+    let permissions = match metadata {
         Ok(metadata) if metadata.is_file() => {
             // Atomic replacement needs directory permissions. Also require the original file
             // to be writable, as File::create did, without truncating its existing contents.
@@ -571,6 +613,28 @@ fn write_file_output(
         .persist(path)
         .map_err(|error| ToonError::file_write(path.to_path_buf(), error.error))?;
     Ok(())
+}
+
+/// Resolve a link chain without requiring its final file to exist. Let the filesystem check
+/// cycles, directory links and permissions before following a dangling final link ourselves.
+fn resolve_output_symlink(path: &Path) -> io::Result<std::path::PathBuf> {
+    let mut target = path.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&target) {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match std::fs::read_link(&target) {
+            Ok(link) => {
+                target = target.parent().unwrap_or_else(|| Path::new(".")).join(link);
+            }
+            // Keep the pathname intact: its parent can contain directory links or `..`,
+            // and a trailing slash must still fail instead of creating a regular file.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn finish_document(

@@ -2118,8 +2118,223 @@ fn jsonl_encoding_keeps_failed_output_in_output_error_context() {
             .write_stdin("{\"id\":1}\n")
             .assert()
             .failure()
-            .stderr(predicate::str::contains("Failed to write file"))
+            .stderr(predicate::str::contains("Failed to write to file"))
             .stderr(predicate::str::contains("Token estimates").not())
             .stderr(predicate::str::contains("Encoded").not());
+    }
+}
+
+#[test]
+fn streaming_object_tables_use_explicit_column_order_for_json_and_jsonl() {
+    let records = [r#"{"name":"Ada","id":1}"#, r#"{"id":2,"name":"Lin"}"#];
+    let tmp = TempDir::new().unwrap();
+    for jsonl in [false, true] {
+        let input = if jsonl {
+            format!("\u{feff}{}\r\n{}", records[0], records[1])
+        } else {
+            format!("\u{feff}[{},{}]\r\n", records[0], records[1])
+        };
+        let path = tmp
+            .path()
+            .join(if jsonl { "input.jsonl" } else { "input.json" });
+        fs::write(&path, &input).unwrap();
+        for (delimiter, expected) in [
+            ("comma", "[2]{id,name}:\n  1,Ada\n  2,Lin\n"),
+            ("pipe", "[2|]{id|name}:\n  1|Ada\n  2|Lin\n"),
+            ("tab", "[2\t]{id\tname}:\n  1\tAda\n  2\tLin\n"),
+        ] {
+            for from_file in [false, true] {
+                for stats in [false, true] {
+                    let mut command = toon_with_stats(stats);
+                    command.args([
+                        "--encode",
+                        if jsonl { "--jsonl" } else { "--stream" },
+                        "--array-length",
+                        "2",
+                        "--fields",
+                        r#"["id","name"]"#,
+                        "--delimiter",
+                        delimiter,
+                    ]);
+                    if from_file {
+                        command.arg(&path);
+                    } else {
+                        command.write_stdin(input.clone());
+                    }
+                    let result = command.assert().success().stdout(expected);
+                    if stats {
+                        result.stderr(predicate::str::contains("Token estimates:"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn streaming_object_table_fields_are_literal_and_preserve_normalization() {
+    toon()
+        .args([
+            "--encode",
+            "--jsonl",
+            "--array-length",
+            "1",
+            "--fields",
+            r#"["","a,b","user.name","n"]"#,
+            "--key-folding",
+            "safe",
+            "--indent",
+            "4",
+        ])
+        .write_stdin(r#"{"n":1e400,"user.name":"東京","a,b":"x,y","":-0}"#)
+        .assert()
+        .success()
+        .stdout("[1]{\"\",\"a,b\",user.name,n}:\n    0,\"x,y\",東京,null\n");
+
+    for (mode, input) in [("--jsonl", ""), ("--stream", "[]")] {
+        toon()
+            .args([
+                "--encode",
+                mode,
+                "--array-length",
+                "0",
+                "--fields",
+                r#"["id"]"#,
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout("[0]:\n");
+    }
+}
+
+#[test]
+fn streaming_object_table_rejects_invalid_schemas_before_creating_output() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("table.toon");
+    for fields in [
+        "",
+        "id,name",
+        "null",
+        r#"{"id":1}"#,
+        "[]",
+        r#"["id",1]"#,
+        r#"["id","id"]"#,
+        r#"["id","\u0069d"]"#,
+    ] {
+        toon()
+            .args([
+                "--encode",
+                "--jsonl",
+                "--array-length",
+                "0",
+                "--fields",
+                fields,
+            ])
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("--fields"));
+        assert!(!output.exists());
+    }
+    for flags in [
+        vec!["--fields", r#"["id"]"#],
+        vec!["--encode", "--fields", r#"["id"]"#, "--array-length", "1"],
+        vec![
+            "--decode",
+            "--stream",
+            "--fields",
+            r#"["id"]"#,
+            "--array-length",
+            "1",
+        ],
+    ] {
+        toon()
+            .args(flags)
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("")
+            .assert()
+            .failure()
+            .stdout("");
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn streaming_object_table_late_record_and_count_errors_keep_files_atomic() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("records.json");
+    for jsonl in [false, true] {
+        for (length, tail) in [
+            ("2", r#"{"id":2}"#),
+            ("2", r#"{"id":2,"name":"Lin","extra":true}"#),
+            ("2", r#"{"id":2,"name":{"nested":true}}"#),
+            ("2", "null"),
+            ("2", "invalid"),
+            ("3", r#"{"id":2,"name":"Lin"}"#),
+            ("1", r#"{"id":2,"name":"Lin"}"#),
+        ] {
+            let first = r#"{"id":1,"name":"Ada"}"#;
+            let input = if jsonl {
+                format!("{first}\n{tail}\n")
+            } else {
+                format!("[{first},{tail}]")
+            };
+            for stats in [false, true] {
+                fs::write(&path, &input).unwrap();
+                toon_with_stats(stats)
+                    .args([
+                        "--encode",
+                        if jsonl { "--jsonl" } else { "--stream" },
+                        "--array-length",
+                        length,
+                        "--fields",
+                        r#"["id","name"]"#,
+                    ])
+                    .arg(&path)
+                    .arg("-o")
+                    .arg(&path)
+                    .assert()
+                    .failure()
+                    .stdout("")
+                    .stderr(predicate::str::contains("Encoded").not())
+                    .stderr(predicate::str::contains("Token estimates").not());
+                assert_eq!(fs::read_to_string(&path).unwrap(), input);
+                assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn streaming_object_table_output_errors_keep_the_output_context() {
+    for mode in ["--stream", "--jsonl"] {
+        let input = if mode == "--stream" {
+            r#"[{"id":1}]"#
+        } else {
+            r#"{"id":1}"#
+        };
+        toon()
+            .args([
+                "--encode",
+                mode,
+                "--array-length",
+                "1",
+                "--fields",
+                r#"["id"]"#,
+                "-o",
+                "/dev/full",
+            ])
+            .write_stdin(input)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Failed to write to file"))
+            .stderr(predicate::str::contains("/dev/full"))
+            .stderr(predicate::str::contains("Failed to read").not());
     }
 }
