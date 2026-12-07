@@ -1,10 +1,12 @@
 pub mod encoders;
+mod event_input;
 pub mod folding;
 pub mod normalize;
 pub mod primitives;
 pub mod replacer;
 
 pub use encoders::EncodeLines;
+pub use event_input::write_toon_from_events;
 
 #[cfg(feature = "async-stream")]
 pub mod async_encode;

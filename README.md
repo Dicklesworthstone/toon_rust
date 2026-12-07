@@ -985,6 +985,37 @@ destination. The caller controls flushing and any final newline. This API preser
 object members in event order; use value-building decode APIs when duplicate-object merging
 or safe path expansion is needed.
 
+For TOON output, `write_toon_from_events(events, options, writer)` accepts the same
+fallible structural events without collecting a complete value or even a complete record.
+It writes arrays in expanded-list form and checks their exact declared lengths. This
+supports generated event sources and direct pipelines from TOON reader or selected-array
+decoders:
+
+```rust
+use toon::{decode_array_stream_at_path_from_reader, write_toon_from_events};
+
+let input = b"payload:\n  rows[2]{id,name}:\n    1,Ada\n    2,Lin\nmeta: done";
+let events = decode_array_stream_at_path_from_reader(&input[..], "/payload/rows", None)?;
+let mut output = Vec::new();
+write_toon_from_events(events, None, &mut output)?;
+assert_eq!(output, b"[2]:\n  - id: 1\n    name: Ada\n  - id: 2\n    name: Lin");
+# Ok::<(), toon::error::ToonError>(())
+```
+
+The writer retains open-container state, the current event, and an 8 KiB formatting buffer.
+It sends each event's output to the supplied writer before requesting another event;
+container starts and keys can leave a physical line unfinished until the following event.
+Large keys and string values are escaped in chunks without a complete encoded copy.
+Member order and duplicate names are retained. Explicitly quoted keys stay quoted, so
+literal dotted names keep their meaning during later safe path expansion; other keys are
+quoted when syntax requires it. Primitive normalization matches ordinary encoding.
+
+Indentation and delimiters are supported. Replacers and key folding are rejected before
+input or output because they require value context; no tabular-schema inference is attempted.
+Unknown array counts need the record-staging APIs above. The first EOF completes validation,
+and late source errors or additional roots still fail. The caller controls buffering,
+flushing, final newlines, and atomic publication. An empty root object produces empty output.
+
 The existing `encode_lines`, `decode_stream_sync`, and asynchronous vector-returning helpers
 collect their results. With `--features async-stream`, `AsyncEncodeStream` and
 `AsyncDecodeStream` expose incremental streams with cooperative scheduler handoffs, using the

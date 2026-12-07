@@ -79,7 +79,7 @@ impl<'a, W: std::io::Write + ?Sized> ToonWriter<'a, W> {
         }
     }
 
-    fn quoted(&mut self, value: &str) -> std::io::Result<()> {
+    pub(crate) fn quoted(&mut self, value: &str) -> std::io::Result<()> {
         self.text("\"")?;
         let mut start = 0;
         for (index, byte) in value.bytes().enumerate() {
