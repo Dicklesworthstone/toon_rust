@@ -589,3 +589,111 @@ fn output_symlinks_to_stdout_keep_streaming_to_special_files() {
     );
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }
+
+#[cfg(unix)]
+fn run_without_closing_stdin(mut command: std::process::Command) -> std::process::Output {
+    use std::process::{Child, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard {
+        child: Child,
+        completed: bool,
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    let mut child = ChildGuard {
+        child: command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        completed: false,
+    };
+    // Keep every pipe open while checking for exit. Closing stdin or using
+    // wait_with_output here would let an accidental input read complete at EOF.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.child.try_wait().unwrap() {
+            child.completed = true;
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "staging creation failure waited for input instead of returning immediately"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child
+        .child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    child
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_count_staging_creation_errors_preserve_output_before_reading_stdin() {
+    use std::fs;
+    use std::process::Command;
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let missing_directory = directory.path().join("missing-staging-directory");
+    let destination = directory.path().join("output.toon");
+    let original = b"existing output must survive\n";
+    fs::write(&destination, original).unwrap();
+
+    for mode in ["--stream", "--jsonl"] {
+        for schema in [false, true] {
+            for file_output in [false, true] {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_toon"));
+                command
+                    .args(["--encode", mode, "--array-length", "auto", "--stats"])
+                    .env("TMPDIR", &missing_directory);
+                if schema {
+                    command.args(["--fields", r#"["id","name"]"#]);
+                }
+                if file_output {
+                    command.arg("--output").arg(&destination);
+                }
+                let output = run_without_closing_stdin(command);
+                assert_eq!(output.status.code(), Some(1));
+                assert_eq!(output.stdout, [] as [u8; 0]);
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    stderr.starts_with("Failed to create TOON staging file: "),
+                    "wrong failure context for {mode}, schema={schema}, file={file_output}: {stderr}"
+                );
+                assert!(!stderr.contains("Token estimates"), "{stderr}");
+                assert!(!stderr.contains("Encoded"), "{stderr}");
+                assert_eq!(fs::read(&destination).unwrap(), original);
+                assert!(!missing_directory.exists());
+                assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+            }
+        }
+    }
+}

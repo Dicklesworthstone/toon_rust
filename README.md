@@ -372,7 +372,8 @@ Common flags:
 - `-e, --encode`
 - `-d, --decode`
 - `--stream`: decode directly to JSON, or encode a JSON root array with `--array-length`
-- `--array-length <n>`: known root-array count for `--stream` or `--encode --jsonl` encoding
+- `--array-length <N|auto>`: known root-array count, or count records using temporary storage,
+  for `--stream` or `--encode --jsonl` encoding
 - `--fields <json>`: explicit column names for tabular streaming, such as `'["id","name"]'`;
   requires `--array-length` and object records with exactly those primitive fields
 - `--jsonl`: decode a root TOON array into compact JSON Lines, or read JSON Lines with
@@ -417,6 +418,9 @@ toon records.jsonl --encode --jsonl --array-length 100000 --stats -o records.too
 
 # Write compact tabular TOON directly from a JSON object stream
 toon records.json --stream --array-length 100000 --fields '["id","name"]' -o table.toon
+
+# Encode a filtered stream whose final record count is unknown
+cat filtered.jsonl | toon --encode --jsonl --array-length auto --fields '["id","name"]'
 ```
 
 When decoding, `--stream` retains the current input line, its pending events, and open-container state.
@@ -435,8 +439,18 @@ support `--delimiter`, `--indent`, `--key-folding`, and `--flatten-depth`. Each 
 JSON text and parsed value must fit in memory, but the complete array is never collected.
 `--stats` also counts input and output incrementally. The actual count, closing bracket,
 and trailing input are validated; a mismatch is an error even with `--no-strict`.
-Use ordinary encoding when the count is unknown or when automatic root-layout selection is
-needed. Streaming file output retains the same atomic replacement behavior.
+Use `--array-length auto` when the count is unknown. Use ordinary encoding when automatic
+root-layout selection is needed. Streaming file output retains the same atomic replacement
+behavior.
+
+Auto mode reads and encodes each record once, stages the encoded body in a temporary file,
+then writes the completed array header and copies the body to the destination. It supports
+JSON arrays, JSONL, and `--fields` tables. Memory still depends on the largest record and
+schema, with fixed buffering; temporary disk space grows with the encoded body. Output
+begins only after the complete input has succeeded, so malformed JSON or a schema error
+leaves stdout empty. An output-device failure during publication can still leave partial
+stdout. Explicit numeric counts retain immediate output and do not need the extra staging
+file. Statistics count the original input once and the published TOON output once.
 
 With `--fields '["id","name"]'`, either streamed JSON arrays or `--encode --jsonl` sources
 produce a compact table. Columns follow the supplied order, even if a record's keys arrive in
@@ -719,6 +733,35 @@ JSON duplicate members retain the normal parser's last-value semantics before sc
 validation. The wrappers preserve numeric normalization and original I/O errors. Schema
 and options are checked before input is requested; malformed input or a late count error
 can leave partial output, so callers needing atomic publication should stage it separately.
+
+For a source whose count is unknown, `write_toon_from_array_items_auto` and
+`write_toon_from_object_rows_auto` accept caller-provided storage implementing `Read`,
+`Write`, and `Seek`, and return the actual record count. A seekable file keeps staging off
+the heap. The dependency-free library does not choose or create a temporary file for you.
+These functions validate and stage the encoded body before touching the final writer;
+they flush and rewind the staging storage, then publish the canonical header and exactly
+the newly written body. Existing bytes before the initial staging position and trailing
+bytes from earlier contents are excluded from output. The caller controls flushing of
+the final destination. Staging I/O errors retain their operation and original error payload.
+
+```rust
+use std::io::Cursor;
+use toon::{JsonValue, write_toon_from_object_rows_auto};
+
+let records = [Ok(JsonValue::Object(vec![
+    ("name".into(), JsonValue::from("Ada")),
+    ("id".into(), JsonValue::from(1.0)),
+]))];
+// This small example uses memory; use a seekable file for a large source.
+let mut staging = Cursor::new(Vec::new());
+let mut output = Vec::new();
+let count = write_toon_from_object_rows_auto(
+    &["id", "name"], records, None, &mut staging, &mut output,
+)?;
+assert_eq!(count, 1);
+assert_eq!(output, b"[1]{id,name}:\n  1,Ada");
+# Ok::<(), toon::error::ToonError>(())
+```
 
 For nested or heterogeneous records with a known count, `write_toon_from_array_items`
 accepts a fallible source of values and retains only the current item. The root array uses

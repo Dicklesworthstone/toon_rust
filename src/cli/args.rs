@@ -18,6 +18,7 @@ use std::path::PathBuf;
     toon data.toon --jsonl           # Emit one compact JSON record per root-array item
     toon data.json --stream --array-length 1000  # Encode a known-length JSON array incrementally
     toon data.jsonl --encode --jsonl --array-length 1000  # Encode JSON Lines into a TOON array
+    toon data.jsonl --encode --jsonl --array-length auto  # Count records with bounded-memory staging
     toon data.json --stream --array-length 1000 --fields '[\"id\",\"name\"]'  # Stream a table
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
@@ -43,21 +44,22 @@ pub struct Args {
         long_help = "Decode directly to JSON without retaining the document. When decoding, requires \
          --expand-paths off. Object members are emitted in source order, including repeated \
          keys; they are not merged. Supports --stats without buffering the document. \
-         For encoding, provide --array-length N to read a JSON root array one element at a \
+         For encoding, provide --array-length N or auto to read a JSON root array one element at a \
          time and emit expanded-list TOON, or a table with --fields. The declared count is checked against the input. \
+         Auto counts records while staging encoded output in a temporary file, then publishes it after EOF. \
          A late input error can leave partial output on stdout. \
          Regular output files are replaced only after the entire input succeeds."
     )]
     pub stream: bool,
 
-    /// Known root-array length for --stream or --encode --jsonl encoding
+    /// Root-array length, or auto to count records using temporary storage
     #[arg(
         long,
-        value_name = "N",
+        value_name = "N|auto",
         requires = "streaming_input",
         conflicts_with = "decode"
     )]
-    pub array_length: Option<usize>,
+    pub array_length: Option<ArrayLength>,
 
     /// JSON array of column names for streaming object records as a TOON table
     #[arg(
@@ -67,21 +69,22 @@ pub struct Args {
         conflicts_with = "decode",
         long_help = "Encode streamed JSON-array or JSON Lines object records as a compact TOON table. \
          Supply a nonempty JSON array of unique column names, for example '[\"id\",\"name\"]'. \
-         Requires --array-length N and --stream or --encode --jsonl. Every record must \
+         Requires --array-length N or auto and --stream or --encode --jsonl. Every record must \
          contain exactly these fields with primitive values; missing, extra, or nested fields \
          are errors. Columns follow schema order even when input keys are reordered. \
          Field names are literal, and key folding does not affect the table schema."
     )]
     pub fields: Option<String>,
 
-    /// Decode to JSON Lines, or encode them with --encode --array-length N
+    /// Decode to JSON Lines, or encode them with --encode --array-length N|auto
     #[arg(
         long,
         conflicts_with = "stream",
         long_help = "Decode a root TOON array to one compact JSON value per line, including from stdin. \
          An empty array produces no records. Supports --expand-paths safe and --stats. \
-         With --encode --array-length N, read one JSON value per physical line and encode \
-         a counted TOON root array. Empty input has zero records; blank records are errors. \
+         With --encode --array-length N or auto, read one JSON value per physical line and encode \
+         a counted TOON root array. Auto stages encoded output in a temporary file and publishes \
+         only after the complete input succeeds. Empty input has zero records; blank records are errors. \
          LF, CRLF, an unterminated final record, and one initial UTF-8 BOM are accepted. \
          A late input error can leave earlier records on stdout. Regular output files are \
          replaced only after the entire input succeeds."
@@ -128,6 +131,26 @@ pub struct Args {
     /// Show token estimates for the JSON and TOON forms (stderr)
     #[arg(long)]
     pub stats: bool,
+}
+
+/// A caller-supplied record count or a count obtained by staging the encoded body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayLength {
+    Known(usize),
+    Auto,
+}
+
+impl std::str::FromStr for ArrayLength {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "auto" {
+            return Ok(Self::Auto);
+        }
+        value.parse().map(Self::Known).map_err(|_| {
+            format!("Invalid array length {value:?}: expected a non-negative integer or auto")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

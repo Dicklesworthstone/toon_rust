@@ -2338,3 +2338,405 @@ fn streaming_object_table_output_errors_keep_the_output_context() {
             .stderr(predicate::str::contains("Failed to read").not());
     }
 }
+
+#[test]
+fn auto_counted_sources_match_explicit_counts_and_raw_statistics() {
+    let records = [
+        format!(
+            r#"{{"name":"A|,\tB é😀","id":7,"n":1e{},"id":-0}}"#,
+            "9".repeat(80)
+        ),
+        r#"{"n":0.333333333333333333333333,"id":2,"name":"Lin"}"#.to_string(),
+        r#"{"id":3,"name":"last\nline","n":1e-400}"#.to_string(),
+    ];
+    for jsonl in [false, true] {
+        for table in [false, true] {
+            for (case, length) in [0, 1, 3].into_iter().enumerate() {
+                let input = if jsonl && length == 0 {
+                    String::new()
+                } else if jsonl {
+                    format!("\u{feff}{}", records[..length].join("\r\n"))
+                } else {
+                    format!("\u{feff}[{}]\r\n", records[..length].join(","))
+                };
+                let delimiter =
+                    ["comma", "pipe", "tab"][(case + usize::from(jsonl) + usize::from(table)) % 3];
+                let stats = length != 1;
+                let encode = |count: &str| {
+                    let mut command = toon_with_stats(stats);
+                    command.args([
+                        "--encode",
+                        if jsonl { "--jsonl" } else { "--stream" },
+                        "--array-length",
+                        count,
+                        "--delimiter",
+                        delimiter,
+                        "--indent",
+                        "4",
+                        "--key-folding",
+                        "safe",
+                        "--flatten-depth",
+                        "2",
+                    ]);
+                    if table {
+                        command.args(["--fields", r#"["id","name","n"]"#]);
+                    }
+                    command
+                        .write_stdin(input.clone())
+                        .assert()
+                        .success()
+                        .get_output()
+                        .clone()
+                };
+                let known = encode(&length.to_string());
+                let automatic = encode("auto");
+                assert_eq!(automatic.stdout, known.stdout);
+                assert_eq!(automatic.stderr, known.stderr);
+                if length == 0 {
+                    let expected = match delimiter {
+                        "comma" => "[0]:\n",
+                        "pipe" => "[0|]:\n",
+                        "tab" => "[0\t]:\n",
+                        _ => unreachable!("test only chooses supported delimiters"),
+                    };
+                    assert_eq!(automatic.stdout, expected.as_bytes());
+                }
+                if stats {
+                    let estimate = |text: &str| {
+                        (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                            .max(text.split_whitespace().count())
+                            .max(1)
+                    };
+                    let expected = format!(
+                        "Token estimates: ~{} (JSON) → ~{} (TOON)",
+                        estimate(input.strip_prefix('\u{feff}').unwrap_or(&input)),
+                        estimate(std::str::from_utf8(&automatic.stdout).unwrap()),
+                    );
+                    assert!(
+                        std::str::from_utf8(&automatic.stderr)
+                            .unwrap()
+                            .contains(&expected)
+                    );
+                } else {
+                    assert_eq!(automatic.stderr, [] as [u8; 0]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_counted_files_preserve_nested_options_and_replace_same_path_on_success() {
+    let tmp = TempDir::new().unwrap();
+    let input_path = tmp.path().join("records.json");
+    let output_path = tmp.path().join("output.toon");
+    for jsonl in [false, true] {
+        for table in [false, true] {
+            let records = if table {
+                [
+                    r#"{"user.name":"Ada","id":1}"#,
+                    r#"{"id":2,"user.name":"Lin"}"#,
+                ]
+            } else {
+                [
+                    r#"{"id":1,"user":{"name":"Ada"},"items":[1,2]}"#,
+                    r#"["a|b",null]"#,
+                ]
+            };
+            let input = if jsonl {
+                format!("\u{feff}{}", records.join("\r\n"))
+            } else {
+                format!("\u{feff}[{}]\r\n", records.join(","))
+            };
+            let command = |count: &str| {
+                let mut command = toon_with_stats(true);
+                command.args([
+                    "--encode",
+                    if jsonl { "--jsonl" } else { "--stream" },
+                    "--array-length",
+                    count,
+                    "--delimiter",
+                    "pipe",
+                    "--indent",
+                    "4",
+                    "--key-folding",
+                    "safe",
+                    "--flatten-depth",
+                    "2",
+                ]);
+                if table {
+                    command.args(["--fields", r#"["id","user.name"]"#]);
+                }
+                command
+            };
+            let expected = command("2")
+                .write_stdin(input.clone())
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            fs::write(&input_path, &input).unwrap();
+            fs::write(&output_path, "previous output").unwrap();
+            for destination in [&output_path, &input_path] {
+                command("auto")
+                    .arg(&input_path)
+                    .arg("-o")
+                    .arg(destination)
+                    .assert()
+                    .success()
+                    .stdout("")
+                    .stderr(predicate::str::contains("Encoded"))
+                    .stderr(predicate::str::contains("Token estimates:"));
+                assert_eq!(fs::read(destination).unwrap(), expected);
+                if destination != &input_path {
+                    assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
+                }
+            }
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        }
+    }
+}
+
+#[test]
+fn auto_counted_late_errors_leave_stdout_and_existing_destinations_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let input_path = tmp.path().join("records.json");
+    let output_path = tmp.path().join("output.toon");
+    let sentinel = b"previous output must survive\n";
+    for jsonl in [false, true] {
+        for (tail, fields, diagnostic) in [
+            ("false trailing".to_string(), None, "Failed to parse JSON"),
+            (
+                r#"{"other":2}"#.to_string(),
+                Some(r#"["id"]"#),
+                "Object row 2",
+            ),
+            (
+                format!("{}0{}", "[".repeat(127), "]".repeat(127)),
+                None,
+                "depth",
+            ),
+        ] {
+            let input = if jsonl {
+                format!("{{\"id\":1}}\r\n{tail}")
+            } else {
+                format!("[{{\"id\":1}},{tail}]")
+            };
+            for stats in [false, true] {
+                fs::write(&input_path, &input).unwrap();
+                fs::write(&output_path, sentinel).unwrap();
+                for destination in [None, Some(&output_path), Some(&input_path)] {
+                    let mut command = toon_with_stats(stats);
+                    command.args([
+                        "--encode",
+                        if jsonl { "--jsonl" } else { "--stream" },
+                        "--array-length",
+                        "auto",
+                    ]);
+                    if let Some(fields) = fields {
+                        command.args(["--fields", fields]);
+                    }
+                    if let Some(destination) = destination {
+                        command.arg(&input_path).arg("-o").arg(destination);
+                    } else {
+                        command.write_stdin(input.clone());
+                    }
+                    command
+                        .assert()
+                        .failure()
+                        .stdout("")
+                        .stderr(predicate::str::contains(diagnostic))
+                        .stderr(predicate::str::contains("Encoded").not())
+                        .stderr(predicate::str::contains("Token estimates:").not());
+                    assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
+                    assert_eq!(fs::read(&output_path).unwrap(), sentinel);
+                    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_counted_mode_rejects_invalid_lengths_and_configuration_before_output() {
+    let tmp = TempDir::new().unwrap();
+    let output = tmp.path().join("new.toon");
+    for length in [
+        "",
+        "AUTO",
+        "Auto",
+        "-1",
+        "1.5",
+        "NaN",
+        "auto0",
+        "18446744073709551616",
+    ] {
+        toon()
+            .args(["--encode", "--stream"])
+            .arg(format!("--array-length={length}"))
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("[1]")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("--array-length"));
+        assert!(!output.exists());
+    }
+    for fields in ["[]", r#"["id",1]"#, r#"["id","id"]"#] {
+        toon()
+            .args([
+                "--encode",
+                "--jsonl",
+                "--array-length",
+                "auto",
+                "--fields",
+                fields,
+            ])
+            .arg("-o")
+            .arg(&output)
+            .write_stdin(r#"{"id":1}"#)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("--fields"));
+        assert!(!output.exists());
+    }
+    for flags in [
+        vec!["--array-length", "auto"],
+        vec!["--decode", "--stream", "--array-length", "auto"],
+        vec!["--encode", "--jsonl", "--stream", "--array-length", "auto"],
+    ] {
+        toon()
+            .args(flags)
+            .arg("-o")
+            .arg(&output)
+            .write_stdin("[1]")
+            .assert()
+            .failure()
+            .stdout("");
+        assert!(!output.exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auto_counted_output_failures_keep_the_destination_error_context() {
+    for jsonl in [false, true] {
+        for text_length in [1, 20_000] {
+            let record = format!("{{\"id\":1,\"text\":\"{}\"}}", "x".repeat(text_length));
+            let input = if jsonl { record } else { format!("[{record}]") };
+            for stats in [false, true] {
+                let mut command = toon_with_stats(stats);
+                command.args([
+                    "--encode",
+                    if jsonl { "--jsonl" } else { "--stream" },
+                    "--array-length",
+                    "auto",
+                    "-o",
+                    "/dev/full",
+                ]);
+                if text_length > 1 {
+                    command.args(["--fields", r#"["id","text"]"#]);
+                }
+                command
+                    .write_stdin(input.clone())
+                    .assert()
+                    .failure()
+                    .stdout("")
+                    .stderr(predicate::str::contains("Failed to write to file"))
+                    .stderr(predicate::str::contains("/dev/full"))
+                    .stderr(predicate::str::contains("Failed to read").not())
+                    .stderr(predicate::str::contains("Encoded").not())
+                    .stderr(predicate::str::contains("Token estimates:").not());
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_counted_pipe_waits_for_eof_validation_before_publishing() {
+    use std::io::{Read, Write};
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for suffix in ["", "trailing"] {
+        let mut child = ChildGuard(
+            ProcessCommand::new(env!("CARGO_BIN_EXE_toon"))
+                .args([
+                    "--encode",
+                    "--stream",
+                    "--array-length",
+                    "auto",
+                    "--fields",
+                    r#"["id","text"]"#,
+                    "--stats",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = child.0.stdin.take().unwrap();
+        let mut output = child.0.stdout.take().unwrap();
+        let reading = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            output.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let value = "x".repeat(131_072);
+        // The large record defeats stdout buffering as a substitute for staging. A long
+        // whitespace tail also exercises reading past the closing ']' before EOF arrives.
+        let prefix = format!("[{{\"id\":1,\"text\":\"{value}\"}}]{}", " ".repeat(131_072));
+        let (progress, received) = mpsc::channel();
+        let feeding = std::thread::spawn(move || -> std::io::Result<_> {
+            input.write_all(prefix.as_bytes())?;
+            input.flush()?;
+            progress.send(()).map_err(std::io::Error::other)?;
+            Ok(input)
+        });
+        assert!(
+            received.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "auto encoding must consume the source while stdin remains open"
+        );
+        let mut input = feeding.join().unwrap().unwrap();
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "the closing array bracket does not finish input validation"
+        );
+        input.write_all(suffix.as_bytes()).unwrap();
+        drop(input);
+        let status = child.0.wait().unwrap();
+        let bytes = reading.join().unwrap().unwrap();
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        if suffix.is_empty() {
+            assert!(status.success(), "{stderr}");
+            assert_eq!(bytes, format!("[1]{{id,text}}:\n  1,{value}\n").as_bytes());
+            assert!(stderr.contains("Token estimates:"));
+        } else {
+            assert!(!status.success());
+            assert_eq!(bytes, [] as [u8; 0]);
+            assert!(stderr.contains("trailing"));
+            assert!(!stderr.contains("Encoded"));
+            assert!(!stderr.contains("Token estimates:"));
+        }
+    }
+}

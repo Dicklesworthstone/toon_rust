@@ -8,10 +8,10 @@ use crate::error::{Result, ToonError};
 use crate::options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode,
 };
-use args::{Args, ExpandPathsArg, KeyFoldingArg, Mode};
+use args::{Args, ArrayLength, ExpandPathsArg, KeyFoldingArg, Mode};
 use clap::Parser;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Runs the CLI entrypoint.
@@ -25,7 +25,7 @@ pub fn run() -> Result<()> {
 
     if args.stream && mode != Mode::Decode && args.array_length.is_none() {
         return Err(ToonError::message(
-            "--stream requires decoding or --array-length N for encoding a JSON root array",
+            "--stream requires decoding or --array-length N or auto for encoding a JSON root array",
         ));
     }
     if args.array_length.is_some() && mode != Mode::Encode {
@@ -35,7 +35,7 @@ pub fn run() -> Result<()> {
     }
     if args.jsonl && mode == Mode::Encode && args.array_length.is_none() {
         return Err(ToonError::message(
-            "--encode --jsonl requires --array-length N",
+            "--encode --jsonl requires --array-length N or auto",
         ));
     }
     if args.json_indent.is_some() && mode != Mode::Decode {
@@ -110,7 +110,7 @@ fn run_encode(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_streaming_encode(args: &Args, length: usize, options: EncodeOptions) -> Result<()> {
+fn run_streaming_encode(args: &Args, length: ArrayLength, options: EncodeOptions) -> Result<()> {
     let fields = args.fields.as_deref().map(parse_table_fields).transpose()?;
     let mut input_count = TokenCounter::new(true);
     let mut output_count = TokenCounter::new(false);
@@ -199,7 +199,7 @@ fn parse_table_fields(input: &str) -> Result<Vec<String>> {
 /// Keep input failures distinct from output failures for both streamed JSON sources.
 fn encode_item_source(
     items: impl Iterator<Item = Result<crate::JsonValue>>,
-    length: usize,
+    length: ArrayLength,
     fields: Option<&[String]>,
     options: EncodeOptions,
     read_error: &dyn Fn(io::Error) -> ToonError,
@@ -216,16 +216,71 @@ fn encode_item_source(
             }
         })
     });
-    let result = match fields {
-        Some(fields) => {
+    let result = match (length, fields) {
+        (ArrayLength::Known(length), Some(fields)) => {
             crate::write_toon_from_object_rows(fields, length, items, Some(options), writer)
         }
-        None => crate::write_toon_from_array_items(length, items, Some(options), writer),
+        (ArrayLength::Known(length), None) => {
+            crate::write_toon_from_array_items(length, items, Some(options), writer)
+        }
+        (ArrayLength::Auto, fields) => {
+            let file = tempfile::tempfile().map_err(|source| {
+                ToonError::io("Failed to create TOON staging file", None, source)
+            })?;
+            let mut staging = BufferedStaging(BufWriter::new(file));
+            match fields {
+                Some(fields) => crate::write_toon_from_object_rows_auto(
+                    fields,
+                    items,
+                    Some(options),
+                    &mut staging,
+                    writer,
+                ),
+                None => crate::write_toon_from_array_items_auto(
+                    items,
+                    Some(options),
+                    &mut staging,
+                    writer,
+                ),
+            }
+            .map(|_| ())
+        }
     };
     result.map_err(|error| match error {
-        ToonError::Io { source, .. } if !input_failed => write_error(source),
+        // Staging failures already identify the failing operation. Only the bare
+        // destination write errors acquire stdout/file context here.
+        ToonError::Io {
+            operation, source, ..
+        } if !input_failed && operation == "I/O error" => write_error(source),
         error => error,
     })
+}
+
+/// Buffer small body writes while retaining a readable, seekable temporary file.
+/// Reading or seeking makes all accepted writes visible before replay begins.
+struct BufferedStaging(BufWriter<File>);
+
+impl Write for BufferedStaging {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Read for BufferedStaging {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.flush()?;
+        self.0.get_mut().read(bytes)
+    }
+}
+
+impl Seek for BufferedStaging {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.0.seek(position)
+    }
 }
 
 fn read_encoded_input(
@@ -541,10 +596,7 @@ fn write_file_output(
     write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
 ) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path);
-    if metadata
-        .as_ref()
-        .is_ok_and(std::fs::Metadata::is_symlink)
-    {
+    if metadata.as_ref().is_ok_and(std::fs::Metadata::is_symlink) {
         let stage_target = match std::fs::metadata(path) {
             Ok(target) => target.is_file(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
