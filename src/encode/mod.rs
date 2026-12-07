@@ -151,10 +151,77 @@ where
     let (header, resolved) = prepare_array_item_encoding(length, options)?;
     writer.write_all(header.as_bytes())?;
     let mut items = ArrayItems::new(items.into_iter(), length, resolved);
+    write_array_items_body(&mut items, writer, crate::error::ToonError::from)
+}
+
+/// Count and encode a root array using caller-provided staging storage.
+///
+/// Items use the same expanded-list layout, normalization, and nesting checks as
+/// [`write_toon_from_array_items`], but the source need not provide its length. Each item
+/// is completely encoded into `staging` before another is requested. Only one item and
+/// bounded formatting buffers are retained in memory; staging storage holds the body.
+///
+/// Options are validated before converting the source or accessing either output. The
+/// body overwrites staging storage starting at its current position. After successful
+/// input exhaustion, staging is flushed and rewound to that position, then the computed
+/// header and exactly the newly staged byte range are written to `writer`. Existing
+/// staging bytes before or after that range are excluded. Staging must make its writes
+/// readable after flushing and seeking. The caller owns its storage and destination and
+/// controls destination flushing and any final newline.
+///
+/// Returns the actual number of items. Input, count, nesting, and staging write/flush/seek
+/// failures leave `writer` untouched. A staging read or destination write failure during
+/// publication can leave a partial document. No input is requested after an error.
+///
+/// # Errors
+///
+/// Returns invalid option/replacer errors, excessive count or nesting errors, and original
+/// source errors. Staging I/O errors identify the staging operation and preserve their
+/// original source; destination I/O errors retain the ordinary writer error context.
+pub fn write_toon_from_array_items_auto<T>(
+    items: impl IntoIterator<Item = Result<T>>,
+    options: Option<EncodeOptions>,
+    staging: &mut (impl std::io::Read + std::io::Write + std::io::Seek + ?Sized),
+    writer: &mut (impl std::io::Write + ?Sized),
+) -> Result<usize>
+where
+    T: Into<JsonValue>,
+{
+    let (_, resolved) = prepare_array_item_encoding(0, options)?;
+    let delimiter = resolved.delimiter;
+    let start = staging
+        .stream_position()
+        .map_err(|error| staging_error("seek", error))?;
+    let mut items = ArrayItems::new_auto(items.into_iter(), resolved);
+    let body_bytes = {
+        let mut body = StagingWrites {
+            writer: staging,
+            written: 0,
+        };
+        write_array_items_body(&mut items, &mut body, |error| staging_error("write", error))?;
+        body.written
+    };
+    let length = items.accepted;
+    let header = primitives::format_header(length, None, None, delimiter);
+    publish_staged_body(staging, start, body_bytes, writer, |writer| {
+        writer.write_all(header.as_bytes())
+    })?;
+    Ok(length)
+}
+
+fn write_array_items_body<I, T>(
+    items: &mut ArrayItems<I>,
+    writer: &mut (impl std::io::Write + ?Sized),
+    io_error: impl Fn(std::io::Error) -> crate::error::ToonError,
+) -> Result<()>
+where
+    I: Iterator<Item = Result<T>>,
+    T: Into<JsonValue>,
+{
     while let Some(item) = items.next_encoder() {
         let item = item?;
-        writer.write_all(b"\n")?;
-        item.write_to(writer)?;
+        writer.write_all(b"\n").map_err(&io_error)?;
+        item.write_to(writer).map_err(&io_error)?;
     }
     Ok(())
 }
@@ -273,7 +340,7 @@ fn prepare_array_item_encoding(
 struct ArrayItems<I: Iterator> {
     source: Option<I>,
     options: ResolvedEncodeOptions,
-    length: usize,
+    length: Option<usize>,
     accepted: usize,
 }
 
@@ -282,7 +349,16 @@ impl<I: Iterator> ArrayItems<I> {
         Self {
             source: Some(source),
             options,
-            length,
+            length: Some(length),
+            accepted: 0,
+        }
+    }
+
+    const fn new_auto(source: I, options: ResolvedEncodeOptions) -> Self {
+        Self {
+            source: Some(source),
+            options,
+            length: None,
             accepted: 0,
         }
     }
@@ -300,12 +376,21 @@ impl<I: Iterator> ArrayItems<I> {
                 // Own the core tree even when the count is already exceeded, so a deep
                 // rejected item is dismantled iteratively instead of overflowing Drop.
                 let item = item.into();
-                if self.accepted == self.length {
+                let count_error = match self.length {
+                    Some(length) if self.accepted == length => Some(ToonError::message(format!(
+                        "Expected {length} array items, but found more"
+                    ))),
+                    None if self.accepted == crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH => {
+                        Some(ToonError::message(format!(
+                            "Array item count exceeds maximum allowed ({})",
+                            crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH
+                        )))
+                    }
+                    _ => None,
+                };
+                if let Some(error) = count_error {
                     discard_value(item);
-                    Err(ToonError::message(format!(
-                        "Expected {} array items, but found more",
-                        self.length
-                    )))
+                    Err(error)
                 } else {
                     // The enclosing root array consumes one level of the nesting budget.
                     try_normalize_json_value(item, 1).map(|item| {
@@ -317,12 +402,15 @@ impl<I: Iterator> ArrayItems<I> {
             Some(Err(error)) => Err(error),
             None => {
                 self.source = None;
-                return (self.accepted != self.length).then(|| {
-                    Err(ToonError::message(format!(
-                        "Expected {} array items, but got {}",
-                        self.length, self.accepted
-                    )))
-                });
+                return self
+                    .length
+                    .filter(|&length| self.accepted != length)
+                    .map(|length| {
+                        Err(ToonError::message(format!(
+                            "Expected {length} array items, but got {}",
+                            self.accepted
+                        )))
+                    });
             }
         };
         if result.is_err() {
@@ -431,6 +519,163 @@ where
         )?)
     }) {
         result?;
+    }
+    Ok(())
+}
+
+/// Count and encode JSON object records as a table using staging storage.
+///
+/// Records follow [`write_toon_from_object_rows`]: every record must contain exactly the
+/// schema's fields, with primitive values, and columns follow schema order. The actual
+/// record count is discovered while writing each validated row into `staging`. Empty
+/// input uses the canonical empty-array header without a field list.
+///
+/// Schema and options are validated before source conversion or staging/destination I/O.
+/// Staging overwrites bytes at its current position, is flushed after input exhaustion,
+/// and is rewound before publishing the computed header. Only the newly staged body range
+/// is copied, in bounded chunks; old prefix and trailing bytes are excluded. Staging must
+/// make its writes readable after flushing and seeking. The caller owns both storage
+/// objects and controls destination flushing and any final newline.
+///
+/// Returns the actual row count. Invalid records, source/count errors, and staging
+/// write/flush/seek failures leave `writer` untouched. Staging read and destination write
+/// failures during publication may leave a partial document. Obtained invalid or excess
+/// records are disposed of iteratively, including deeply nested values.
+///
+/// # Errors
+///
+/// Returns schema, option, count, or record-validation errors and original source errors.
+/// Staging I/O errors identify the staging operation and preserve their original source;
+/// destination I/O errors retain the ordinary writer error context.
+pub fn write_toon_from_object_rows_auto<S, T>(
+    fields: &[S],
+    objects: impl IntoIterator<Item = Result<T>>,
+    options: Option<EncodeOptions>,
+    staging: &mut (impl std::io::Read + std::io::Write + std::io::Seek + ?Sized),
+    writer: &mut (impl std::io::Write + ?Sized),
+) -> Result<usize>
+where
+    S: AsRef<str>,
+    T: Into<JsonValue>,
+{
+    let mut prepared = prepare_row_schema(fields, 0, options)?;
+    let mut schema = ObjectRowSchema::new(&prepared.names);
+    let start = staging
+        .stream_position()
+        .map_err(|error| staging_error("seek", error))?;
+    let mut rows = ValidatedRows::new_auto(objects.into_iter(), prepared.names.len());
+    let body_bytes = {
+        let mut body = StagingWrites {
+            writer: staging,
+            written: 0,
+        };
+        while let Some(result) = rows.next_mapped_with(ObjectRowInput::new, |input, row| {
+            let values = schema.prepare_row(input, row)?;
+            write_row_line(&values, prepared.indent, prepared.delimiter, &mut body)
+                .map_err(|error| staging_error("write", error))
+        }) {
+            result?;
+        }
+        body.written
+    };
+    prepared.length = rows.validation.emitted;
+    publish_staged_body(staging, start, body_bytes, writer, |writer| {
+        prepared.write_header(writer)
+    })?;
+    Ok(prepared.length)
+}
+
+struct StagingWrites<'a, W: ?Sized> {
+    writer: &'a mut W,
+    written: u64,
+}
+
+impl<W: std::io::Write + ?Sized> std::io::Write for StagingWrites<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.writer.write(bytes)?;
+        self.written = self
+            .written
+            .checked_add(count as u64)
+            .ok_or_else(|| std::io::Error::other("TOON staging byte count overflow"))?;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn staging_error(operation: &str, source: std::io::Error) -> crate::error::ToonError {
+    crate::error::ToonError::io(
+        format!("Failed to {operation} TOON staging storage"),
+        None,
+        source,
+    )
+}
+
+fn publish_staged_body<S, W>(
+    staging: &mut S,
+    start: u64,
+    body_bytes: u64,
+    writer: &mut W,
+    write_header: impl FnOnce(&mut W) -> std::io::Result<()>,
+) -> Result<()>
+where
+    S: std::io::Read + std::io::Write + std::io::Seek + ?Sized,
+    W: std::io::Write + ?Sized,
+{
+    use std::io::{Error, ErrorKind, SeekFrom};
+
+    staging
+        .flush()
+        .map_err(|error| staging_error("flush", error))?;
+    let end = staging
+        .stream_position()
+        .map_err(|error| staging_error("seek", error))?;
+    if end.checked_sub(start) != Some(body_bytes) {
+        return Err(staging_error(
+            "seek",
+            Error::new(
+                ErrorKind::InvalidData,
+                "TOON staging storage did not retain the body at its initial position",
+            ),
+        ));
+    }
+    let mut remaining = body_bytes;
+    let position = staging
+        .seek(SeekFrom::Start(start))
+        .map_err(|error| staging_error("seek", error))?;
+    if position != start {
+        return Err(staging_error(
+            "seek",
+            Error::new(
+                ErrorKind::InvalidData,
+                "TOON staging storage did not rewind to the body",
+            ),
+        ));
+    }
+    write_header(writer)?;
+
+    let mut buffer = [0_u8; 8 * 1024];
+    while remaining > 0 {
+        let capacity = usize::try_from(remaining.min(buffer.len() as u64))
+            .expect("staging copy is bounded by its buffer");
+        let read = match staging.read(&mut buffer[..capacity]) {
+            Ok(0) => {
+                return Err(staging_error(
+                    "read",
+                    Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "TOON staging storage ended before the body",
+                    ),
+                ));
+            }
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(staging_error("read", error)),
+        };
+        writer.write_all(&buffer[..read])?;
+        remaining -= read as u64;
     }
     Ok(())
 }
@@ -852,6 +1097,13 @@ impl<I: Iterator> ValidatedRows<I> {
         }
     }
 
+    const fn new_auto(source: I, columns: usize) -> Self {
+        Self {
+            source: Some(source),
+            validation: RowValidation::new_auto(columns),
+        }
+    }
+
     fn next_with<R, T>(
         &mut self,
         consume: impl FnOnce(&[crate::JsonPrimitive]) -> Result<T>,
@@ -888,7 +1140,7 @@ impl<I: Iterator> ValidatedRows<I> {
 /// Share count, width, EOF, and error handling across sync and async row sources.
 struct RowValidation {
     columns: usize,
-    length: usize,
+    length: Option<usize>,
     emitted: usize,
     finished: bool,
 }
@@ -897,7 +1149,16 @@ impl RowValidation {
     const fn new(columns: usize, length: usize) -> Self {
         Self {
             columns,
-            length,
+            length: Some(length),
+            emitted: 0,
+            finished: false,
+        }
+    }
+
+    const fn new_auto(columns: usize) -> Self {
+        Self {
+            columns,
+            length: None,
             emitted: 0,
             finished: false,
         }
@@ -937,18 +1198,27 @@ impl RowValidation {
         }
         let Some(row) = row else {
             self.finished = true;
-            return (self.emitted != self.length).then(|| {
-                Err(ToonError::message(format!(
-                    "Expected {} tabular rows, but got {}",
-                    self.length, self.emitted
-                )))
-            });
+            return self
+                .length
+                .filter(|&length| self.emitted != length)
+                .map(|length| {
+                    Err(ToonError::message(format!(
+                        "Expected {length} tabular rows, but got {}",
+                        self.emitted
+                    )))
+                });
         };
         let result = row.and_then(|row| {
-            if self.emitted == self.length {
+            if let Some(length) = self.length {
+                if self.emitted == length {
+                    return Err(ToonError::message(format!(
+                        "Expected {length} tabular rows, but found more"
+                    )));
+                }
+            } else if self.emitted == crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH {
                 return Err(ToonError::message(format!(
-                    "Expected {} tabular rows, but found more",
-                    self.length
+                    "Tabular row count exceeds maximum allowed ({})",
+                    crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH
                 )));
             }
             consume(row, self.emitted + 1)
@@ -1182,6 +1452,722 @@ mod tests {
     use crate::options::DecodeOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    mod automatic_counts {
+        use super::*;
+        use std::cell::Cell;
+        use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+        use std::rc::Rc;
+
+        #[derive(Clone, Copy)]
+        enum Fault {
+            Write,
+            Flush,
+            InitialSeek,
+            EndSeek,
+            Rewind,
+            Read,
+            EarlyEof,
+        }
+
+        /// Intentionally does not flush when seeking: publication must flush explicitly.
+        struct BufferedStage {
+            stored: Cursor<Vec<u8>>,
+            pending: Vec<u8>,
+            fault: Option<Fault>,
+            short: usize,
+            interrupt_write: bool,
+            interrupt_read: bool,
+            flushes: usize,
+            seeks: usize,
+            reads: usize,
+            written: Rc<Cell<usize>>,
+        }
+
+        impl BufferedStage {
+            fn new() -> Self {
+                Self {
+                    stored: Cursor::new(Vec::new()),
+                    pending: Vec::new(),
+                    fault: None,
+                    short: usize::MAX,
+                    interrupt_write: false,
+                    interrupt_read: false,
+                    flushes: 0,
+                    seeks: 0,
+                    reads: 0,
+                    written: Rc::new(Cell::new(0)),
+                }
+            }
+
+            fn failure() -> io::Error {
+                io::Error::other(RowWriterFailure(91))
+            }
+        }
+
+        impl Write for BufferedStage {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(bytes.len() <= 8192, "unbounded staging write");
+                if matches!(self.fault, Some(Fault::Write)) {
+                    return Err(Self::failure());
+                }
+                if std::mem::take(&mut self.interrupt_write) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let count = bytes.len().min(self.short);
+                self.pending.extend_from_slice(&bytes[..count]);
+                self.written.set(self.written.get() + count);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if matches!(self.fault, Some(Fault::Flush)) {
+                    return Err(Self::failure());
+                }
+                self.stored.write_all(&self.pending)?;
+                self.pending.clear();
+                Ok(())
+            }
+        }
+
+        impl Read for BufferedStage {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(self.pending, [] as [u8; 0], "read before staging flush");
+                assert!(bytes.len() <= 8192, "unbounded staging read");
+                self.reads += 1;
+                if matches!(self.fault, Some(Fault::Read)) {
+                    return Err(Self::failure());
+                }
+                if matches!(self.fault, Some(Fault::EarlyEof)) {
+                    return Ok(0);
+                }
+                if std::mem::take(&mut self.interrupt_read) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let count = bytes.len().min(self.short);
+                self.stored.read(&mut bytes[..count])
+            }
+        }
+
+        impl Seek for BufferedStage {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.seeks += 1;
+                if matches!(
+                    (self.fault, self.seeks),
+                    (Some(Fault::InitialSeek), 1)
+                        | (Some(Fault::EndSeek), 2)
+                        | (Some(Fault::Rewind), 3)
+                ) {
+                    return Err(Self::failure());
+                }
+                if position == SeekFrom::Current(0) {
+                    return Ok(self.stored.position() + self.pending.len() as u64);
+                }
+                self.stored.seek(position)
+            }
+        }
+
+        fn record(id: usize) -> JsonValue {
+            JsonValue::Object(vec![
+                ("name".into(), JsonValue::from(format!("row{id}"))),
+                ("id".into(), JsonValue::from_integer(id)),
+            ])
+        }
+
+        fn write_auto(
+            table: bool,
+            items: impl IntoIterator<Item = Result<JsonValue>>,
+            options: Option<EncodeOptions>,
+            staging: &mut (impl Read + Write + Seek + ?Sized),
+            writer: &mut (impl Write + ?Sized),
+        ) -> Result<usize> {
+            if table {
+                write_toon_from_object_rows_auto(&["id", "name"], items, options, staging, writer)
+            } else {
+                write_toon_from_array_items_auto(items, options, staging, writer)
+            }
+        }
+
+        fn assert_original_io(error: crate::error::ToonError, operation: &str, tag: u8) {
+            let crate::error::ToonError::Io {
+                operation: actual,
+                path,
+                source,
+            } = error
+            else {
+                panic!("expected original I/O error");
+            };
+            assert_eq!(actual, operation);
+            assert_eq!(path, None);
+            assert_eq!(
+                source
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<RowWriterFailure>()
+                    .unwrap()
+                    .0,
+                tag
+            );
+        }
+
+        #[test]
+        fn counted_and_automatic_layouts_match_without_copying_old_stage_bytes() {
+            for table in [false, true] {
+                for delimiter in [',', '|', '\t'] {
+                    for indent in [1, 2, 4] {
+                        for length in [0, 2] {
+                            let options = Some(EncodeOptions {
+                                indent: Some(indent),
+                                delimiter: Some(delimiter),
+                                ..Default::default()
+                            });
+                            let mut expected = Vec::new();
+                            if table {
+                                write_toon_from_object_rows(
+                                    &["id", "name"],
+                                    length,
+                                    (0..length).map(|id| Ok(record(id))),
+                                    options.clone(),
+                                    &mut expected,
+                                )
+                                .unwrap();
+                            } else {
+                                write_toon_from_array_items(
+                                    length,
+                                    (0..length).map(|id| Ok(record(id))),
+                                    options.clone(),
+                                    &mut expected,
+                                )
+                                .unwrap();
+                            }
+                            let mut staging = BufferedStage::new();
+                            staging.stored = Cursor::new(vec![b'X'; 4096]);
+                            staging.stored.set_position(17);
+                            let mut output = Vec::new();
+                            assert_eq!(
+                                write_auto(
+                                    table,
+                                    (0..length).map(|id| Ok(record(id))),
+                                    options,
+                                    &mut staging,
+                                    &mut output
+                                )
+                                .unwrap(),
+                                length
+                            );
+                            assert_eq!(output, expected);
+                            assert_eq!(&staging.stored.get_ref()[..17], &[b'X'; 17]);
+                            let body = expected
+                                .iter()
+                                .position(|&byte| byte == b'\n')
+                                .map_or(0, |offset| expected.len() - offset);
+                            assert_eq!(staging.stored.position(), 17 + body as u64);
+                            assert_eq!(staging.stored.get_ref()[17 + body], b'X');
+                            assert_eq!(staging.flushes, 1);
+                            if delimiter == ',' && indent == 2 {
+                                let exact = match (table, length) {
+                                    (_, 0) => "[0]:",
+                                    (true, _) => "[2]{id,name}:\n  0,row0\n  1,row1",
+                                    (false, _) => {
+                                        "[2]:\n  - name: row0\n    id: 0\n  - name: row1\n    id: 1"
+                                    }
+                                };
+                                assert_eq!(output, exact.as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn automatic_nested_items_keep_normalization_folding_and_bounded_io() {
+            let items = vec![
+                JsonValue::Object(vec![(
+                    "a".into(),
+                    JsonValue::Object(vec![(
+                        "b".into(),
+                        JsonValue::Array(vec![JsonValue::from(-0.0), JsonValue::from(f64::NAN)]),
+                    )]),
+                )]),
+                JsonValue::from("é\"\\\n".repeat(10_000)),
+                JsonValue::Array(Vec::new()),
+            ];
+            let options = Some(EncodeOptions {
+                delimiter: Some('|'),
+                key_folding: Some(crate::options::KeyFoldingMode::Safe),
+                ..Default::default()
+            });
+            let mut expected = Vec::new();
+            write_toon_from_array_items(
+                items.len(),
+                items.clone().into_iter().map(Ok),
+                options.clone(),
+                &mut expected,
+            )
+            .unwrap();
+            let mut staging = BufferedStage::new();
+            staging.short = 3;
+            staging.interrupt_write = true;
+            staging.interrupt_read = true;
+            let mut output = Vec::new();
+            assert_eq!(
+                write_toon_from_array_items_auto(
+                    items.into_iter().map(Ok),
+                    options,
+                    &mut staging,
+                    &mut output
+                )
+                .unwrap(),
+                3
+            );
+            assert_eq!(output, expected);
+            let text = String::from_utf8(output).unwrap();
+            assert_eq!(
+                text.lines().take(3).collect::<Vec<_>>(),
+                ["[3|]:", "  - a:", "      b[2|]: 0|null"]
+            );
+            assert_eq!(staging.flushes, 1);
+        }
+
+        #[test]
+        fn append_mode_storage_is_rejected_unless_position_is_at_its_end() {
+            struct AppendStage(Cursor<Vec<u8>>);
+            impl Write for AppendStage {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    self.0.set_position(self.0.get_ref().len() as u64);
+                    self.0.write(bytes)
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            impl Read for AppendStage {
+                fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                    self.0.read(bytes)
+                }
+            }
+            impl Seek for AppendStage {
+                fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                    self.0.seek(position)
+                }
+            }
+            for table in [false, true] {
+                for start in [0, 3, 10] {
+                    let mut staging = AppendStage(Cursor::new(b"old prefix".to_vec()));
+                    staging.0.set_position(start);
+                    let mut output = b"previous".to_vec();
+                    let result =
+                        write_auto(table, [Ok(record(0))], None, &mut staging, &mut output);
+                    if start == 10 {
+                        assert_eq!(result.unwrap(), 1);
+                        let expected = if table {
+                            "previous[1]{id,name}:\n  0,row0"
+                        } else {
+                            "previous[1]:\n  - name: row0\n    id: 0"
+                        };
+                        assert_eq!(output, expected.as_bytes());
+                    } else {
+                        let crate::error::ToonError::Io {
+                            operation, source, ..
+                        } = result.unwrap_err()
+                        else {
+                            panic!("expected incompatible staging position error");
+                        };
+                        assert_eq!(operation, "Failed to seek TOON staging storage");
+                        assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+                        assert_eq!(output, b"previous");
+                    }
+                    assert_eq!(&staging.0.get_ref()[..10], b"old prefix");
+                }
+            }
+        }
+
+        #[test]
+        fn invalid_configuration_never_converts_input_or_touches_storage() {
+            struct Unconverted;
+            impl IntoIterator for Unconverted {
+                type Item = Result<JsonValue>;
+                type IntoIter = std::iter::Empty<Self::Item>;
+                fn into_iter(self) -> Self::IntoIter {
+                    panic!("invalid configuration converted the source")
+                }
+            }
+            struct Untouched;
+            impl Read for Untouched {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    panic!("read storage")
+                }
+            }
+            impl Write for Untouched {
+                fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                    panic!("wrote storage")
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    panic!("flushed storage")
+                }
+            }
+            impl Seek for Untouched {
+                fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                    panic!("sought storage")
+                }
+            }
+            for table in [false, true] {
+                for options in [
+                    EncodeOptions {
+                        indent: Some(0),
+                        ..Default::default()
+                    },
+                    EncodeOptions {
+                        delimiter: Some(';'),
+                        ..Default::default()
+                    },
+                    EncodeOptions {
+                        replacer: Some(Arc::new(|_, _, _| panic!("replacer called"))),
+                        ..Default::default()
+                    },
+                ] {
+                    assert!(
+                        write_auto(
+                            table,
+                            Unconverted,
+                            Some(options),
+                            &mut Untouched,
+                            &mut Untouched
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            for fields in [&[][..], &["id", "id"][..]] {
+                assert!(
+                    write_toon_from_object_rows_auto(
+                        fields,
+                        Unconverted,
+                        None,
+                        &mut Untouched,
+                        &mut Untouched
+                    )
+                    .is_err()
+                );
+            }
+        }
+
+        #[test]
+        fn late_source_and_record_errors_keep_destination_untouched_and_release_input() {
+            for table in [false, true] {
+                for invalid_record in [false, true] {
+                    if invalid_record && !table {
+                        continue;
+                    }
+                    let polls = Cell::new(0);
+                    let drops = Cell::new(0);
+                    let source = std::iter::from_fn(|| {
+                        let poll = polls.get();
+                        polls.set(poll + 1);
+                        Some(match poll {
+                            0 => Ok(record(0)),
+                            1 if invalid_record => Ok(JsonValue::from(false)),
+                            1 => Err(crate::error::ToonError::io(
+                                "upstream failure",
+                                None,
+                                io::Error::other(RowWriterFailure(77)),
+                            )),
+                            _ => panic!("source polled after failure"),
+                        })
+                    });
+                    let source = RowSourceDropProbe {
+                        inner: source,
+                        drops: &drops,
+                    };
+                    let mut staging = BufferedStage::new();
+                    let mut output = b"previous".to_vec();
+                    let error =
+                        write_auto(table, source, None, &mut staging, &mut output).unwrap_err();
+                    assert_eq!(output, b"previous");
+                    assert_eq!(polls.get(), 2);
+                    assert_eq!(drops.get(), 1);
+                    assert_eq!(staging.flushes, 0);
+                    assert_eq!(staging.reads, 0);
+                    assert!(staging.written.get() > 0);
+                    if invalid_record {
+                        assert_eq!(error.to_string(), "Object row 2 must be an object");
+                    } else {
+                        assert_original_io(error, "upstream failure", 77);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn staging_failures_keep_original_errors_and_delay_publication() {
+            for table in [false, true] {
+                for (fault, operation, expected_polls, publishes_header) in [
+                    (Fault::InitialSeek, "seek", 0, false),
+                    (Fault::Write, "write", 1, false),
+                    (Fault::Flush, "flush", 3, false),
+                    (Fault::EndSeek, "seek", 3, false),
+                    (Fault::Rewind, "seek", 3, false),
+                    (Fault::Read, "read", 3, true),
+                    (Fault::EarlyEof, "read", 3, true),
+                ] {
+                    let polls = Cell::new(0);
+                    let mut index = 0;
+                    let source = std::iter::from_fn(|| {
+                        polls.set(polls.get() + 1);
+                        assert!(index <= 2, "polled beyond first EOF");
+                        let result = (index < 2).then(|| Ok(record(index)));
+                        index += 1;
+                        result
+                    });
+                    let mut staging = BufferedStage::new();
+                    staging.fault = Some(fault);
+                    let mut output = b"previous".to_vec();
+                    let error =
+                        write_auto(table, source, None, &mut staging, &mut output).unwrap_err();
+                    assert_eq!(polls.get(), expected_polls);
+                    let suffix = if !publishes_header {
+                        ""
+                    } else if table {
+                        "[2]{id,name}:"
+                    } else {
+                        "[2]:"
+                    };
+                    assert_eq!(output, format!("previous{suffix}").as_bytes());
+                    let operation = format!("Failed to {operation} TOON staging storage");
+                    if matches!(fault, Fault::EarlyEof) {
+                        let crate::error::ToonError::Io {
+                            operation: actual,
+                            source,
+                            ..
+                        } = error
+                        else {
+                            panic!("expected premature staging EOF");
+                        };
+                        assert_eq!(actual, operation);
+                        assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+                    } else {
+                        assert_original_io(error, &operation, 91);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn destination_failures_stop_readback_and_keep_normal_writer_context() {
+            struct LimitedWriter {
+                output: Vec<u8>,
+                limit: usize,
+            }
+            impl Write for LimitedWriter {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    assert!(bytes.len() <= 8192, "unbounded destination write");
+                    if self.output.len() == self.limit {
+                        return Err(io::Error::other(RowWriterFailure(93)));
+                    }
+                    let count = bytes.len().min(self.limit - self.output.len());
+                    self.output.extend_from_slice(&bytes[..count]);
+                    Ok(count)
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    panic!("destination flushing belongs to caller")
+                }
+            }
+            for table in [false, true] {
+                let item = JsonValue::Object(vec![
+                    ("name".into(), JsonValue::from("x".repeat(30_000))),
+                    ("id".into(), JsonValue::from(1.0)),
+                ]);
+                let mut expected = Vec::new();
+                let mut storage = Cursor::new(Vec::new());
+                write_auto(table, [Ok(item.clone())], None, &mut storage, &mut expected).unwrap();
+                let header_length = expected.iter().position(|&byte| byte == b'\n').unwrap();
+                for limit in [
+                    0,
+                    header_length,
+                    header_length + 3,
+                    header_length + 8192 + 7,
+                ] {
+                    let mut staging = BufferedStage::new();
+                    let mut writer = LimitedWriter {
+                        output: Vec::new(),
+                        limit,
+                    };
+                    let error =
+                        write_auto(table, [Ok(item.clone())], None, &mut staging, &mut writer)
+                            .unwrap_err();
+                    assert_original_io(error, "I/O error", 93);
+                    assert_eq!(writer.output, expected[..limit]);
+                    let expected_reads = if limit == 0 {
+                        0
+                    } else {
+                        1 + (limit - header_length) / 8192
+                    };
+                    assert_eq!(staging.reads, expected_reads);
+                }
+            }
+        }
+
+        #[test]
+        fn generated_records_are_staged_before_reading_more_and_published_after_eof() {
+            use std::fmt::Write as _;
+
+            struct Publication<'a> {
+                polls: &'a Cell<usize>,
+                drops: &'a Cell<usize>,
+                output: Vec<u8>,
+            }
+            impl Write for Publication<'_> {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    assert_eq!(self.polls.get(), 10_001);
+                    assert_eq!(self.drops.get(), 1, "source retained during publication");
+                    assert!(bytes.len() <= 8192);
+                    self.output.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    panic!("destination flush")
+                }
+            }
+            for table in [false, true] {
+                let mut staging = BufferedStage::new();
+                let written = Rc::clone(&staging.written);
+                let polls = Cell::new(0);
+                let drops = Cell::new(0);
+                let mut required = 0;
+                let mut next = 0;
+                let source = std::iter::from_fn(|| {
+                    assert_eq!(written.get(), required, "record read ahead of staging");
+                    polls.set(polls.get() + 1);
+                    assert!(next <= 10_000, "source resumed after EOF");
+                    if next == 10_000 {
+                        next += 1;
+                        return None;
+                    }
+                    let id = next;
+                    next += 1;
+                    required += if table {
+                        format!("\n  {id},row{id}").len()
+                    } else {
+                        format!("\n  - {id}").len()
+                    };
+                    Some(Ok(if table {
+                        record(id)
+                    } else {
+                        JsonValue::from_integer(id)
+                    }))
+                });
+                let source = RowSourceDropProbe {
+                    inner: source,
+                    drops: &drops,
+                };
+                let mut writer = Publication {
+                    polls: &polls,
+                    drops: &drops,
+                    output: Vec::new(),
+                };
+                assert_eq!(
+                    write_auto(table, source, None, &mut staging, &mut writer).unwrap(),
+                    10_000
+                );
+                let mut expected = if table {
+                    "[10000]{id,name}:".to_string()
+                } else {
+                    "[10000]:".to_string()
+                };
+                for id in 0..10_000 {
+                    if table {
+                        write!(expected, "\n  {id},row{id}").unwrap();
+                    } else {
+                        write!(expected, "\n  - {id}").unwrap();
+                    }
+                }
+                assert_eq!(writer.output, expected.as_bytes());
+            }
+        }
+
+        #[test]
+        #[cfg(not(target_family = "wasm"))]
+        fn auto_counts_cap_and_discard_deep_records() {
+            assert_in_subprocess(
+                "encode::tests::automatic_counts::auto_counts_cap_and_discard_deep_records",
+                || {
+                    use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH as LIMIT;
+                    for table in [false, true] {
+                        let deep = nested_value(20_000, NestedShape::Mixed);
+                        let mut output = b"previous".to_vec();
+                        let mut staging = Cursor::new(Vec::new());
+                        let value = if table {
+                            JsonValue::Object(vec![("id".into(), deep)])
+                        } else {
+                            deep
+                        };
+                        assert!(
+                            write_auto(table, [Ok(value)], None, &mut staging, &mut output)
+                                .is_err()
+                        );
+                        assert_eq!(output, b"previous");
+                    }
+
+                    let (_, options) = prepare_array_item_encoding(0, None).unwrap();
+                    let mut items = ArrayItems::new_auto(
+                        [
+                            Ok(JsonValue::from(true)),
+                            Ok(nested_value(20_000, NestedShape::Mixed)),
+                        ]
+                        .into_iter(),
+                        options,
+                    );
+                    items.accepted = LIMIT - 1;
+                    assert!(items.next_encoder().unwrap().is_ok());
+                    assert_eq!(items.accepted, LIMIT);
+                    assert_eq!(
+                        items.next_encoder().unwrap().err().unwrap().to_string(),
+                        format!("Array item count exceeds maximum allowed ({LIMIT})")
+                    );
+                    assert!(items.next_encoder().is_none());
+
+                    let mut rows = ValidatedRows::new_auto(
+                        [
+                            Ok(JsonValue::Object(vec![(
+                                "id".into(),
+                                JsonValue::from(true),
+                            )])),
+                            Ok(nested_value(20_000, NestedShape::Mixed)),
+                        ]
+                        .into_iter(),
+                        1,
+                    );
+                    rows.validation.emitted = LIMIT - 1;
+                    let mut schema = ObjectRowSchema::new(&["id"]);
+                    assert!(
+                        rows.next_mapped_with(ObjectRowInput::new, |row, index| schema
+                            .prepare_row(row, index))
+                            .unwrap()
+                            .is_ok()
+                    );
+                    assert_eq!(rows.validation.emitted, LIMIT);
+                    let error = rows
+                        .next_mapped_with(ObjectRowInput::new, |_, _| -> Result<()> {
+                            panic!("over-limit row validated")
+                        })
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!("Tabular row count exceeds maximum allowed ({LIMIT})")
+                    );
+                    assert!(
+                        rows.next_mapped_with(ObjectRowInput::new, |_, _| -> Result<()> {
+                            panic!("terminal source resumed")
+                        })
+                        .is_none()
+                    );
+                },
+            );
+        }
+    }
 
     #[test]
     fn object_rows_use_schema_order_and_canonical_primitive_formatting() {

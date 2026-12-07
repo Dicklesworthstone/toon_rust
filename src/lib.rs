@@ -28,8 +28,8 @@ pub use encode::{
     encode_lines, encode_lines_iter, encode_stream_events, encode_stream_events_iter, try_encode,
     try_encode_array_items_lines, try_encode_lines, try_encode_lines_iter,
     try_encode_object_rows_lines, try_encode_rows_lines, try_encode_stream_events,
-    try_encode_stream_events_iter, write_toon_from_array_items, write_toon_from_object_rows,
-    write_toon_from_rows,
+    try_encode_stream_events_iter, write_toon_from_array_items, write_toon_from_array_items_auto,
+    write_toon_from_object_rows, write_toon_from_object_rows_auto, write_toon_from_rows,
 };
 pub use json::{json_stringify, write_json};
 #[cfg(feature = "serde")]
