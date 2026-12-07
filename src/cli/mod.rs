@@ -543,7 +543,7 @@ fn write_file_output(
     let metadata = std::fs::symlink_metadata(path);
     if metadata
         .as_ref()
-        .is_ok_and(|metadata| metadata.is_symlink())
+        .is_ok_and(std::fs::Metadata::is_symlink)
     {
         let stage_target = match std::fs::metadata(path) {
             Ok(target) => target.is_file(),

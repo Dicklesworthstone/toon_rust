@@ -866,330 +866,6 @@ impl JsonItemFrame {
 mod tests {
     use super::*;
 
-    fn write_tabular_input(
-        jsonl: bool,
-        fields: &[&str],
-        length: usize,
-        reader: impl BufRead,
-        options: Option<EncodeOptions>,
-        writer: &mut (impl Write + ?Sized),
-    ) -> Result<()> {
-        if jsonl {
-            write_toon_from_json_lines_rows(fields, length, reader, options, writer)
-        } else {
-            write_toon_from_json_array_rows(fields, length, reader, options, writer)
-        }
-    }
-
-    #[test]
-    fn tabular_json_inputs_preserve_normalization_schema_order_and_framing() {
-        let first = r#"{"id":7,"name":"A|,\tB","n":1e400,"id":-0}"#;
-        let second = r#"{"n":0.333333333333333333333333,"name":"é😀","id":2}"#;
-        for jsonl in [false, true] {
-            let input = if jsonl {
-                format!("\u{feff}{first}\r\n{second}")
-            } else {
-                format!("\u{feff}[{first},{second}] \r\n")
-            };
-            for delimiter in [',', '|', '\t'] {
-                let suffix = if delimiter == ',' {
-                    String::new()
-                } else {
-                    delimiter.to_string()
-                };
-                let expected = format!(
-                    "[2{suffix}]{{name{delimiter}id{delimiter}n}}:\n    \
-                     \"A|,\\tB\"{delimiter}0{delimiter}null\n    \
-                     é😀{delimiter}2{delimiter}0.3333333333333333"
-                );
-                for chunk in [1, 3, 4096] {
-                    let state = ReadState::default();
-                    let mut reader = ObservedReader::new(input.as_bytes(), &state, chunk);
-                    reader.interrupts = true;
-                    let mut output = Vec::new();
-                    write_tabular_input(
-                        jsonl,
-                        &["name", "id", "n"],
-                        2,
-                        reader,
-                        Some(EncodeOptions {
-                            delimiter: Some(delimiter),
-                            indent: Some(4),
-                            ..Default::default()
-                        }),
-                        &mut output,
-                    )
-                    .unwrap();
-                    assert_eq!(output, expected.as_bytes());
-                    assert_eq!(state.consumed.get(), input.len());
-                    assert!(state.ended.get());
-                    assert!(state.dropped.get());
-                }
-            }
-            let mut output = Vec::new();
-            write_tabular_input(
-                jsonl,
-                &["id"],
-                0,
-                if jsonl { b"".as_slice() } else { b"[]" },
-                None,
-                &mut output,
-            )
-            .unwrap();
-            assert_eq!(output, b"[0]:");
-        }
-    }
-
-    #[test]
-    fn tabular_json_inputs_reject_configuration_before_reading_or_writing() {
-        for jsonl in [false, true] {
-            for (fields, length, options) in [
-                (vec![], 1, EncodeOptions::default()),
-                (vec!["id", "id"], 1, EncodeOptions::default()),
-                (
-                    vec!["id"],
-                    1,
-                    EncodeOptions {
-                        indent: Some(0),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    vec!["id"],
-                    1,
-                    EncodeOptions {
-                        delimiter: Some(';'),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    vec!["id"],
-                    1,
-                    EncodeOptions {
-                        replacer: Some(std::sync::Arc::new(|_, _, _| panic!("replacer called"))),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    vec!["id"],
-                    crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH + 1,
-                    EncodeOptions::default(),
-                ),
-            ] {
-                let state = ReadState::default();
-                let reader = ObservedReader::new(b"invalid unread input", &state, 1);
-                let mut output = Vec::new();
-                assert!(
-                    write_tabular_input(
-                        jsonl,
-                        &fields,
-                        length,
-                        reader,
-                        Some(options),
-                        &mut output,
-                    )
-                    .is_err()
-                );
-                assert_eq!(state.fills.get(), 0);
-                assert!(state.dropped.get());
-                assert!(output.is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn tabular_json_inputs_reject_invalid_records_without_partial_rows_or_read_ahead() {
-        for jsonl in [false, true] {
-            for invalid in [
-                "{}",
-                r#"{"id":2,"extra":true}"#,
-                r#"{"other":2}"#,
-                r#"{"id":[2]}"#,
-                r#"{"id":{"nested":2}}"#,
-                "false",
-                "[2]",
-                r#"{"id":}"#,
-            ] {
-                let prefix = if jsonl {
-                    format!("{{\"id\":1}}\n{invalid}\n")
-                } else {
-                    format!("[{{\"id\":1}},{invalid},")
-                };
-                let input = format!("{prefix}unread invalid suffix");
-                let state = ReadState::default();
-                let reader = ObservedReader::new(input.as_bytes(), &state, 1);
-                let mut output = Vec::new();
-                assert!(write_tabular_input(jsonl, &["id"], 3, reader, None, &mut output).is_err());
-                assert_eq!(output, b"[3]{id}:\n  1");
-                assert!(state.consumed.get() <= prefix.len());
-                assert!(state.dropped.get());
-            }
-            for (length, records) in [
-                (2, &[r#"{"id":1}"#][..]),
-                (1, &[r#"{"id":1}"#, r#"{"id":2}"#][..]),
-            ] {
-                let input = if jsonl {
-                    records.join("\n")
-                } else {
-                    format!("[{}]", records.join(","))
-                };
-                let mut output = Vec::new();
-                assert!(
-                    write_tabular_input(
-                        jsonl,
-                        &["id"],
-                        length,
-                        input.as_bytes(),
-                        None,
-                        &mut output
-                    )
-                    .is_err()
-                );
-                assert_eq!(output, format!("[{length}]{{id}}:\n  1").as_bytes());
-            }
-        }
-        for (jsonl, input) in [
-            (false, "[{\"id\":1} trailing"),
-            (false, "[{\"id\":1}] trailing"),
-            (true, "{\"id\":1}\n\n"),
-            (true, "{\"id\":1}\nnot json\n"),
-        ] {
-            let mut output = Vec::new();
-            assert!(
-                write_tabular_input(jsonl, &["id"], 1, input.as_bytes(), None, &mut output)
-                    .is_err()
-            );
-            assert_eq!(output, b"[1]{id}:\n  1");
-        }
-    }
-
-    #[test]
-    fn tabular_json_inputs_preserve_original_io_errors_and_stop_consumption() {
-        for jsonl in [false, true] {
-            let input = if jsonl {
-                b"{\"id\":1}\n{\"id\":2}\n".as_slice()
-            } else {
-                br#"[{"id":1},{"id":2}]"#
-            };
-            for fail_after in 0..=input.len() {
-                let state = ReadState::default();
-                let mut reader = ObservedReader::new(input, &state, 3);
-                reader.fail_after = Some(fail_after);
-                let error = write_tabular_input(jsonl, &["id"], 2, reader, None, &mut Vec::new())
-                    .unwrap_err();
-                let ToonError::Io { source, .. } = error else {
-                    panic!("lost input error at byte {fail_after}: {error}");
-                };
-                assert_eq!(
-                    source.get_ref().unwrap().downcast_ref::<IoFailure>(),
-                    Some(&IoFailure::Input)
-                );
-                assert!(state.dropped.get());
-            }
-            for allowance in [0, b"[2]{id}:".len() + 2] {
-                let state = ReadState::default();
-                let reader = ObservedReader::new(input, &state, 1);
-                let mut writer = FailingWriter {
-                    allowance,
-                    written: 0,
-                };
-                let error =
-                    write_tabular_input(jsonl, &["id"], 2, reader, None, &mut writer).unwrap_err();
-                let ToonError::Io { source, .. } = error else {
-                    panic!("lost output error: {error}");
-                };
-                assert_eq!(
-                    source.get_ref().unwrap().downcast_ref::<IoFailure>(),
-                    Some(&IoFailure::Output)
-                );
-                assert_eq!(state.consumed.get(), if allowance == 0 { 0 } else { 9 });
-                assert!(state.dropped.get());
-            }
-        }
-    }
-
-    #[test]
-    fn tabular_json_inputs_write_generated_rows_before_reading_the_next_record() {
-        struct Records<'a> {
-            jsonl: bool,
-            next: usize,
-            total: usize,
-            chunk: io::Cursor<Vec<u8>>,
-            written: &'a Cell<usize>,
-            required: usize,
-        }
-        impl Read for Records<'_> {
-            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-                if output.is_empty() {
-                    return Ok(0);
-                }
-                let count = self.chunk.read(output)?;
-                if count > 0 {
-                    return Ok(count);
-                }
-                assert_eq!(
-                    self.written.get(),
-                    self.required,
-                    "tabular input read ahead"
-                );
-                let record = if self.next < self.total {
-                    let record = format!("{{\"name\":\"row{}\",\"id\":{}}}", self.next, self.next);
-                    let record = if self.jsonl {
-                        format!("{record}\n")
-                    } else {
-                        format!("{}{record}", if self.next == 0 { '[' } else { ',' })
-                    };
-                    self.required += format!("\n  {},row{}", self.next, self.next).len();
-                    record
-                } else if self.next == self.total && !self.jsonl {
-                    "]".to_string()
-                } else {
-                    return Ok(0);
-                };
-                self.next += 1;
-                self.chunk = io::Cursor::new(record.into_bytes());
-                self.chunk.read(output)
-            }
-        }
-        struct CountWrites<'a>(&'a Cell<usize>);
-        impl Write for CountWrites<'_> {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.set(self.0.get() + bytes.len());
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                panic!("flushing belongs to the caller")
-            }
-        }
-        let total = 10_000;
-        for jsonl in [false, true] {
-            let written = Cell::new(0);
-            let header_bytes = format!("[{total}]{{id,name}}:").len();
-            let records = Records {
-                jsonl,
-                next: 0,
-                total,
-                chunk: io::Cursor::new(Vec::new()),
-                written: &written,
-                required: header_bytes,
-            };
-            write_tabular_input(
-                jsonl,
-                &["id", "name"],
-                total,
-                BufReader::with_capacity(64, records),
-                None,
-                &mut CountWrites(&written),
-            )
-            .unwrap();
-            let expected = header_bytes
-                + (0..total)
-                    .map(|id| format!("\n  {id},row{id}").len())
-                    .sum::<usize>();
-            assert_eq!(written.get(), expected);
-        }
-    }
-
     #[test]
     fn reader_writer_matches_canonical_text_with_bom_and_options() {
         let input = "\u{feff}{\"u\":[{\"id\":2,\"x\":\"é\"},{\"id\":3,\"x\":\"a|b\"}]}\r\n";
@@ -1527,6 +1203,330 @@ mod array_reader_tests {
     use super::*;
     use std::cell::Cell;
 
+    fn write_tabular_input(
+        jsonl: bool,
+        fields: &[&str],
+        length: usize,
+        reader: impl BufRead,
+        options: Option<EncodeOptions>,
+        writer: &mut (impl Write + ?Sized),
+    ) -> Result<()> {
+        if jsonl {
+            write_toon_from_json_lines_rows(fields, length, reader, options, writer)
+        } else {
+            write_toon_from_json_array_rows(fields, length, reader, options, writer)
+        }
+    }
+
+    #[test]
+    fn tabular_json_inputs_preserve_normalization_schema_order_and_framing() {
+        let first = r#"{"id":7,"name":"A|,\tB","n":1e400,"id":-0}"#;
+        let second = r#"{"n":0.333333333333333333333333,"name":"é😀","id":2}"#;
+        for jsonl in [false, true] {
+            let input = if jsonl {
+                format!("\u{feff}{first}\r\n{second}")
+            } else {
+                format!("\u{feff}[{first},{second}] \r\n")
+            };
+            for delimiter in [',', '|', '\t'] {
+                let suffix = if delimiter == ',' {
+                    String::new()
+                } else {
+                    delimiter.to_string()
+                };
+                let expected = format!(
+                    "[2{suffix}]{{name{delimiter}id{delimiter}n}}:\n    \
+                     \"A|,\\tB\"{delimiter}0{delimiter}null\n    \
+                     é😀{delimiter}2{delimiter}0.3333333333333333"
+                );
+                for chunk in [1, 3, 4096] {
+                    let state = ReadState::default();
+                    let mut reader = ObservedReader::new(input.as_bytes(), &state, chunk);
+                    reader.interrupts = true;
+                    let mut output = Vec::new();
+                    write_tabular_input(
+                        jsonl,
+                        &["name", "id", "n"],
+                        2,
+                        reader,
+                        Some(EncodeOptions {
+                            delimiter: Some(delimiter),
+                            indent: Some(4),
+                            ..Default::default()
+                        }),
+                        &mut output,
+                    )
+                    .unwrap();
+                    assert_eq!(output, expected.as_bytes());
+                    assert_eq!(state.consumed.get(), input.len());
+                    assert!(state.ended.get());
+                    assert!(state.dropped.get());
+                }
+            }
+            let mut output = Vec::new();
+            write_tabular_input(
+                jsonl,
+                &["id"],
+                0,
+                if jsonl { b"".as_slice() } else { b"[]" },
+                None,
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(output, b"[0]:");
+        }
+    }
+
+    #[test]
+    fn tabular_json_inputs_reject_configuration_before_reading_or_writing() {
+        for jsonl in [false, true] {
+            for (fields, length, options) in [
+                (vec![], 1, EncodeOptions::default()),
+                (vec!["id", "id"], 1, EncodeOptions::default()),
+                (
+                    vec!["id"],
+                    1,
+                    EncodeOptions {
+                        indent: Some(0),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    vec!["id"],
+                    1,
+                    EncodeOptions {
+                        delimiter: Some(';'),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    vec!["id"],
+                    1,
+                    EncodeOptions {
+                        replacer: Some(std::sync::Arc::new(|_, _, _| panic!("replacer called"))),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    vec!["id"],
+                    crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH + 1,
+                    EncodeOptions::default(),
+                ),
+            ] {
+                let state = ReadState::default();
+                let reader = ObservedReader::new(b"invalid unread input", &state, 1);
+                let mut output = Vec::new();
+                assert!(
+                    write_tabular_input(
+                        jsonl,
+                        &fields,
+                        length,
+                        reader,
+                        Some(options),
+                        &mut output,
+                    )
+                    .is_err()
+                );
+                assert_eq!(state.fills.get(), 0);
+                assert!(state.dropped.get());
+                assert_eq!(output, [] as [u8; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn tabular_json_inputs_reject_invalid_records_without_partial_rows_or_read_ahead() {
+        for jsonl in [false, true] {
+            for invalid in [
+                "{}",
+                r#"{"id":2,"extra":true}"#,
+                r#"{"other":2}"#,
+                r#"{"id":[2]}"#,
+                r#"{"id":{"nested":2}}"#,
+                "false",
+                "[2]",
+                r#"{"id":}"#,
+            ] {
+                let prefix = if jsonl {
+                    format!("{{\"id\":1}}\n{invalid}\n")
+                } else {
+                    format!("[{{\"id\":1}},{invalid},")
+                };
+                let input = format!("{prefix}unread invalid suffix");
+                let state = ReadState::default();
+                let reader = ObservedReader::new(input.as_bytes(), &state, 1);
+                let mut output = Vec::new();
+                assert!(write_tabular_input(jsonl, &["id"], 3, reader, None, &mut output).is_err());
+                assert_eq!(output, b"[3]{id}:\n  1");
+                assert!(state.consumed.get() <= prefix.len());
+                assert!(state.dropped.get());
+            }
+            for (length, records) in [
+                (2, &[r#"{"id":1}"#][..]),
+                (1, &[r#"{"id":1}"#, r#"{"id":2}"#][..]),
+            ] {
+                let input = if jsonl {
+                    records.join("\n")
+                } else {
+                    format!("[{}]", records.join(","))
+                };
+                let mut output = Vec::new();
+                assert!(
+                    write_tabular_input(
+                        jsonl,
+                        &["id"],
+                        length,
+                        input.as_bytes(),
+                        None,
+                        &mut output
+                    )
+                    .is_err()
+                );
+                assert_eq!(output, format!("[{length}]{{id}}:\n  1").as_bytes());
+            }
+        }
+        for (jsonl, input) in [
+            (false, "[{\"id\":1} trailing"),
+            (false, "[{\"id\":1}] trailing"),
+            (true, "{\"id\":1}\n\n"),
+            (true, "{\"id\":1}\nnot json\n"),
+        ] {
+            let mut output = Vec::new();
+            assert!(
+                write_tabular_input(jsonl, &["id"], 1, input.as_bytes(), None, &mut output)
+                    .is_err()
+            );
+            assert_eq!(output, b"[1]{id}:\n  1");
+        }
+    }
+
+    #[test]
+    fn tabular_json_inputs_preserve_original_io_errors_and_stop_consumption() {
+        for jsonl in [false, true] {
+            let input = if jsonl {
+                b"{\"id\":1}\n{\"id\":2}\n".as_slice()
+            } else {
+                br#"[{"id":1},{"id":2}]"#
+            };
+            for fail_after in 0..=input.len() {
+                let state = ReadState::default();
+                let mut reader = ObservedReader::new(input, &state, 3);
+                reader.fail_after = Some(fail_after);
+                let error = write_tabular_input(jsonl, &["id"], 2, reader, None, &mut Vec::new())
+                    .unwrap_err();
+                let ToonError::Io { source, .. } = error else {
+                    panic!("lost input error at byte {fail_after}: {error}");
+                };
+                assert_eq!(
+                    source.get_ref().unwrap().downcast_ref::<IoFailure>(),
+                    Some(&IoFailure::Input)
+                );
+                assert!(state.dropped.get());
+            }
+            for allowance in [0, b"[2]{id}:".len() + 2] {
+                let state = ReadState::default();
+                let reader = ObservedReader::new(input, &state, 1);
+                let mut writer = FailingWriter {
+                    allowance,
+                    written: 0,
+                };
+                let error =
+                    write_tabular_input(jsonl, &["id"], 2, reader, None, &mut writer).unwrap_err();
+                let ToonError::Io { source, .. } = error else {
+                    panic!("lost output error: {error}");
+                };
+                assert_eq!(
+                    source.get_ref().unwrap().downcast_ref::<IoFailure>(),
+                    Some(&IoFailure::Output)
+                );
+                assert_eq!(state.consumed.get(), if allowance == 0 { 0 } else { 9 });
+                assert!(state.dropped.get());
+            }
+        }
+    }
+
+    #[test]
+    fn tabular_json_inputs_write_generated_rows_before_reading_the_next_record() {
+        struct Records<'a> {
+            jsonl: bool,
+            next: usize,
+            total: usize,
+            chunk: io::Cursor<Vec<u8>>,
+            written: &'a Cell<usize>,
+            required: usize,
+        }
+        impl Read for Records<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if output.is_empty() {
+                    return Ok(0);
+                }
+                let count = self.chunk.read(output)?;
+                if count > 0 {
+                    return Ok(count);
+                }
+                assert_eq!(
+                    self.written.get(),
+                    self.required,
+                    "tabular input read ahead"
+                );
+                let record = if self.next < self.total {
+                    let record = format!("{{\"name\":\"row{}\",\"id\":{}}}", self.next, self.next);
+                    let record = if self.jsonl {
+                        format!("{record}\n")
+                    } else {
+                        format!("{}{record}", if self.next == 0 { '[' } else { ',' })
+                    };
+                    self.required += format!("\n  {},row{}", self.next, self.next).len();
+                    record
+                } else if self.next == self.total && !self.jsonl {
+                    "]".to_string()
+                } else {
+                    return Ok(0);
+                };
+                self.next += 1;
+                self.chunk = io::Cursor::new(record.into_bytes());
+                self.chunk.read(output)
+            }
+        }
+        struct CountWrites<'a>(&'a Cell<usize>);
+        impl Write for CountWrites<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.set(self.0.get() + bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("flushing belongs to the caller")
+            }
+        }
+        let total = 10_000;
+        for jsonl in [false, true] {
+            let written = Cell::new(0);
+            let header_bytes = format!("[{total}]{{id,name}}:").len();
+            let records = Records {
+                jsonl,
+                next: 0,
+                total,
+                chunk: io::Cursor::new(Vec::new()),
+                written: &written,
+                required: header_bytes,
+            };
+            write_tabular_input(
+                jsonl,
+                &["id", "name"],
+                total,
+                BufReader::with_capacity(64, records),
+                None,
+                &mut CountWrites(&written),
+            )
+            .unwrap();
+            let expected = header_bytes
+                + (0..total)
+                    .map(|id| format!("\n  {id},row{id}").len())
+                    .sum::<usize>();
+            assert_eq!(written.get(), expected);
+        }
+    }
+
     #[test]
     fn json_lines_preserve_record_semantics_across_short_reads() {
         let input = concat!(
@@ -1749,7 +1749,7 @@ mod array_reader_tests {
             );
             assert_eq!(state.fills.get(), 0);
             assert!(state.dropped.get());
-            assert!(output.is_empty());
+            assert_eq!(output, [] as [u8; 0]);
         }
     }
 
