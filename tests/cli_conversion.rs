@@ -724,7 +724,7 @@ fn array_path_configuration_errors_return_before_reading_stdin_or_staging_output
         (&["--decode", "--jsonl"], &too_deep),
         (&["--encode"], "/records"),
         (&["--decode"], "/records"),
-        (&["--decode", "--stream"], "/records"),
+        (&["--decode", "--stream"], "/records~2"),
         (
             &["--encode", "--jsonl", "--array-length", "auto"],
             "/records",

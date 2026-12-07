@@ -71,7 +71,7 @@ pub struct Args {
         long_help = "Select an array using a plain JSON Pointer, for example /data/records or \
          /pages/0/records. Use ~0 for a literal tilde and ~1 for a slash in a key; an empty \
          pointer selects the root. Supported for --stream encoding with --array-length N or \
-         auto, and for --jsonl decoding. Not supported for JSON Lines input. Selection uses \
+         auto, and for --stream or --jsonl decoding. Not supported for JSON Lines input. Selection uses \
          literal source keys before TOON path expansion. Duplicate members on the selected \
          path are errors. The entire surrounding document is checked before successful EOF; \
          late errors may follow records already written to stdout."

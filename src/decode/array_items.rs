@@ -1,4 +1,4 @@
-//! Incremental materialization of root and selected nested array elements.
+//! Incremental array selection and per-item materialization.
 
 use super::decoders::decode_stream_from_lines;
 use super::event_builder::{NodeBuilder, NodeValue, TreeConverter};
@@ -277,6 +277,71 @@ pub fn decode_array_items_at_path_from_lines<L: IntoIterator<Item = Result<Strin
     ))
 }
 
+/// Stream a selected TOON array as structural events without materializing its records.
+///
+/// The JSON Pointer follows the exact-key and contextual-index rules of
+/// [`decode_array_items_at_path_from_reader`]. Repeated referenced members or ancestors
+/// are ambiguous and rejected. Within the selected array, events retain source-order
+/// members, repeated field names, and key quotation metadata. Dotted paths remain literal;
+/// use the item APIs when duplicate resolution or safe path expansion is needed.
+///
+/// Construction reads nothing and owns the parsed pointer. Only the pointer, current input
+/// line, pending events, and open-container state are retained. The selected array's closing
+/// event does not end input validation: drain the iterator to check skipped content and the
+/// full document tail. Array length annotations and strict-mode checks follow the normal decoder.
+///
+/// # Errors
+///
+/// Invalid pointers fail before input is read. Selection, TOON syntax/validation, and input
+/// errors are yielded once with original source payloads preserved, then the source is
+/// released and the iterator remains exhausted. Previously returned events cannot be retracted.
+///
+/// ```
+/// use toon::decode::decode_array_stream_at_path_from_reader;
+/// use toon::write_json_from_events;
+///
+/// let input = b"data:\n  rows[2]{id}:\n    7\n    9\nafter: valid";
+/// let events = decode_array_stream_at_path_from_reader(&input[..], "/data/rows", None)?;
+/// let mut output = Vec::new();
+/// write_json_from_events(events, 0, &mut output)?;
+/// assert_eq!(output, br#"[{"id":7},{"id":9}]"#);
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn decode_array_stream_at_path_from_reader<R: BufRead>(
+    reader: R,
+    path: &str,
+    options: Option<DecodeStreamOptions>,
+) -> Result<impl FusedIterator<Item = Result<JsonStreamEvent>> + use<R>> {
+    let path = ArrayPath::parse(path)?;
+    Ok(selected_array_events(
+        decode_stream_from_reader(reader, options),
+        path,
+    ))
+}
+
+/// Stream a selected array from fallible TOON lines without collecting its records.
+///
+/// Each source item is one UTF-8 line without its newline. Selection, raw event semantics,
+/// pointer ownership, and complete-input validation follow
+/// [`decode_array_stream_at_path_from_reader`]. Construction never polls the source.
+/// Dropping the iterator stops further input requests.
+///
+/// # Errors
+///
+/// Invalid pointers fail at construction. Source, selection, and decoding errors yield
+/// once, preserve original error payloads, release the source, and fuse the iterator.
+pub fn decode_array_stream_at_path_from_lines<L: IntoIterator<Item = Result<String>>>(
+    lines: L,
+    path: &str,
+    options: Option<DecodeStreamOptions>,
+) -> Result<impl FusedIterator<Item = Result<JsonStreamEvent>> + use<L>> {
+    let path = ArrayPath::parse(path)?;
+    Ok(selected_array_events(
+        decode_stream_from_lines(lines, options),
+        path,
+    ))
+}
+
 enum SelectionFrame {
     Object {
         prefix: Option<usize>,
@@ -323,7 +388,7 @@ impl ArraySelection {
                     self.found = true;
                     self.selected_depth = Some(self.frames.len() + 1);
                     // The target has no remaining selector segments. Its contents are
-                    // forwarded to the shared materializer rather than searched again.
+                    // forwarded to the consumer rather than searched again.
                     self.frames.push(SelectionFrame::Array {
                         prefix: None,
                         remaining: None,
@@ -1266,6 +1331,286 @@ mod tests {
         let lines = prefix.into_iter().chain(records).chain(tail);
         let items = decode_array_items_at_path_from_lines(lines, "/payload/rows", None).unwrap();
         write_toon_from_array_items(COUNT, items, None, &mut Sink(&written)).unwrap();
+        assert_eq!(written.get(), COUNT);
+    }
+
+    #[test]
+    fn selected_event_streams_preserve_raw_order_and_quotation_metadata() {
+        use JsonStreamEvent::{EndArray, EndObject, Key, Primitive, StartArray, StartObject};
+
+        let input = "skip: ignored\npayload:\n  rows[2]:\n    - a.b: 1\n      \"a.b\": 2\n      a.b: 3\n    - [2]: true,null\nafter: valid";
+        let expected = vec![
+            StartArray { length: 2 },
+            StartObject,
+            Key {
+                key: "a.b".into(),
+                was_quoted: false,
+            },
+            Primitive {
+                value: crate::JsonPrimitive::Number(1.0),
+            },
+            Key {
+                key: "a.b".into(),
+                was_quoted: true,
+            },
+            Primitive {
+                value: crate::JsonPrimitive::Number(2.0),
+            },
+            Key {
+                key: "a.b".into(),
+                was_quoted: false,
+            },
+            Primitive {
+                value: crate::JsonPrimitive::Number(3.0),
+            },
+            EndObject,
+            StartArray { length: 2 },
+            Primitive {
+                value: crate::JsonPrimitive::Bool(true),
+            },
+            Primitive {
+                value: crate::JsonPrimitive::Null,
+            },
+            EndArray,
+            EndArray,
+        ];
+        for strict in [false, true] {
+            let options = Some(DecodeStreamOptions {
+                indent: Some(2),
+                strict: Some(strict),
+            });
+            let events = decode_array_stream_at_path_from_reader(
+                input.as_bytes(),
+                "/payload/rows",
+                options.clone(),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+            assert_eq!(events, expected);
+            let events = decode_array_stream_at_path_from_lines(
+                input.lines().map(|line| Ok(line.to_owned())),
+                "/payload/rows",
+                options,
+            )
+            .unwrap();
+            let mut output = Vec::new();
+            crate::write_json_from_events(events, 0, &mut output).unwrap();
+            assert_eq!(output, br#"[{"a.b":1,"a.b":2,"a.b":3},[true,null]]"#);
+        }
+    }
+
+    #[test]
+    fn selected_event_streams_validate_past_the_selected_closing_event() {
+        for (header, length) in [("[0]:", 0), ("[1]: 7", 1)] {
+            let input = format!("payload:\n  rows{header}\nafter: valid\nbad[2]: 1");
+            let mut events =
+                decode_array_stream_at_path_from_reader(input.as_bytes(), "/payload/rows", None)
+                    .unwrap();
+            assert_eq!(
+                events.next().unwrap().unwrap(),
+                JsonStreamEvent::StartArray { length }
+            );
+            if length == 1 {
+                assert_eq!(
+                    events.next().unwrap().unwrap(),
+                    JsonStreamEvent::Primitive {
+                        value: crate::JsonPrimitive::Number(7.0)
+                    }
+                );
+            }
+            assert_eq!(events.next().unwrap().unwrap(), JsonStreamEvent::EndArray);
+            assert!(events.next().unwrap().is_err());
+            assert!(events.next().is_none());
+            assert!(events.next().is_none());
+        }
+        let mut events = decode_array_stream_at_path_from_reader(
+            b"payload:\n  rows[0]:\nafter: valid\npayload:\n  rows[0]:".as_slice(),
+            "/payload/rows",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            events.next().unwrap().unwrap(),
+            JsonStreamEvent::StartArray { length: 0 }
+        );
+        assert_eq!(events.next().unwrap().unwrap(), JsonStreamEvent::EndArray);
+        assert!(
+            events
+                .next()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("Duplicate object member")
+        );
+        assert!(events.next().is_none());
+
+        let events = decode_array_stream_at_path_from_reader(
+            b"rows[2]: 7\nafter: valid".as_slice(),
+            "/rows",
+            Some(DecodeStreamOptions {
+                strict: Some(false),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+        assert_eq!(events[0], JsonStreamEvent::StartArray { length: 2 });
+        let mut output = Vec::new();
+        crate::write_json_from_events(events.into_iter().map(Ok), 0, &mut output).unwrap();
+        assert_eq!(output, b"[7]");
+    }
+
+    #[test]
+    fn selected_event_construction_owns_paths_and_cancellation_releases_sources() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        for valid in [false, true] {
+            let polls = Rc::new(Cell::new(0));
+            let dropped = Rc::new(Cell::new(false));
+            let source = Source {
+                lines: vec![
+                    Some(Ok(String::from("rows[1]: 7"))),
+                    Some(Ok(String::from("must not be read"))),
+                ]
+                .into_iter(),
+                polls: Rc::clone(&polls),
+                dropped: Rc::clone(&dropped),
+            };
+            let path = String::from(if valid { "/rows" } else { "rows" });
+            let result = decode_array_stream_at_path_from_lines(source, &path, None);
+            drop(path);
+            assert_eq!(polls.get(), 0);
+            if valid {
+                let mut events = result.unwrap();
+                assert!(!dropped.get());
+                assert_eq!(
+                    events.next().unwrap().unwrap(),
+                    JsonStreamEvent::StartArray { length: 1 }
+                );
+                assert_eq!(polls.get(), 1);
+                drop(events);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(dropped.get());
+            assert_eq!(polls.get(), usize::from(valid));
+        }
+        let mut reader = Cursor::new(b"rows[1]: 7\nafter: valid");
+        let events = decode_array_stream_at_path_from_reader(&mut reader, "/rows", None).unwrap();
+        drop(events);
+        assert_eq!(reader.position(), 0);
+        assert!(decode_array_stream_at_path_from_reader(&mut reader, "rows", None).is_err());
+        assert_eq!(reader.position(), 0);
+        let path = String::from("/rows");
+        let mut events = decode_array_stream_at_path_from_reader(&mut reader, &path, None).unwrap();
+        drop(path);
+        assert_eq!(
+            events.next().unwrap().unwrap(),
+            JsonStreamEvent::StartArray { length: 1 }
+        );
+        drop(events);
+        assert_eq!(reader.position(), b"rows[1]: 7\n".len() as u64);
+    }
+
+    #[test]
+    fn selected_event_sources_preserve_typed_errors_and_first_eof() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        for fail in [false, true] {
+            let polls = Rc::new(Cell::new(0));
+            let dropped = Rc::new(Cell::new(false));
+            let source = Source {
+                lines: vec![
+                    Some(Ok(String::from("rows[1]: 7"))),
+                    fail.then(|| {
+                        Err(ToonError::io(
+                            "source",
+                            None,
+                            std::io::Error::other(SourceFailure),
+                        ))
+                    }),
+                    Some(Ok(String::from("must not be read"))),
+                ]
+                .into_iter(),
+                polls: Rc::clone(&polls),
+                dropped: Rc::clone(&dropped),
+            };
+            let mut events = decode_array_stream_at_path_from_lines(source, "/rows", None).unwrap();
+            for expected in [
+                JsonStreamEvent::StartArray { length: 1 },
+                JsonStreamEvent::Primitive {
+                    value: crate::JsonPrimitive::Number(7.0),
+                },
+                JsonStreamEvent::EndArray,
+            ] {
+                assert_eq!(events.next().unwrap().unwrap(), expected);
+            }
+            assert_eq!(polls.get(), 1);
+            assert!(!dropped.get());
+            if fail {
+                let ToonError::Io {
+                    operation, source, ..
+                } = events.next().unwrap().unwrap_err()
+                else {
+                    panic!("source I/O error must remain typed");
+                };
+                assert_eq!(operation, "source");
+                assert!(source.get_ref().unwrap().is::<SourceFailure>());
+            } else {
+                assert!(events.next().is_none());
+            }
+            assert!(dropped.get());
+            assert_eq!(polls.get(), 2);
+            assert!(events.next().is_none());
+            assert!(events.next().is_none());
+            assert_eq!(polls.get(), 2);
+        }
+    }
+
+    #[test]
+    fn selected_events_write_each_record_before_requesting_the_next_line() {
+        use std::cell::Cell;
+        use std::io::{self, Write};
+
+        const COUNT: usize = 10_000;
+        struct Sink<'a>(&'a Cell<usize>);
+        impl Write for Sink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes == b"}" {
+                    self.0.set(self.0.get() + 1);
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("the caller owns flushing");
+            }
+        }
+        let written = Cell::new(0);
+        let prefix = [
+            Ok(String::from("skip[2]: true,false")),
+            Ok(String::from("payload:")),
+            Ok(format!("  rows[{COUNT}]{{id}}:")),
+        ];
+        let records = (1..=COUNT).map(|position| {
+            assert_eq!(written.get(), position - 1, "read ahead of the output");
+            Ok(format!("    {position}"))
+        });
+        let tail = std::iter::once_with(|| {
+            assert_eq!(
+                written.get(),
+                COUNT,
+                "read the tail before publishing records"
+            );
+            Ok(String::from("after: valid"))
+        });
+        let lines = prefix.into_iter().chain(records).chain(tail);
+        let events = decode_array_stream_at_path_from_lines(lines, "/payload/rows", None).unwrap();
+        crate::write_json_from_events(events, 0, &mut Sink(&written)).unwrap();
         assert_eq!(written.get(), COUNT);
     }
 }

@@ -3138,3 +3138,186 @@ fn array_path_jsonl_emits_records_before_the_wrapper_and_source_end() {
     assert!(stderr.to_ascii_lowercase().contains("expected"), "{stderr}");
     assert!(!stderr.contains("Token estimates:"));
 }
+
+#[test]
+fn array_path_stream_decode_keeps_raw_members_and_formats_the_selected_array() {
+    let input = concat!(
+        "\u{feff}meta: before\r\n",
+        "data:\r\n",
+        "  rows[2]:\r\n",
+        "    - id: 1\r\n",
+        "      id: 2\r\n",
+        "      user.name: Ada\r\n",
+        "      \"user.name\": literal\r\n",
+        "    - true\r\n",
+        "tail: after\r\n",
+    );
+    let compact = "[{\"id\":1,\"id\":2,\"user.name\":\"Ada\",\"user.name\":\"literal\"},true]\n";
+    let pretty = concat!(
+        "[\n",
+        "  {\n",
+        "    \"id\": 1,\n",
+        "    \"id\": 2,\n",
+        "    \"user.name\": \"Ada\",\n",
+        "    \"user.name\": \"literal\"\n",
+        "  },\n",
+        "  true\n",
+        "]\n",
+    );
+    for (indent, expected) in [("0", compact), ("2", pretty)] {
+        let output = toon_with_stats(true)
+            .args([
+                "--decode",
+                "--stream",
+                "--array-path",
+                "/data/rows",
+                "--json-indent",
+                indent,
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected)
+            .get_output()
+            .clone();
+        let estimate = |text: &str| {
+            (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                .max(text.split_whitespace().count())
+                .max(1)
+        };
+        assert!(String::from_utf8(output.stderr).unwrap().contains(&format!(
+            "Token estimates: ~{} (JSON) → ~{} (TOON)",
+            estimate(expected),
+            estimate(input.trim_start_matches('\u{feff}')),
+        )));
+    }
+    for (pointer, input, expected) in [
+        ("/empty", "meta: true\nempty[0]:\ntail: false\n", "[]\n"),
+        ("", "[2]: true,null\n", "[true,null]\n"),
+    ] {
+        toon()
+            .args([
+                "--decode",
+                "--stream",
+                "--array-path",
+                pointer,
+                "--json-indent",
+                "0",
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+}
+
+#[test]
+fn array_path_stream_decode_late_errors_preserve_existing_and_same_path_output() {
+    let directory = TempDir::new().unwrap();
+    let input_path = directory.path().join("input.toon");
+    let output_path = directory.path().join("output.json");
+    let sentinel = b"previous output must survive\n";
+    for input in [
+        "data:\n  rows[1]{id}:\n    7\ntail[2]: 1\n",
+        "data:\n  rows[1]: 7\ndata:\n  rows[1]: 9\n",
+        "data:\n  rows[0]:\ntail[2]: 1\n",
+    ] {
+        for destination in [&output_path, &input_path] {
+            fs::write(&input_path, input).unwrap();
+            fs::write(&output_path, sentinel).unwrap();
+            toon_with_stats(true)
+                .args([
+                    "--decode",
+                    "--stream",
+                    "--array-path",
+                    "/data/rows",
+                    "--json-indent",
+                    "0",
+                ])
+                .arg(&input_path)
+                .arg("-o")
+                .arg(destination)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Token estimates:").not())
+                .stderr(predicate::str::contains("Decoded").not());
+            assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
+            assert_eq!(fs::read(&output_path).unwrap(), sentinel);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+    }
+}
+
+#[test]
+fn array_path_stream_decode_publishes_a_scalar_before_its_record_is_complete() {
+    use std::io::{Read, Write};
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut child = ChildGuard(
+        ProcessCommand::new(env!("CARGO_BIN_EXE_toon"))
+            .args([
+                "--decode",
+                "--stream",
+                "--array-path",
+                "/data/rows",
+                "--json-indent",
+                "0",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let mut output = child.0.stdout.take().unwrap();
+    let (progress, received) = mpsc::channel();
+    let reading = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut prefix = vec![0; 16_384];
+        output.read_exact(&mut prefix)?;
+        progress
+            .send(prefix.clone())
+            .map_err(std::io::Error::other)?;
+        output.read_to_end(&mut prefix)?;
+        Ok(prefix)
+    });
+    let value = "x".repeat(131_072);
+    let prefix = format!("meta: before\ndata:\n  rows[1]:\n    - text: {value}\n");
+    input.write_all(prefix.as_bytes()).unwrap();
+    input.flush().unwrap();
+    let published = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(published.starts_with(b"[{\"text\":\""));
+    assert_eq!(published.len(), 16_384);
+    assert!(child.0.try_wait().unwrap().is_none());
+    // Neither the selected object nor its surrounding containers have closed yet.
+    // Delivering the prefix above proves this mode does not materialize the record.
+    input.write_all(b"      done: true\ntail: after\n").unwrap();
+    drop(input);
+    let status = child.0.wait().unwrap();
+    let bytes = reading.join().unwrap().unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "{stderr}");
+    assert_eq!(
+        bytes,
+        format!("[{{\"text\":\"{value}\",\"done\":true}}]\n").as_bytes()
+    );
+    assert_eq!(stderr, "");
+}

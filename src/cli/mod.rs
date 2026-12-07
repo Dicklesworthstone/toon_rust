@@ -47,11 +47,11 @@ pub fn run() -> Result<()> {
         crate::shared::array_path::ArrayPath::parse(path)?;
         let supported = match mode {
             Mode::Encode => args.stream && args.array_length.is_some(),
-            Mode::Decode => args.jsonl,
+            Mode::Decode => args.stream || args.jsonl,
         };
         if !supported {
             return Err(ToonError::message(
-                "--array-path requires --stream encoding with --array-length, or --jsonl decoding",
+                "--array-path requires --stream encoding with --array-length, or --stream or --jsonl decoding",
             ));
         }
     }
@@ -417,6 +417,7 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
                 } else {
                     stream_decode_reader(
                         reader,
+                        args.array_path.as_deref(),
                         DecodeStreamOptions {
                             indent: options.indent,
                             strict: options.strict,
@@ -486,14 +487,21 @@ fn write_jsonl_items(
 
 fn stream_decode_reader(
     reader: impl BufRead,
+    array_path: Option<&str>,
     options: DecodeStreamOptions,
     json_indent: usize,
     read_error: impl Fn(io::Error) -> ToonError,
     writer: &mut (impl Write + ?Sized),
     write_error: impl Fn(io::Error) -> ToonError,
 ) -> Result<()> {
-    let events = crate::decode_stream_from_lines(reader_lines(reader, read_error), Some(options));
-    json_stream::write_json_with_error_context(events, json_indent, writer, write_error)
+    let lines = reader_lines(reader, read_error);
+    if let Some(path) = array_path {
+        let events = crate::decode_array_stream_at_path_from_lines(lines, path, Some(options))?;
+        json_stream::write_json_with_error_context(events, json_indent, writer, write_error)
+    } else {
+        let events = crate::decode_stream_from_lines(lines, Some(options));
+        json_stream::write_json_with_error_context(events, json_indent, writer, write_error)
+    }
 }
 
 fn decode_error(err: ToonError) -> ToonError {
@@ -1072,6 +1080,7 @@ mod tests {
             let mut output = Vec::new();
             stream_decode_reader(
                 reader,
+                None,
                 DecodeStreamOptions::default(),
                 0,
                 read_error,
@@ -1194,42 +1203,53 @@ mod tests {
             }
         }
 
-        let mut output = Vec::new();
-        let error = stream_decode_reader(
-            io::Cursor::new(b"first: 1\n\xff"),
-            DecodeStreamOptions::default(),
-            2,
-            ToonError::stdin_read,
-            &mut output,
-            ToonError::stdout_write,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            ToonError::Io { operation, source, .. }
-                if operation == "Failed to read stdin" && source.kind() == io::ErrorKind::InvalidData
-        ));
-        assert!(
-            !output.is_empty(),
-            "the first line should already be written"
-        );
+        for (path, first_line) in [
+            (None, b"first: 1\n".as_slice()),
+            (Some("/records"), b"records[1]: 1\n".as_slice()),
+        ] {
+            let mut output = Vec::new();
+            let error = stream_decode_reader(
+                io::Cursor::new([first_line, b"\xff"].concat()),
+                path,
+                DecodeStreamOptions::default(),
+                2,
+                ToonError::stdin_read,
+                &mut output,
+                ToonError::stdout_write,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                ToonError::Io { operation, source, .. }
+                    if operation == "Failed to read stdin" && source.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(
+                !output.is_empty(),
+                "the first line should already be written"
+            );
 
-        let mut reader = io::Cursor::new(b"first: 1\nsecond: 2\n");
-        let error = stream_decode_reader(
-            &mut reader,
-            DecodeStreamOptions::default(),
-            2,
-            ToonError::stdin_read,
-            &mut BrokenWriter,
-            ToonError::stdout_write,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            ToonError::Io { operation, source, .. }
-                if operation == "Failed to write to stdout" && source.kind() == io::ErrorKind::BrokenPipe
-        ));
-        assert_eq!(reader.position(), 9, "later input must remain unread");
+            let mut reader = io::Cursor::new([first_line, b"second: 2\n"].concat());
+            let error = stream_decode_reader(
+                &mut reader,
+                path,
+                DecodeStreamOptions::default(),
+                2,
+                ToonError::stdin_read,
+                &mut BrokenWriter,
+                ToonError::stdout_write,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                ToonError::Io { operation, source, .. }
+                    if operation == "Failed to write to stdout" && source.kind() == io::ErrorKind::BrokenPipe
+            ));
+            assert_eq!(
+                reader.position(),
+                first_line.len() as u64,
+                "later input must remain unread"
+            );
+        }
     }
 
     #[test]
