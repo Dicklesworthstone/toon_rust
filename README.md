@@ -458,9 +458,8 @@ support `--delimiter`, `--indent`, `--key-folding`, and `--flatten-depth`. Each 
 JSON text and parsed value must fit in memory, but the complete array is never collected.
 `--stats` also counts input and output incrementally. The actual count, closing bracket,
 and trailing input are validated; a mismatch is an error even with `--no-strict`.
-Use `--array-length auto` when the count is unknown. Use ordinary encoding when automatic
-root-layout selection is needed. Streaming file output retains the same atomic replacement
-behavior.
+Use `--array-length auto` when the count is unknown or automatic root-layout selection is
+needed. Streaming file output retains the same atomic replacement behavior.
 
 With a numeric count, stdout and special-file destinations receive a complete, flushed
 header before the first input record is requested. Each complete record is then terminated
@@ -470,14 +469,22 @@ It applies to JSON arrays, selected arrays, JSON Lines, and explicit `--fields` 
 Regular files retain buffered staging and atomic replacement. The public library writers
 leave flushing and the final newline to their caller.
 
-Auto mode reads and encodes each record once, stages the encoded body in a temporary file,
-then writes the completed array header and copies the body to the destination. It supports
-JSON arrays, JSONL, and `--fields` tables. Memory still depends on the largest record and
-schema, with fixed buffering; temporary disk space grows with the encoded body. Output
-begins only after the complete input has succeeded, so malformed JSON or a schema error
-leaves stdout empty. An output-device failure during publication can still leave partial
-stdout. Explicit numeric counts retain immediate output and do not need the extra staging
-file. Statistics count the original input once and the published TOON output once.
+Auto mode reads each record once and uses a temporary file to determine the count and
+root layout before publication. Primitive-only sources become inline arrays. Nonempty
+objects with identical unique fields and primitive values become compact tables, with
+columns in the first record's order. Nested, heterogeneous, or changing schemas use
+expanded lists. A late schema change preserves every earlier record and its original
+member order; no field is silently dropped. An explicit `--fields` schema remains strict
+and reports mismatching records instead of choosing a fallback.
+
+This works with JSON arrays, JSONL, and selected arrays. Memory depends on the largest
+record and candidate schema, with fixed formatting buffers. Temporary disk space grows
+with the encoded input: while a compact layout is still possible, both compact and expanded
+encodings are staged so either can be selected at EOF. Output begins only after the complete
+input succeeds, so malformed JSON or an explicit-schema error leaves stdout empty. An
+output-device failure during publication can still leave partial stdout. Explicit numeric
+counts retain immediate output and do not need the extra staging file. Statistics count
+the original input once and the published TOON output once.
 
 `--array-path` selects one array inside a surrounding document without materializing the
 wrapper or unrelated subtrees. It uses the plain [JSON Pointer syntax](https://www.rfc-editor.org/rfc/rfc6901):
@@ -850,6 +857,30 @@ let count = write_toon_from_object_rows_auto(
 )?;
 assert_eq!(count, 1);
 assert_eq!(output, b"[1]{id,name}:\n  1,Ada");
+# Ok::<(), toon::error::ToonError>(())
+```
+
+To infer both the count and layout from a single-pass source, use
+`write_toon_from_array_items_inferred`. It chooses the same root inline/table/list layout
+as ordinary encoding without collecting the array or requiring column names. A table
+candidate can become a list after a later record changes shape; earlier records keep their
+original fields and order. It accepts the same caller-provided seekable staging storage,
+retains only the current record and candidate schema in memory, and waits for full input
+validation before publishing. Staging contains compact and expanded candidate encodings
+until a list is required. Replacers remain unsupported because their root callback needs
+the complete array; nested key folding works normally.
+
+```rust
+use std::io::Cursor;
+use toon::{JsonValue, write_toon_from_array_items_inferred};
+
+let records = (0..3).map(|id| Ok(JsonValue::Object(vec![
+    ("id".into(), JsonValue::from(f64::from(id))),
+])));
+let mut staging = Cursor::new(Vec::new()); // Use a seekable file for a large source.
+let mut output = Vec::new();
+write_toon_from_array_items_inferred(records, None, &mut staging, &mut output)?;
+assert_eq!(output, b"[3]{id}:\n  0\n  1\n  2");
 # Ok::<(), toon::error::ToonError>(())
 ```
 

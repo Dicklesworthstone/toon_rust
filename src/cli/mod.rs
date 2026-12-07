@@ -287,7 +287,7 @@ fn encode_item_source(
                     &mut staging,
                     writer,
                 ),
-                None => crate::write_toon_from_array_items_auto(
+                None => crate::write_toon_from_array_items_inferred(
                     items,
                     Some(options),
                     &mut staging,

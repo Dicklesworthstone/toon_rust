@@ -18,7 +18,7 @@ use std::path::PathBuf;
     toon data.toon --jsonl           # Emit one compact JSON record per root-array item
     toon data.json --stream --array-length 1000  # Encode a known-length JSON array incrementally
     toon data.jsonl --encode --jsonl --array-length 1000  # Encode JSON Lines into a TOON array
-    toon data.jsonl --encode --jsonl --array-length auto  # Count records with bounded-memory staging
+    toon data.jsonl --encode --jsonl --array-length auto  # Infer count and compact layout with staging
     toon data.json --stream --array-length 1000 --fields '[\"id\",\"name\"]'  # Stream a table
     toon response.json --stream --array-length auto --array-path /data/records  # Select nested records
     toon response.toon --jsonl --array-path /data/records  # Extract a named array as JSON Lines
@@ -48,15 +48,17 @@ pub struct Args {
          keys; they are not merged. Supports --stats without buffering the document. \
          Each decoded event is flushed to stdout or special files before requesting another event. \
          For encoding, provide --array-length N or auto to read a JSON root array one element at a \
-         time and emit expanded-list TOON, or a table with --fields. The declared count is checked against the input. \
+         time. Numeric counts emit expanded-list TOON, or a table with --fields, and are checked against the input. \
          Numeric counts publish the header and flush each completed record to stdout or special files before reading more input. \
-         Auto counts records while staging encoded output in a temporary file, then publishes it after EOF. \
+         Auto counts records and infers inline primitive arrays or tables with matching primitive object fields; \
+         mixed or changing record shapes use expanded lists. It stages encoded output in a temporary file and publishes after EOF. \
+         Explicit --fields always requires the declared schema. \
          A late input error can leave partial output on stdout. \
          Regular output files are replaced only after the entire input succeeds."
     )]
     pub stream: bool,
 
-    /// Root-array length, or auto to count records using temporary storage
+    /// Root-array length, or auto to infer count and layout using temporary storage
     #[arg(
         long,
         value_name = "N|auto",
@@ -102,7 +104,9 @@ pub struct Args {
         long_help = "Decode a root TOON array to one compact JSON value per line, including from stdin. \
          An empty array produces no records. Supports --expand-paths safe and --stats. \
          With --encode --array-length N or auto, read one JSON value per physical line and encode \
-         a counted TOON root array. Auto stages encoded output in a temporary file and publishes \
+         a counted TOON root array. Auto infers inline primitive arrays or tables with matching primitive object fields, \
+         falling back to expanded lists for mixed or changing shapes. Explicit --fields remains a strict schema. \
+         Auto stages encoded output in a temporary file and publishes \
          only after the complete input succeeds. Empty input has zero records; blank records are errors. \
          LF, CRLF, an unterminated final record, and one initial UTF-8 BOM are accepted. \
          Decoded records are flushed to stdout or special files before reading more input. \

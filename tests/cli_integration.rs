@@ -2339,8 +2339,39 @@ fn streaming_object_table_output_errors_keep_the_output_context() {
     }
 }
 
+fn assert_counted_object_layouts(length: usize, delimiter: &str, known: &[u8], automatic: &[u8]) {
+    // Independent byte oracles for the three normalized records in the test below.
+    let expanded_rows = [
+        "    - name: \"A|,\\tB é😀\"\n        id: 0\n        n: null\n",
+        "    - n: 0.3333333333333333\n        id: 2\n        name: Lin\n",
+        "    - id: 3\n        name: \"last\\nline\"\n        n: 0\n",
+    ];
+    let table_rows = [
+        ["\"A|,\\tB é😀\"", "0", "null"],
+        ["Lin", "2", "0.3333333333333333"],
+        ["\"last\\nline\"", "3", "0"],
+    ];
+    let (suffix, separator) = match delimiter {
+        "comma" => ("", ","),
+        "pipe" => ("|", "|"),
+        "tab" => ("\t", "\t"),
+        _ => unreachable!("test only chooses supported delimiters"),
+    };
+    let known_expected = format!("[{length}{suffix}]:\n{}", expanded_rows[..length].concat());
+    assert_eq!(known, known_expected.as_bytes());
+    let fields = ["name", "id", "n"].join(separator);
+    let mut rows = String::new();
+    for row in &table_rows[..length] {
+        rows.push_str("    ");
+        rows.push_str(&row.join(separator));
+        rows.push('\n');
+    }
+    let automatic_expected = format!("[{length}{suffix}]{{{fields}}}:\n{rows}");
+    assert_eq!(automatic, automatic_expected.as_bytes());
+}
+
 #[test]
-fn auto_counted_sources_match_explicit_counts_and_raw_statistics() {
+fn auto_counted_sources_use_canonical_layouts_and_preserve_raw_statistics() {
     let records = [
         format!(
             r#"{{"name":"A|,\tB é😀","id":7,"n":1e{},"id":-0}}"#,
@@ -2390,8 +2421,18 @@ fn auto_counted_sources_match_explicit_counts_and_raw_statistics() {
                 };
                 let known = encode(&length.to_string());
                 let automatic = encode("auto");
-                assert_eq!(automatic.stdout, known.stdout);
-                assert_eq!(automatic.stderr, known.stderr);
+                if table || length == 0 {
+                    // Explicit schemas keep their declared order in both count modes.
+                    assert_eq!(automatic.stdout, known.stdout);
+                    assert_eq!(automatic.stderr, known.stderr);
+                } else {
+                    assert_counted_object_layouts(
+                        length,
+                        delimiter,
+                        &known.stdout,
+                        &automatic.stdout,
+                    );
+                }
                 if length == 0 {
                     let expected = match delimiter {
                         "comma" => "[0]:\n",
@@ -2407,18 +2448,21 @@ fn auto_counted_sources_match_explicit_counts_and_raw_statistics() {
                             .max(text.split_whitespace().count())
                             .max(1)
                     };
-                    let expected = format!(
-                        "Token estimates: ~{} (JSON) → ~{} (TOON)",
-                        estimate(input.strip_prefix('\u{feff}').unwrap_or(&input)),
-                        estimate(std::str::from_utf8(&automatic.stdout).unwrap()),
-                    );
-                    assert!(
-                        std::str::from_utf8(&automatic.stderr)
-                            .unwrap()
-                            .contains(&expected)
-                    );
+                    for output in [&known, &automatic] {
+                        let expected = format!(
+                            "Token estimates: ~{} (JSON) → ~{} (TOON)",
+                            estimate(input.strip_prefix('\u{feff}').unwrap_or(&input)),
+                            estimate(std::str::from_utf8(&output.stdout).unwrap()),
+                        );
+                        assert!(
+                            std::str::from_utf8(&output.stderr)
+                                .unwrap()
+                                .contains(&expected)
+                        );
+                    }
                 } else {
                     assert_eq!(automatic.stderr, [] as [u8; 0]);
+                    assert_eq!(known.stderr, [] as [u8; 0]);
                 }
             }
         }
@@ -2670,18 +2714,19 @@ fn auto_counted_pipe_waits_for_eof_validation_before_publishing() {
         }
     }
 
-    for suffix in ["", "trailing"] {
+    for (suffix, fields) in [
+        ("", false),
+        ("", true),
+        ("trailing", false),
+        ("trailing", true),
+    ] {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_toon"));
+        command.args(["--encode", "--stream", "--array-length", "auto", "--stats"]);
+        if fields {
+            command.args(["--fields", r#"["id","text"]"#]);
+        }
         let mut child = ChildGuard(
-            ProcessCommand::new(env!("CARGO_BIN_EXE_toon"))
-                .args([
-                    "--encode",
-                    "--stream",
-                    "--array-length",
-                    "auto",
-                    "--fields",
-                    r#"["id","text"]"#,
-                    "--stats",
-                ])
+            command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -2869,7 +2914,7 @@ fn array_path_matches_exact_escaped_empty_and_numeric_object_keys() {
             .write_stdin(input)
             .assert()
             .success()
-            .stdout(format!("[1]:\n  - {record}\n"));
+            .stdout(format!("[1]: {record}\n"));
         // The ordinary encoder supplies a valid TOON document independently of
         // either selective reader; the expected selected scalar is explicit.
         let document = toon::encode(
@@ -3515,5 +3560,159 @@ mod live_encoding {
             .stdout("[2]:\n  - 1\n  - 2\n")
             .stderr(predicate::str::contains("repeated matching"))
             .stderr(predicate::str::contains("Token estimates:").not());
+    }
+}
+
+mod inferred_layout {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Source {
+        Array,
+        JsonLines,
+        Selected,
+    }
+
+    const SOURCES: [Source; 3] = [Source::Array, Source::JsonLines, Source::Selected];
+
+    impl Source {
+        fn command(self, stats: bool) -> Command {
+            let mut command = toon_with_stats(stats);
+            command.args([
+                "--encode",
+                if matches!(self, Self::JsonLines) {
+                    "--jsonl"
+                } else {
+                    "--stream"
+                },
+                "--array-length",
+                "auto",
+            ]);
+            if matches!(self, Self::Selected) {
+                command.args(["--array-path", "/data/rows"]);
+            }
+            command
+        }
+
+        fn input(self, records: &[&str]) -> String {
+            let document = match self {
+                Self::Array => format!("[{}]", records.join(",")),
+                Self::JsonLines => records.join("\r\n"),
+                Self::Selected => format!(
+                    r#"{{"meta":{{"number":1e400,"text":"outside"}},"data":{{"rows":[{}]}},"after":false}}"#,
+                    records.join(",")
+                ),
+            };
+            format!("\u{feff}{document}\r\n")
+        }
+    }
+
+    #[test]
+    fn compact_layouts_preserve_delimiters_normalization_and_raw_statistics() {
+        let primitives = [r#""a,b|c\t""#, "true", "null", "-0", "1e400"];
+        let objects = [r#"{"name":"A,|\t é","id":1}"#, r#"{"id":2,"name":"Lin"}"#];
+        let estimate = |text: &str| {
+            (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                .max(text.split_whitespace().count())
+                .max(1)
+        };
+        for source in SOURCES {
+            for (delimiter, primitive_expected, table_expected) in [
+                (
+                    "comma",
+                    "[5]: \"a,b|c\\t\",true,null,0,null\n",
+                    "[2]{name,id}:\n  \"A,|\\t é\",1\n  Lin,2\n",
+                ),
+                (
+                    "pipe",
+                    "[5|]: \"a,b|c\\t\"|true|null|0|null\n",
+                    "[2|]{name|id}:\n  \"A,|\\t é\"|1\n  Lin|2\n",
+                ),
+                (
+                    "tab",
+                    "[5\t]: \"a,b|c\\t\"\ttrue\tnull\t0\tnull\n",
+                    "[2\t]{name\tid}:\n  \"A,|\\t é\"\t1\n  Lin\t2\n",
+                ),
+            ] {
+                for (records, expected) in [
+                    (primitives.as_slice(), primitive_expected),
+                    (objects.as_slice(), table_expected),
+                ] {
+                    let input = source.input(records);
+                    for stats in [false, true] {
+                        let output = source
+                            .command(stats)
+                            .args(["--delimiter", delimiter])
+                            .write_stdin(input.clone())
+                            .assert()
+                            .success()
+                            .stdout(expected)
+                            .get_output()
+                            .clone();
+                        if stats {
+                            let tokens = format!(
+                                "Token estimates: ~{} (JSON) → ~{} (TOON)",
+                                estimate(input.strip_prefix('\u{feff}').unwrap()),
+                                estimate(expected),
+                            );
+                            assert!(String::from_utf8(output.stderr).unwrap().contains(&tokens));
+                        } else {
+                            assert_eq!(output.stderr, [] as [u8; 0]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_shape_changes_fall_back_without_reordering_or_losing_fields() {
+        for source in SOURCES {
+            for (last, ending) in [
+                (
+                    r#"{"b":5,"a":6,"extra":7}"#,
+                    "  - b: 5\n    a: 6\n    extra: 7\n",
+                ),
+                (r#"{"a":5}"#, "  - a: 5\n"),
+                (
+                    r#"{"b":{"value":5},"a":6}"#,
+                    "  - b:\n      value: 5\n    a: 6\n",
+                ),
+                ("true", "  - true\n"),
+            ] {
+                let input = source.input(&[r#"{"b":1,"a":2}"#, r#"{"a":3,"b":4}"#, last]);
+                source
+                    .command(false)
+                    .write_stdin(input)
+                    .assert()
+                    .success()
+                    .stdout(format!(
+                        "[3]:\n  - b: 1\n    a: 2\n  - a: 3\n    b: 4\n{ending}"
+                    ));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_fields_keep_their_order_and_reject_late_schema_changes() {
+        for source in SOURCES {
+            let records = [r#"{"b":1,"a":2}"#, r#"{"a":3,"b":4}"#];
+            source
+                .command(false)
+                .args(["--fields", r#"["a","b"]"#])
+                .write_stdin(source.input(&records))
+                .assert()
+                .success()
+                .stdout("[2]{a,b}:\n  2,1\n  3,4\n");
+            source
+                .command(true)
+                .args(["--fields", r#"["a","b"]"#])
+                .write_stdin(source.input(&[records[0], records[1], r#"{"a":5,"b":6,"extra":7}"#]))
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Object row 3"))
+                .stderr(predicate::str::contains("Token estimates:").not());
+        }
     }
 }
