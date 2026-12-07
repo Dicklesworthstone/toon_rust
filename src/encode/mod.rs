@@ -148,10 +148,42 @@ pub fn write_toon_from_array_items<T>(
 where
     T: Into<JsonValue>,
 {
+    write_toon_from_array_items_with_output(length, items, options, RecordOutput::Separated, writer)
+}
+
+/// The CLI can publish complete records to a live pipe while regular files and public
+/// writer APIs retain newline-separated output with caller-controlled flushing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordOutput {
+    Separated,
+    Flushed,
+}
+
+impl RecordOutput {
+    fn finish(self, writer: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        if self == Self::Flushed {
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn write_toon_from_array_items_with_output<T>(
+    length: usize,
+    items: impl IntoIterator<Item = Result<T>>,
+    options: Option<EncodeOptions>,
+    output: RecordOutput,
+    writer: &mut (impl std::io::Write + ?Sized),
+) -> Result<()>
+where
+    T: Into<JsonValue>,
+{
     let (header, resolved) = prepare_array_item_encoding(length, options)?;
     writer.write_all(header.as_bytes())?;
+    output.finish(writer)?;
     let mut items = ArrayItems::new(items.into_iter(), length, resolved);
-    write_array_items_body(&mut items, writer, crate::error::ToonError::from)
+    write_array_items_body(&mut items, output, writer, crate::error::ToonError::from)
 }
 
 /// Count and encode a root array using caller-provided staging storage.
@@ -198,7 +230,9 @@ where
             writer: staging,
             written: 0,
         };
-        write_array_items_body(&mut items, &mut body, |error| staging_error("write", error))?;
+        write_array_items_body(&mut items, RecordOutput::Separated, &mut body, |error| {
+            staging_error("write", error)
+        })?;
         body.written
     };
     let length = items.accepted;
@@ -211,6 +245,7 @@ where
 
 fn write_array_items_body<I, T>(
     items: &mut ArrayItems<I>,
+    output: RecordOutput,
     writer: &mut (impl std::io::Write + ?Sized),
     io_error: impl Fn(std::io::Error) -> crate::error::ToonError,
 ) -> Result<()>
@@ -220,8 +255,11 @@ where
 {
     while let Some(item) = items.next_encoder() {
         let item = item?;
-        writer.write_all(b"\n").map_err(&io_error)?;
+        if output == RecordOutput::Separated {
+            writer.write_all(b"\n").map_err(&io_error)?;
+        }
         item.write_to(writer).map_err(&io_error)?;
+        output.finish(writer).map_err(&io_error)?;
     }
     Ok(())
 }
@@ -466,6 +504,7 @@ where
             values,
             prepared.indent,
             prepared.delimiter,
+            RecordOutput::Separated,
             writer,
         )?)
     }) {
@@ -505,9 +544,32 @@ where
     S: AsRef<str>,
     T: Into<JsonValue>,
 {
+    write_toon_from_object_rows_with_output(
+        fields,
+        length,
+        objects,
+        options,
+        RecordOutput::Separated,
+        writer,
+    )
+}
+
+pub(crate) fn write_toon_from_object_rows_with_output<S, T>(
+    fields: &[S],
+    length: usize,
+    objects: impl IntoIterator<Item = Result<T>>,
+    options: Option<EncodeOptions>,
+    output: RecordOutput,
+    writer: &mut (impl std::io::Write + ?Sized),
+) -> Result<()>
+where
+    S: AsRef<str>,
+    T: Into<JsonValue>,
+{
     let prepared = prepare_row_schema(fields, length, options)?;
     let mut schema = ObjectRowSchema::new(&prepared.names);
     prepared.write_header(writer)?;
+    output.finish(writer)?;
     let mut rows = ValidatedRows::new(objects.into_iter(), prepared.names.len(), length);
     while let Some(result) = rows.next_mapped_with(ObjectRowInput::new, |input, row| {
         let values = schema.prepare_row(input, row)?;
@@ -515,6 +577,7 @@ where
             &values,
             prepared.indent,
             prepared.delimiter,
+            output,
             writer,
         )?)
     }) {
@@ -571,8 +634,14 @@ where
         };
         while let Some(result) = rows.next_mapped_with(ObjectRowInput::new, |input, row| {
             let values = schema.prepare_row(input, row)?;
-            write_row_line(&values, prepared.indent, prepared.delimiter, &mut body)
-                .map_err(|error| staging_error("write", error))
+            write_row_line(
+                &values,
+                prepared.indent,
+                prepared.delimiter,
+                RecordOutput::Separated,
+                &mut body,
+            )
+            .map_err(|error| staging_error("write", error))
         }) {
             result?;
         }
@@ -864,10 +933,13 @@ fn write_row_line(
     values: &[crate::JsonPrimitive],
     indent: usize,
     delimiter: char,
+    mode: RecordOutput,
     writer: &mut (impl std::io::Write + ?Sized),
 ) -> std::io::Result<()> {
-    let mut output = primitives::ToonWriter::new(writer);
-    output.text("\n")?;
+    let mut output = primitives::ToonWriter::new(&mut *writer);
+    if mode == RecordOutput::Separated {
+        output.text("\n")?;
+    }
     output.spaces(indent)?;
     for (column, value) in values.iter().enumerate() {
         if column > 0 {
@@ -875,7 +947,8 @@ fn write_row_line(
         }
         output.primitive(value, delimiter)?;
     }
-    output.finish()
+    output.finish()?;
+    mode.finish(writer)
 }
 
 /// Guard an obtained record before count or schema validation can reject it.
@@ -4668,6 +4741,167 @@ mod tests {
             assert_eq!(row_calls.get(), 1);
             for field in fields {
                 assert_eq!(field.calls.get(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod record_output_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::io::{self, Write};
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct ObservedOutput {
+        bytes: Vec<u8>,
+        flushes: usize,
+        largest_write: usize,
+        fail_flush: Option<usize>,
+    }
+
+    struct Writer(Rc<RefCell<ObservedOutput>>);
+
+    #[derive(Debug)]
+    struct FlushFailure;
+
+    impl std::fmt::Display for FlushFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("record publication failed")
+        }
+    }
+
+    impl std::error::Error for FlushFailure {}
+
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut state = self.0.borrow_mut();
+            state.largest_write = state.largest_write.max(bytes.len());
+            state.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut state = self.0.borrow_mut();
+            state.flushes += 1;
+            if state.fail_flush == Some(state.flushes) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, FlushFailure));
+            }
+            Ok(())
+        }
+    }
+
+    fn record(value: &str) -> JsonValue {
+        JsonValue::Object(vec![("value".into(), JsonValue::from(value))])
+    }
+
+    fn write_records(
+        table: bool,
+        length: usize,
+        source: impl Iterator<Item = Result<JsonValue>>,
+        writer: &mut impl Write,
+    ) -> Result<()> {
+        if table {
+            write_toon_from_object_rows_with_output(
+                &["value"],
+                length,
+                source,
+                None,
+                RecordOutput::Flushed,
+                writer,
+            )
+        } else {
+            write_toon_from_array_items_with_output(
+                length,
+                source,
+                None,
+                RecordOutput::Flushed,
+                writer,
+            )
+        }
+    }
+
+    #[test]
+    fn live_records_flush_complete_boundaries_before_polling_and_keep_chunked_writes() {
+        for table in [false, true] {
+            let large_cell = "x".repeat(32_768);
+            let header = if table { "[2]{value}:\n" } else { "[2]:\n" };
+            let first = if table {
+                format!("{header}  {large_cell}\n")
+            } else {
+                format!("{header}  - value: {large_cell}\n")
+            };
+            let complete = if table {
+                format!("{first}  done\n")
+            } else {
+                format!("{first}  - value: done\n")
+            };
+            let boundaries = [header, first.as_str(), complete.as_str()];
+            let state = Rc::new(RefCell::new(ObservedOutput::default()));
+            let mut writer = Writer(Rc::clone(&state));
+            let polls = Cell::new(0);
+            let mut records = [Ok(record(&large_cell)), Ok(record("done"))].into_iter();
+            let source = std::iter::from_fn(|| {
+                let poll = polls.get();
+                assert_eq!(state.borrow().flushes, poll + 1);
+                assert_eq!(state.borrow().bytes, boundaries[poll].as_bytes());
+                polls.set(poll + 1);
+                records.next()
+            });
+            write_records(table, 2, source, &mut writer).unwrap();
+            assert_eq!(
+                polls.get(),
+                3,
+                "the final source read must still validate EOF"
+            );
+            assert_eq!(state.borrow().bytes, complete.as_bytes());
+            assert!(state.borrow().largest_write <= 8192);
+        }
+    }
+
+    #[test]
+    fn live_empty_arrays_publish_the_header_before_validating_the_source() {
+        for table in [false, true] {
+            let state = Rc::new(RefCell::new(ObservedOutput::default()));
+            let mut writer = Writer(Rc::clone(&state));
+            let polls = Cell::new(0);
+            let source = std::iter::from_fn(|| {
+                polls.set(polls.get() + 1);
+                assert_eq!(state.borrow().bytes, b"[0]:\n");
+                assert_eq!(state.borrow().flushes, 1);
+                None
+            });
+            write_records(table, 0, source, &mut writer).unwrap();
+            assert_eq!(polls.get(), 1);
+            assert_eq!(state.borrow().bytes, b"[0]:\n");
+            assert_eq!(state.borrow().flushes, 1);
+        }
+    }
+
+    #[test]
+    fn publication_errors_keep_the_original_payload_and_stop_before_the_next_record() {
+        for table in [false, true] {
+            for failure in 1..=3 {
+                let state = Rc::new(RefCell::new(ObservedOutput {
+                    fail_flush: Some(failure),
+                    ..Default::default()
+                }));
+                let mut writer = Writer(Rc::clone(&state));
+                let polls = Cell::new(0);
+                let mut records = [Ok(record("first")), Ok(record("second"))].into_iter();
+                let source = std::iter::from_fn(|| {
+                    polls.set(polls.get() + 1);
+                    records.next()
+                });
+                let error = write_records(table, 2, source, &mut writer).unwrap_err();
+                let crate::error::ToonError::Io { source, .. } = error else {
+                    panic!("flush failure must remain an I/O error");
+                };
+                assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+                assert!(source.get_ref().unwrap().is::<FlushFailure>());
+                assert_eq!(polls.get(), failure - 1);
+                assert_eq!(state.borrow().flushes, failure);
             }
         }
     }

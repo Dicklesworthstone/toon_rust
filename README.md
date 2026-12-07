@@ -455,6 +455,14 @@ Use `--array-length auto` when the count is unknown. Use ordinary encoding when 
 root-layout selection is needed. Streaming file output retains the same atomic replacement
 behavior.
 
+With a numeric count, stdout and special-file destinations receive a complete, flushed
+header before the first input record is requested. Each complete record is then terminated
+with a newline and flushed before reading the next record. This supports interactive
+pipelines where the producer waits for an encoded response before sending more input.
+It applies to JSON arrays, selected arrays, JSON Lines, and explicit `--fields` tables.
+Regular files retain buffered staging and atomic replacement. The public library writers
+leave flushing and the final newline to their caller.
+
 Auto mode reads and encodes each record once, stages the encoded body in a temporary file,
 then writes the completed array header and copies the body to the destination. It supports
 JSON arrays, JSONL, and `--fields` tables. Memory still depends on the largest record and

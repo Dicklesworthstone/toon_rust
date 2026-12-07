@@ -48,6 +48,7 @@ pub struct Args {
          keys; they are not merged. Supports --stats without buffering the document. \
          For encoding, provide --array-length N or auto to read a JSON root array one element at a \
          time and emit expanded-list TOON, or a table with --fields. The declared count is checked against the input. \
+         Numeric counts publish the header and flush each completed record to stdout or special files before reading more input. \
          Auto counts records while staging encoded output in a temporary file, then publishes it after EOF. \
          A late input error can leave partial output on stdout. \
          Regular output files are replaced only after the entire input succeeds."

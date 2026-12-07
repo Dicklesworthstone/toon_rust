@@ -4,6 +4,7 @@ pub use crate::json as json_stringify;
 pub use crate::json_stream;
 
 use crate::decode::reader::reader_lines;
+use crate::encode::RecordOutput;
 use crate::error::{Result, ToonError};
 use crate::options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, ExpandPathsMode, KeyFoldingMode,
@@ -97,7 +98,7 @@ fn run_encode(args: &Args) -> Result<()> {
     } else {
         let (lines, json_tokens) = read_encoded_input(args, options)?;
         let mut output_count = TokenCounter::new(false);
-        write_output_with(args, |writer| {
+        write_output_with(args, |writer, _| {
             if args.stats {
                 lines.write_to(&mut CountedWriter::new(writer, &mut output_count))?;
             } else {
@@ -127,18 +128,26 @@ fn run_streaming_encode(args: &Args, length: ArrayLength, options: EncodeOptions
     let mut input_count = TokenCounter::new(true);
     let mut output_count = TokenCounter::new(false);
     let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
-        write_output_with(args, |writer| {
+        write_output_with(args, |writer, direct_output| {
             let write_error = |error| match args.output_file() {
                 Some(path) => ToonError::file_write(path.to_path_buf(), error),
                 None => ToonError::stdout_write(error),
             };
             let encode = |reader: &mut dyn BufRead, writer: &mut dyn Write| {
+                let config = StreamEncodeOptions {
+                    length,
+                    fields: fields.as_deref(),
+                    options,
+                    output: if direct_output {
+                        RecordOutput::Flushed
+                    } else {
+                        RecordOutput::Separated
+                    },
+                };
                 if args.jsonl {
                     encode_item_source(
                         crate::json_lines_from_reader(reader),
-                        length,
-                        fields.as_deref(),
-                        options,
+                        config,
                         read_error,
                         writer,
                         write_error,
@@ -146,9 +155,7 @@ fn run_streaming_encode(args: &Args, length: ArrayLength, options: EncodeOptions
                 } else if let Some(path) = args.array_path.as_deref() {
                     encode_item_source(
                         crate::json_array_items_at_path_from_reader(reader, path)?,
-                        length,
-                        fields.as_deref(),
-                        options,
+                        config,
                         read_error,
                         writer,
                         write_error,
@@ -156,9 +163,7 @@ fn run_streaming_encode(args: &Args, length: ArrayLength, options: EncodeOptions
                 } else {
                     encode_item_source(
                         crate::json_array_items_from_reader(reader),
-                        length,
-                        fields.as_deref(),
-                        options,
+                        config,
                         read_error,
                         writer,
                         write_error,
@@ -218,16 +223,27 @@ fn parse_table_fields(input: &str) -> Result<Vec<String>> {
     Ok(fields)
 }
 
+struct StreamEncodeOptions<'a> {
+    length: ArrayLength,
+    fields: Option<&'a [String]>,
+    options: EncodeOptions,
+    output: RecordOutput,
+}
+
 /// Keep input failures distinct from output failures for both streamed JSON sources.
 fn encode_item_source(
     items: impl Iterator<Item = Result<crate::JsonValue>>,
-    length: ArrayLength,
-    fields: Option<&[String]>,
-    options: EncodeOptions,
+    config: StreamEncodeOptions<'_>,
     read_error: &dyn Fn(io::Error) -> ToonError,
     writer: &mut dyn Write,
     write_error: impl FnOnce(io::Error) -> ToonError,
 ) -> Result<()> {
+    let StreamEncodeOptions {
+        length,
+        fields,
+        options,
+        output,
+    } = config;
     let mut input_failed = false;
     let items = items.map(|item| {
         item.map_err(|error| {
@@ -240,10 +256,23 @@ fn encode_item_source(
     });
     let result = match (length, fields) {
         (ArrayLength::Known(length), Some(fields)) => {
-            crate::write_toon_from_object_rows(fields, length, items, Some(options), writer)
+            crate::encode::write_toon_from_object_rows_with_output(
+                fields,
+                length,
+                items,
+                Some(options),
+                output,
+                writer,
+            )
         }
         (ArrayLength::Known(length), None) => {
-            crate::write_toon_from_array_items(length, items, Some(options), writer)
+            crate::encode::write_toon_from_array_items_with_output(
+                length,
+                items,
+                Some(options),
+                output,
+                writer,
+            )
         }
         (ArrayLength::Auto, fields) => {
             let file = tempfile::tempfile().map_err(|source| {
@@ -352,7 +381,7 @@ fn run_decode(args: &Args) -> Result<()> {
     } else {
         let (value, toon_tokens) = read_decoded_input(args, options).map_err(decode_error)?;
         let mut output_count = TokenCounter::new(false);
-        write_output_with(args, |writer| {
+        write_output_with(args, |writer, _| {
             if args.stats {
                 json_stringify::write_json(
                     &value,
@@ -385,7 +414,7 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
     let mut input_count = TokenCounter::new(true);
     let mut output_count = TokenCounter::new(false);
     let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
-        write_output_with(args, |writer| {
+        write_output_with(args, |writer, _| {
             let write_error = |error| match args.output_file() {
                 Some(path) => ToonError::file_write(path.to_path_buf(), error),
                 None => ToonError::stdout_write(error),
@@ -629,12 +658,14 @@ type DocumentResult = std::result::Result<(), DocumentError>;
 
 fn write_output_with(
     args: &Args,
-    write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
+    write_document: impl FnOnce(&mut dyn Write, bool) -> DocumentResult,
 ) -> Result<()> {
-    let write_document = |writer: &mut dyn Write| {
-        write_document(writer)?;
-        if !args.jsonl || args.encode {
-            // JSON Lines decoding writes its own record terminators.
+    let write_document = |writer: &mut dyn Write, direct_output: bool| {
+        write_document(writer, direct_output)?;
+        let terminated_records =
+            direct_output && matches!(args.array_length, Some(ArrayLength::Known(_)));
+        if (!args.jsonl || args.encode) && !terminated_records {
+            // JSON Lines decoding and live counted encoding write their own terminators.
             writer.write_all(b"\n")?;
         }
         Ok(())
@@ -642,8 +673,10 @@ fn write_output_with(
     if let Some(path) = args.output_file() {
         write_file_output(path, write_document)?;
     } else {
-        finish_document(BufWriter::new(io::stdout().lock()), write_document)
-            .map_err(|error| error.with_output_context(ToonError::stdout_write))?;
+        finish_document(BufWriter::new(io::stdout().lock()), |writer| {
+            write_document(writer, true)
+        })
+        .map_err(|error| error.with_output_context(ToonError::stdout_write))?;
     }
     Ok(())
 }
@@ -653,7 +686,7 @@ fn write_output_with(
 /// Special files retain direct writes (for example, /dev/stdout).
 fn write_file_output(
     path: &Path,
-    write_document: impl FnOnce(&mut dyn Write) -> DocumentResult,
+    write_document: impl FnOnce(&mut dyn Write, bool) -> DocumentResult,
 ) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path);
     if metadata.as_ref().is_ok_and(std::fs::Metadata::is_symlink) {
@@ -684,9 +717,12 @@ fn write_file_output(
         Ok(_) => {
             let file = File::create(path)
                 .map_err(|error| ToonError::file_create(path.to_path_buf(), error))?;
-            return finish_document(BufWriter::new(file), write_document).map_err(|error| {
-                error.with_output_context(|error| ToonError::file_write(path.to_path_buf(), error))
-            });
+            return finish_document(BufWriter::new(file), |writer| write_document(writer, true))
+                .map_err(|error| {
+                    error.with_output_context(|error| {
+                        ToonError::file_write(path.to_path_buf(), error)
+                    })
+                });
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(ToonError::file_create(path.to_path_buf(), error)),
@@ -714,7 +750,10 @@ fn write_file_output(
             .set_permissions(permissions)
             .map_err(|error| ToonError::file_write(path.to_path_buf(), error))?;
     }
-    finish_document(BufWriter::new(temporary.as_file_mut()), write_document).map_err(|error| {
+    finish_document(BufWriter::new(temporary.as_file_mut()), |writer| {
+        write_document(writer, false)
+    })
+    .map_err(|error| {
         error.with_output_context(|error| ToonError::file_write(path.to_path_buf(), error))
     })?;
     temporary
@@ -1258,7 +1297,7 @@ mod tests {
         let path = directory.path().join("output.toon");
         let original = b"previous valid document\n";
         std::fs::write(&path, original).unwrap();
-        let result = write_file_output(&path, |writer| {
+        let result = write_file_output(&path, |writer, _| {
             // Exceed BufWriter's capacity so the failure follows actual on-disk writes.
             let data = vec![b'x'; 32 * 1024].into_boxed_slice();
             writer.write_all(&data)?;
@@ -1273,7 +1312,7 @@ mod tests {
     fn output_write_failure_does_not_publish_a_new_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("new.toon");
-        let result = write_file_output(&path, |writer| {
+        let result = write_file_output(&path, |writer, _| {
             writer.write_all(b"incomplete document")?;
             Err(io::Error::other("injected document write failure").into())
         });
@@ -1287,7 +1326,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("output.toon");
         std::fs::write(&path, "old\n").unwrap();
-        write_file_output(&path, |writer| {
+        write_file_output(&path, |writer, _| {
             writer.write_all(b"new\n")?;
             writer.flush()?;
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
@@ -1307,7 +1346,7 @@ mod tests {
         let path = directory.path().join("output.toon");
         std::fs::write(&path, "old\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        write_file_output(&path, |writer| {
+        write_file_output(&path, |writer, _| {
             writer.write_all(b"new")?;
             Ok(())
         })

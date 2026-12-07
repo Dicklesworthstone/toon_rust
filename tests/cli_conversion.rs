@@ -757,3 +757,45 @@ fn array_path_configuration_errors_return_before_reading_stdin_or_staging_output
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn known_count_header_flush_errors_return_before_reading_stdin() {
+    use std::process::Command;
+
+    for (mode, path) in [
+        ("--jsonl", None),
+        ("--stream", None),
+        ("--stream", Some("/data/rows")),
+    ] {
+        for table in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_toon"));
+            command.args([
+                "--encode",
+                mode,
+                "--array-length",
+                "2",
+                "--stats",
+                "--output",
+                "/dev/full",
+            ]);
+            if let Some(path) = path {
+                command.args(["--array-path", path]);
+            }
+            if table {
+                command.args(["--fields", r#"["id","name"]"#]);
+            }
+            let output = run_without_closing_stdin(command);
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, [] as [u8; 0]);
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.starts_with("Failed to write to file '/dev/full': "),
+                "wrong flush error context for {mode}, table={table}, path={path:?}: {stderr}",
+            );
+            assert!(!stderr.contains("Failed to read"), "{stderr}");
+            assert!(!stderr.contains("Token estimates:"), "{stderr}");
+            assert!(!stderr.contains("Encoded"), "{stderr}");
+        }
+    }
+}

@@ -3321,3 +3321,199 @@ fn array_path_stream_decode_publishes_a_scalar_before_its_record_is_complete() {
     );
     assert_eq!(stderr, "");
 }
+
+mod live_encoding {
+    use super::*;
+    use std::io::{self, Read, Write};
+    use std::process::{Child, ChildStdout, Command as ProcessCommand, Stdio};
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn read_boundaries(
+        mut output: ChildStdout,
+        lengths: [usize; 3],
+    ) -> (Receiver<Vec<u8>>, JoinHandle<io::Result<Vec<u8>>>) {
+        let (sent, received) = mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            let mut complete = Vec::new();
+            for length in lengths {
+                let mut bytes = vec![0; length];
+                output.read_exact(&mut bytes)?;
+                sent.send(bytes.clone()).map_err(io::Error::other)?;
+                complete.extend_from_slice(&bytes);
+            }
+            output.read_to_end(&mut complete)?;
+            Ok(complete)
+        });
+        (received, reading)
+    }
+
+    fn start_encoder(mode: &str, table: bool, stats: bool) -> ChildGuard {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_toon"));
+        command.args(["--encode", "--array-length", "2"]);
+        command.arg(if mode == "jsonl" {
+            "--jsonl"
+        } else {
+            "--stream"
+        });
+        if mode == "selected" {
+            command.args(["--array-path", "/data/rows"]);
+        }
+        if table {
+            command.args(["--fields", r#"["id","name"]"#]);
+        }
+        if stats {
+            command.arg("--stats");
+        }
+        ChildGuard(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn assert_live_pipe(mode: &str, table: bool, stats: bool) {
+        let (header, first_json, second_json, first_toon, second_toon) = if table {
+            (
+                "[2]{id,name}:\n",
+                r#"{"name":"Ada","id":1}"#,
+                r#"{"id":2,"name":"Lin"}"#,
+                "  1,Ada\n",
+                "  2,Lin\n",
+            )
+        } else {
+            (
+                "[2]:\n",
+                r#"{"id":1,"nested":{"active":true}}"#,
+                r#"{"id":2}"#,
+                "  - id: 1\n    nested:\n      active: true\n",
+                "  - id: 2\n",
+            )
+        };
+        let (first, second, tail) = match mode {
+            "jsonl" => (format!("{first_json}\n"), format!("{second_json}\n"), ""),
+            "array" => (format!("[{first_json},"), second_json.to_owned(), "]"),
+            "selected" => (
+                format!("{{\"meta\":\"before\",\"data\":{{\"rows\":[{first_json},"),
+                second_json.to_owned(),
+                "]},\"tail\":true}",
+            ),
+            _ => unreachable!("unknown test input mode"),
+        };
+        let mut child = start_encoder(mode, table, stats);
+        let mut input = child.0.stdin.take().unwrap();
+        let (received, reading) = read_boundaries(
+            child.0.stdout.take().unwrap(),
+            [header.len(), first_toon.len(), second_toon.len()],
+        );
+        // The producer waits for each complete boundary before supplying more input.
+        for (expected, next_input) in [
+            (header, first.as_str()),
+            (first_toon, second.as_str()),
+            (second_toon, tail),
+        ] {
+            let bytes = received
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{mode}, table={table}, stats={stats} stalled before {expected:?}: {error}"
+                    )
+                });
+            assert_eq!(bytes, expected.as_bytes());
+            assert!(child.0.try_wait().unwrap().is_none());
+            input.write_all(next_input.as_bytes()).unwrap();
+            input.flush().unwrap();
+        }
+        drop(input);
+        let outcome = child.0.wait().unwrap();
+        let output = reading.join().unwrap().unwrap();
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(outcome.success(), "{stderr}");
+        let expected = format!("{header}{first_toon}{second_toon}");
+        assert_eq!(output, expected.as_bytes());
+        if stats {
+            let estimate = |text: &str| {
+                (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                    .max(text.split_whitespace().count())
+                    .max(1)
+            };
+            assert!(
+                stderr.contains(&format!(
+                    "Token estimates: ~{} (JSON) → ~{} (TOON)",
+                    estimate(&format!("{first}{second}{tail}")),
+                    estimate(&expected),
+                )),
+                "{stderr}"
+            );
+        } else {
+            assert_eq!(stderr, "");
+        }
+    }
+
+    #[test]
+    fn known_count_headers_and_complete_records_arrive_before_more_input_is_sent() {
+        for mode in ["jsonl", "array", "selected"] {
+            for table in [false, true] {
+                for stats in [false, true] {
+                    assert_live_pipe(mode, table, stats);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn published_records_do_not_bypass_terminal_input_validation() {
+        toon_with_stats(true)
+            .args(["--encode", "--stream", "--array-length", "2"])
+            .write_stdin("[1,2] trailing")
+            .assert()
+            .failure()
+            .stdout("[2]:\n  - 1\n  - 2\n")
+            .stderr(predicate::str::contains("trailing content"))
+            .stderr(predicate::str::contains("Token estimates:").not());
+        toon_with_stats(true)
+            .args([
+                "--encode",
+                "--jsonl",
+                "--array-length",
+                "2",
+                "--fields",
+                r#"["id"]"#,
+            ])
+            .write_stdin("{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n")
+            .assert()
+            .failure()
+            .stdout("[2]{id}:\n  1\n  2\n")
+            .stderr(predicate::str::contains(
+                "Expected 2 tabular rows, but found more",
+            ))
+            .stderr(predicate::str::contains("Token estimates:").not());
+        selected_rows_command(Some("2"), true)
+            .write_stdin(r#"{"data":{"rows":[1,2]},"data":{"rows":[]}}"#)
+            .assert()
+            .failure()
+            .stdout("[2]:\n  - 1\n  - 2\n")
+            .stderr(predicate::str::contains("repeated matching"))
+            .stderr(predicate::str::contains("Token estimates:").not());
+    }
+}
