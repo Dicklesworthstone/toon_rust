@@ -628,7 +628,7 @@ fn run_without_closing_stdin(mut command: std::process::Command) -> std::process
         }
         assert!(
             Instant::now() < deadline,
-            "staging creation failure waited for input instead of returning immediately"
+            "command waited for input instead of returning immediately"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -695,5 +695,65 @@ fn auto_count_staging_creation_errors_preserve_output_before_reading_stdin() {
                 assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
             }
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn array_path_configuration_errors_return_before_reading_stdin_or_staging_output() {
+    use std::fs;
+    use std::process::Command;
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let destination = directory.path().join("existing.data");
+    let missing_staging = directory.path().join("missing-staging-directory");
+    let original = b"existing output must survive\n";
+    fs::write(&destination, original).unwrap();
+    let too_deep = "/".repeat(127);
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--encode", "--stream", "--array-length", "auto"],
+            "records",
+        ),
+        (
+            &["--encode", "--stream", "--array-length", "auto"],
+            "#/records",
+        ),
+        (&["--decode", "--jsonl"], "/records~2"),
+        (&["--decode", "--jsonl"], "/records~"),
+        (&["--decode", "--jsonl"], &too_deep),
+        (&["--encode"], "/records"),
+        (&["--decode"], "/records"),
+        (&["--decode", "--stream"], "/records"),
+        (
+            &["--encode", "--jsonl", "--array-length", "auto"],
+            "/records",
+        ),
+    ];
+    for &(flags, pointer) in cases {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_toon"));
+        command
+            .args(flags)
+            .args(["--array-path", pointer, "--stats"])
+            .arg("-o")
+            .arg(&destination)
+            .env("TMPDIR", &missing_staging);
+        let output = run_without_closing_stdin(command);
+        assert!(!output.status.success(), "{flags:?}, {pointer:?}");
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("--array-path") || stderr.to_ascii_lowercase().contains("array path"),
+            "wrong configuration diagnostic: {stderr}"
+        );
+        assert!(!stderr.contains("Failed to read"), "{stderr}");
+        assert!(
+            !stderr.contains("Failed to create TOON staging"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Token estimates:"), "{stderr}");
+        assert_eq!(fs::read(&destination).unwrap(), original);
+        assert!(!missing_staging.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

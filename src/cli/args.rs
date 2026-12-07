@@ -20,6 +20,8 @@ use std::path::PathBuf;
     toon data.jsonl --encode --jsonl --array-length 1000  # Encode JSON Lines into a TOON array
     toon data.jsonl --encode --jsonl --array-length auto  # Count records with bounded-memory staging
     toon data.json --stream --array-length 1000 --fields '[\"id\",\"name\"]'  # Stream a table
+    toon response.json --stream --array-length auto --array-path /data/records  # Select nested records
+    toon response.toon --jsonl --array-path /data/records  # Extract a named array as JSON Lines
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
     /// Input file path (omit or use "-" to read from stdin)
@@ -60,6 +62,21 @@ pub struct Args {
         conflicts_with = "decode"
     )]
     pub array_length: Option<ArrayLength>,
+
+    /// JSON Pointer to a record array inside a JSON or TOON document
+    #[arg(
+        long,
+        value_name = "POINTER",
+        requires = "streaming_input",
+        long_help = "Select an array using a plain JSON Pointer, for example /data/records or \
+         /pages/0/records. Use ~0 for a literal tilde and ~1 for a slash in a key; an empty \
+         pointer selects the root. Supported for --stream encoding with --array-length N or \
+         auto, and for --jsonl decoding. Not supported for JSON Lines input. Selection uses \
+         literal source keys before TOON path expansion. Duplicate members on the selected \
+         path are errors. The entire surrounding document is checked before successful EOF; \
+         late errors may follow records already written to stdout."
+    )]
+    pub array_path: Option<String>,
 
     /// JSON array of column names for streaming object records as a TOON table
     #[arg(
@@ -250,6 +267,7 @@ mod tests {
             decode: false,
             stream: false,
             array_length: None,
+            array_path: None,
             fields: None,
             jsonl: false,
             delimiter: ',',
@@ -273,6 +291,7 @@ mod tests {
             decode: false,
             stream: false,
             array_length: None,
+            array_path: None,
             fields: None,
             jsonl: false,
             delimiter: ',',

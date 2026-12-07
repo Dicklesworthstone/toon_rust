@@ -43,6 +43,18 @@ pub fn run() -> Result<()> {
             "--json-indent requires decoding: use --decode or a .toon input file",
         ));
     }
+    if let Some(path) = args.array_path.as_deref() {
+        crate::shared::array_path::ArrayPath::parse(path)?;
+        let supported = match mode {
+            Mode::Encode => args.stream && args.array_length.is_some(),
+            Mode::Decode => args.jsonl,
+        };
+        if !supported {
+            return Err(ToonError::message(
+                "--array-path requires --stream encoding with --array-length, or --jsonl decoding",
+            ));
+        }
+    }
 
     match mode {
         Mode::Encode => run_encode(&args),
@@ -124,6 +136,16 @@ fn run_streaming_encode(args: &Args, length: ArrayLength, options: EncodeOptions
                 if args.jsonl {
                     encode_item_source(
                         crate::json_lines_from_reader(reader),
+                        length,
+                        fields.as_deref(),
+                        options,
+                        read_error,
+                        writer,
+                        write_error,
+                    )
+                } else if let Some(path) = args.array_path.as_deref() {
+                    encode_item_source(
+                        crate::json_array_items_at_path_from_reader(reader, path)?,
                         length,
                         fields.as_deref(),
                         options,
@@ -371,18 +393,27 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
             let stdout = args.output_file().is_none();
             let decode = |reader: &mut dyn BufRead, writer: &mut dyn Write| {
                 if args.jsonl {
-                    for item in crate::decode_array_items_from_reader(reader, Some(options)) {
-                        let item = item.map_err(|error| match error {
-                            ToonError::Io { source, .. } => read_error(source),
-                            error => error,
-                        })?;
-                        json_stringify::write_json(&item, 0, writer).map_err(write_error)?;
-                        writer.write_all(b"\n").map_err(write_error)?;
-                        if stdout {
-                            writer.flush().map_err(write_error)?;
-                        }
+                    if let Some(path) = args.array_path.as_deref() {
+                        write_jsonl_items(
+                            crate::decode_array_items_at_path_from_reader(
+                                reader,
+                                path,
+                                Some(options),
+                            )?,
+                            read_error,
+                            writer,
+                            &write_error,
+                            stdout,
+                        )
+                    } else {
+                        write_jsonl_items(
+                            crate::decode_array_items_from_reader(reader, Some(options)),
+                            read_error,
+                            writer,
+                            &write_error,
+                            stdout,
+                        )
                     }
-                    Ok(())
                 } else {
                     stream_decode_reader(
                         reader,
@@ -428,6 +459,27 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
     }
     if args.stats {
         report_stats(output_count.estimate(), input_count.estimate());
+    }
+    Ok(())
+}
+
+fn write_jsonl_items(
+    items: impl Iterator<Item = Result<crate::JsonValue>>,
+    read_error: &dyn Fn(io::Error) -> ToonError,
+    writer: &mut dyn Write,
+    write_error: &dyn Fn(io::Error) -> ToonError,
+    stdout: bool,
+) -> Result<()> {
+    for item in items {
+        let item = item.map_err(|error| match error {
+            ToonError::Io { source, .. } => read_error(source),
+            error => error,
+        })?;
+        json_stringify::write_json(&item, 0, writer).map_err(write_error)?;
+        writer.write_all(b"\n").map_err(write_error)?;
+        if stdout {
+            writer.flush().map_err(write_error)?;
+        }
     }
     Ok(())
 }

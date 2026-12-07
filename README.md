@@ -374,6 +374,8 @@ Common flags:
 - `--stream`: decode directly to JSON, or encode a JSON root array with `--array-length`
 - `--array-length <N|auto>`: known root-array count, or count records using temporary storage,
   for `--stream` or `--encode --jsonl` encoding
+- `--array-path <pointer>`: select a nested record array, such as `/data/records`, for
+  streamed JSON encoding or TOON-to-JSONL decoding
 - `--fields <json>`: explicit column names for tabular streaming, such as `'["id","name"]'`;
   requires `--array-length` and object records with exactly those primitive fields
 - `--jsonl`: decode a root TOON array into compact JSON Lines, or read JSON Lines with
@@ -421,6 +423,13 @@ toon records.json --stream --array-length 100000 --fields '["id","name"]' -o tab
 
 # Encode a filtered stream whose final record count is unknown
 cat filtered.jsonl | toon --encode --jsonl --array-length auto --fields '["id","name"]'
+
+# Select records from a JSON response envelope and encode a compact table
+toon response.json --stream --array-length auto --array-path /data/records \
+  --fields '["id","name"]' -o records.toon
+
+# Extract a named TOON array as JSON Lines
+toon response.toon --jsonl --array-path /data/records --expand-paths safe
 ```
 
 When decoding, `--stream` retains the current input line, its pending events, and open-container state.
@@ -451,6 +460,31 @@ begins only after the complete input has succeeded, so malformed JSON or a schem
 leaves stdout empty. An output-device failure during publication can still leave partial
 stdout. Explicit numeric counts retain immediate output and do not need the extra staging
 file. Statistics count the original input once and the published TOON output once.
+
+`--array-path` selects one array inside a surrounding document without materializing the
+wrapper or unrelated subtrees. It uses the plain [JSON Pointer syntax](https://www.rfc-editor.org/rfc/rfc6901):
+`/data/records` follows object members, `/pages/0/records` traverses an array index,
+`~0` represents a literal tilde, and `~1` represents a slash within a key. An empty pointer
+selects the root; `/` selects an empty object key. Array indices use canonical unsigned
+decimal spelling, while numeric-looking object keys remain literal. URI fragments and
+percent decoding are not supported.
+
+Selection works with JSON `--stream --array-length N|auto`, including `--fields`, and with
+TOON `--jsonl` decoding. It does not apply separately to each JSON Lines input record.
+The target must exist and be an array. A repeated object member on the selected path is
+an ambiguity error, even if its first occurrence has already produced records. Unrelated
+members are skipped, but their syntax, Unicode, nesting and applicable TOON count rules,
+plus the complete document suffix, are still validated. Drain library iterators to check
+that suffix. A late error can follow records already written with a numeric count or to
+JSONL stdout; automatic counting and regular-file output retain their publication guarantees.
+Statistics count the complete raw source document and the selected published output once.
+
+For TOON, the pointer follows literal source keys before path expansion. `/a.b` selects a
+key named `a.b`; `/a/b` follows two nested objects. `--expand-paths safe` still resolves
+dotted keys inside each selected record, and the original surrounding containers count
+toward the nesting limit. Skipped branches are not materialized for duplicate-object merges
+or path expansion, so selecting a raw path does not apply whole-document merge or expansion
+semantics to its ancestors.
 
 With `--fields '["id","name"]'`, either streamed JSON arrays or `--encode --jsonl` sources
 produce a compact table. Columns follow the supplied order, even if a record's keys arrive in
@@ -588,6 +622,16 @@ expansion as `try_decode_from_reader`. The decoder releases each element to the
 caller before building the next. The current input line and the largest individual
 element still need to fit in memory. Drain the iterator to detect a late error,
 including a row-count mismatch or unexpected content after the array.
+
+To select a nested TOON array, use
+`decode_array_items_at_path_from_reader(reader, "/data/records", options)?` or
+`decode_array_items_at_path_from_lines(lines, "/data/records", options)?`. These checked
+constructors validate pointer syntax without reading the source. The iterators reuse the
+normal item materializer, follow literal source keys, and apply optional safe expansion
+inside selected items with the original ancestor depth. Unselected events are discarded;
+the complete surrounding source is still parsed before successful iterator exhaustion.
+Missing paths, non-array targets and duplicate referenced members are errors. Construction
+failure, source error, first EOF and cancellation release owned source state.
 
 For fallible UTF-8 line iterators, use
 `toon::decode::decode_array_items_from_lines(lines, options)`. It resolves each element
@@ -810,6 +854,30 @@ For a large JSON root array, `json_array_items_from_reader(reader)` yields one
 semantics of ordinary JSON input, accepts one leading BOM, and stops when dropped. Drain
 the iterator to validate the array's closing bracket and the complete document. Its memory
 depends on the largest element's JSON text and value rather than the whole array.
+
+`json_array_items_at_path_from_reader(reader, "/data/records")?` supplies the same record
+pipeline for a nested JSON array. It validates skipped JSON grammar, UTF-8, string escapes,
+numeric syntax and nesting without retaining skipped values. Selected records retain the
+ordinary parser's number normalization and duplicate-key behavior; duplicates along the
+selection path are rejected as ambiguous. The constructor is checked and lazy, and the
+iterator preserves source I/O errors and validates the full document suffix when drained.
+It composes with numeric-count, automatic-count and explicit-schema writers:
+
+```rust
+use std::io::Cursor;
+use toon::{json_array_items_at_path_from_reader, write_toon_from_object_rows_auto};
+
+let input = br#"{"metadata":{"page":1},"data":{"records":[{"id":7},{"id":9}]}}"#;
+let records = json_array_items_at_path_from_reader(input.as_slice(), "/data/records")?;
+let mut staging = Cursor::new(Vec::new()); // Use a seekable file for a large source.
+let mut output = Vec::new();
+let count = write_toon_from_object_rows_auto(
+    &["id"], records, None, &mut staging, &mut output,
+)?;
+assert_eq!(count, 2);
+assert_eq!(output, b"[2]{id}:\n  7\n  9");
+# Ok::<(), toon::error::ToonError>(())
+```
 
 If the count is known, `write_toon_from_json_array(length, reader, options, writer)` connects
 that source directly to the counted-item encoder. The root uses expanded-list layout, while

@@ -5,6 +5,7 @@ use crate::decode::reader::FirstEofReader;
 use crate::encode::EncodeLines;
 use crate::error::{Result, ToonError};
 use crate::options::EncodeOptions;
+use crate::shared::array_path::ArrayPath;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::iter::FusedIterator;
 
@@ -410,6 +411,60 @@ pub fn json_array_items_from_reader(
     .fuse()
 }
 
+/// Read an array selected by an RFC 6901 JSON Pointer one record at a time.
+///
+/// An empty path selects the root array. Object names are matched literally after JSON
+/// unescaping; array positions use canonical decimal indices. Construction validates the
+/// pointer without reading input. A single initial UTF-8 BOM is accepted.
+///
+/// Skipped values are validated without retaining their contents. Only the current record's
+/// JSON text and parsed value, one matched ancestor's current key, the pointer, and bounded
+/// container state are retained. Records use the same numeric normalization and duplicate
+/// handling as the root-array reader. Physical enclosing containers count towards the
+/// 127-container input nesting limit.
+///
+/// Repeated members matching any segment of the selected path are ambiguous and rejected,
+/// including repeats after the selected array has ended. Drain the iterator to validate
+/// the enclosing document and trailing input. Earlier returned records cannot be retracted
+/// after a late error. The first EOF or any error releases the source and fuses iteration.
+///
+/// # Errors
+///
+/// Returns invalid pointer errors immediately. Iteration reports malformed JSON, missing
+/// paths, non-array targets, repeated matching members, excessive nesting, and original
+/// reader errors. Dropping the iterator stops further input consumption.
+pub fn json_array_items_at_path_from_reader<R: BufRead>(
+    reader: R,
+    path: &str,
+) -> Result<impl FusedIterator<Item = Result<JsonValue>> + use<R>> {
+    let path = ArrayPath::parse(path)?;
+    let mut state = Some(JsonArrayPathReader {
+        input: JsonArrayReader {
+            reader: FirstEofReader::new(reader),
+            text: Vec::new(),
+            started: false,
+            after_item: false,
+            index: 0,
+        },
+        path,
+        frames: Vec::new(),
+        started: false,
+        found: false,
+    });
+    Ok(std::iter::from_fn(move || {
+        let mut current = state.take()?;
+        match current.next_item() {
+            Ok(Some(item)) => {
+                state = Some(current);
+                Some(Ok(item))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    })
+    .fuse())
+}
+
 /// Stream a JSON root array of a known length into expanded-list TOON output.
 ///
 /// This composes [`json_array_items_from_reader`] with
@@ -719,7 +774,7 @@ impl<R: BufRead> JsonArrayReader<R> {
         }
     }
 
-    fn start(&mut self) -> Result<()> {
+    fn skip_bom(&mut self) -> Result<()> {
         if self.peek()? == Some(0xef) {
             for expected in [0xef, 0xbb, 0xbf] {
                 if self.peek()? != Some(expected) {
@@ -728,6 +783,11 @@ impl<R: BufRead> JsonArrayReader<R> {
                 self.reader.consume(1);
             }
         }
+        Ok(())
+    }
+
+    fn start(&mut self) -> Result<()> {
+        self.skip_bom()?;
         if self.non_whitespace()? != Some(b'[') {
             return Err(self.syntax("expected a root JSON array"));
         }
@@ -768,18 +828,23 @@ impl<R: BufRead> JsonArrayReader<R> {
         ) {
             return Err(self.syntax("expected a JSON array element"));
         }
-        self.read_item(first)?;
+        self.parse_item(first, 1).map(Some)
+    }
+
+    fn parse_item(&mut self, first: u8, ancestors: usize) -> Result<JsonValue> {
+        self.read_item(first, ancestors)?;
         let text = std::str::from_utf8(&self.text).map_err(|error| self.syntax(error))?;
         let value = parse_json_str(text).map_err(|error| self.syntax(error))?;
         self.after_item = true;
         self.index += 1;
-        Ok(Some(JsonValue::from(value)))
+        Ok(JsonValue::from(value))
     }
 
-    fn read_item(&mut self, first: u8) -> Result<()> {
+    fn read_item(&mut self, first: u8, ancestors: usize) -> Result<()> {
         self.text.clear();
         let mut frame = JsonItemFrame {
             primitive: !matches!(first, b'"' | b'[' | b'{'),
+            ancestors,
             ends: Vec::new(),
             in_string: false,
             escaped: false,
@@ -812,6 +877,7 @@ impl<R: BufRead> JsonArrayReader<R> {
 /// UTF-8, number rounding and duplicate-key semantics. Scan borrowed chunks before copying.
 struct JsonItemFrame {
     primitive: bool,
+    ancestors: usize,
     ends: Vec<u8>,
     in_string: bool,
     escaped: bool,
@@ -839,10 +905,14 @@ impl JsonItemFrame {
                 match byte {
                     b'"' => self.in_string = true,
                     b'[' | b'{' => {
-                        if self.ends.len() + 1 >= crate::decode::decoders::MAX_NESTING_DEPTH {
-                            return Err(
-                                "nesting depth exceeds 127 levels including the root array",
-                            );
+                        if self.ends.len() + self.ancestors
+                            >= crate::decode::decoders::MAX_NESTING_DEPTH
+                        {
+                            return Err(if self.ancestors == 1 {
+                                "nesting depth exceeds 127 levels including the root array"
+                            } else {
+                                "nesting depth exceeds 127 levels including enclosing containers"
+                            });
                         }
                         self.ends.push(if byte == b'[' { b']' } else { b'}' });
                     }
@@ -859,6 +929,374 @@ impl JsonItemFrame {
             }
         }
         Ok((bytes.len(), false))
+    }
+}
+
+/// The selected array uses the existing record framer. These frames retain only grammar
+/// and pointer progress for the envelope and unrelated subtrees, never their values.
+enum JsonPathFrame {
+    Object {
+        prefix: Option<usize>,
+        first: bool,
+        matched: bool,
+    },
+    Array {
+        prefix: Option<usize>,
+        wanted: Option<usize>,
+        index: usize,
+        selected: bool,
+    },
+}
+
+struct JsonArrayPathReader<R> {
+    input: JsonArrayReader<R>,
+    path: ArrayPath,
+    frames: Vec<JsonPathFrame>,
+    started: bool,
+    found: bool,
+}
+
+impl<R: BufRead> JsonArrayPathReader<R> {
+    fn syntax(&self, message: impl std::fmt::Display) -> ToonError {
+        ToonError::json(format!(
+            "Failed to select JSON array at path {:?}: {message}",
+            self.path.as_str()
+        ))
+    }
+
+    fn next_item(&mut self) -> Result<Option<JsonValue>> {
+        if !self.started {
+            self.input.skip_bom()?;
+            self.started = true;
+            self.start_value(Some(0))?;
+        }
+        loop {
+            match self.frames.pop() {
+                Some(JsonPathFrame::Object {
+                    prefix,
+                    first,
+                    matched,
+                }) => self.object_entry(prefix, first, matched)?,
+                Some(JsonPathFrame::Array {
+                    prefix,
+                    wanted,
+                    index,
+                    selected,
+                }) => {
+                    if let Some(item) = self.array_entry(prefix, wanted, index, selected)? {
+                        return Ok(Some(item));
+                    }
+                }
+                None => {
+                    if self.input.non_whitespace()?.is_some() {
+                        return Err(self.syntax("trailing content after the JSON document"));
+                    }
+                    if !self.found {
+                        return Err(self.syntax("array path was not found"));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// Consume a container separator or end; leave the next key/value unconsumed.
+    fn has_entry(&mut self, first: bool, end: u8) -> Result<bool> {
+        let next = self.input.non_whitespace()?;
+        if next == Some(end) {
+            self.input.reader.consume(1);
+            return Ok(false);
+        }
+        if !first {
+            if next != Some(b',') {
+                return Err(self.syntax("expected ',' or the closing container delimiter"));
+            }
+            self.input.reader.consume(1);
+        }
+        if self.input.non_whitespace()?.is_none() {
+            return Err(self.syntax("unexpected end of input inside a container"));
+        }
+        Ok(true)
+    }
+
+    fn object_entry(&mut self, prefix: Option<usize>, first: bool, matched: bool) -> Result<()> {
+        if !self.has_entry(first, b'}')? {
+            return Ok(());
+        }
+        let key = self.read_string(prefix.is_some())?;
+        let matching = prefix.is_some_and(|depth| self.path.token(depth) == Some(key.as_str()));
+        if matching && matched {
+            return Err(self.syntax(format_args!("repeated matching object member {key:?}")));
+        }
+        if self.input.non_whitespace()? != Some(b':') {
+            return Err(self.syntax("expected ':' after an object member name"));
+        }
+        self.input.reader.consume(1);
+        self.frames.push(JsonPathFrame::Object {
+            prefix,
+            first: false,
+            matched: matched || matching,
+        });
+        self.start_value(prefix.filter(|_| matching).map(|depth| depth + 1))
+    }
+
+    fn array_entry(
+        &mut self,
+        prefix: Option<usize>,
+        wanted: Option<usize>,
+        index: usize,
+        selected: bool,
+    ) -> Result<Option<JsonValue>> {
+        if !self.has_entry(index == 0, b']')? {
+            return Ok(None);
+        }
+        let next_index = index
+            .checked_add(1)
+            .ok_or_else(|| self.syntax("array element index is too large"))?;
+        self.frames.push(JsonPathFrame::Array {
+            prefix,
+            wanted,
+            index: next_index,
+            selected,
+        });
+        if selected {
+            let first = self
+                .input
+                .non_whitespace()?
+                .ok_or_else(|| self.syntax("unexpected end of input inside the selected array"))?;
+            if !matches!(
+                first,
+                b'"' | b'[' | b'{' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+            ) {
+                return Err(self.syntax("expected a JSON array element"));
+            }
+            return self.input.parse_item(first, self.frames.len()).map(Some);
+        }
+        self.start_value(
+            prefix
+                .filter(|_| wanted == Some(index))
+                .map(|depth| depth + 1),
+        )?;
+        Ok(None)
+    }
+
+    fn start_value(&mut self, prefix: Option<usize>) -> Result<()> {
+        let first = self
+            .input
+            .non_whitespace()?
+            .ok_or_else(|| self.syntax("expected a JSON value"))?;
+        let selected = prefix == Some(self.path.len());
+        if selected && first != b'[' {
+            return Err(self.syntax("expected an array at the selected path"));
+        }
+        if matches!(first, b'[' | b'{')
+            && self.frames.len() >= crate::decode::decoders::MAX_NESTING_DEPTH
+        {
+            return Err(self.syntax("nesting depth exceeds 127 levels"));
+        }
+        match first {
+            b'{' => {
+                self.input.reader.consume(1);
+                self.frames.push(JsonPathFrame::Object {
+                    prefix,
+                    first: true,
+                    matched: false,
+                });
+            }
+            b'[' => {
+                let wanted = if selected {
+                    self.found = true;
+                    None
+                } else {
+                    prefix
+                        .map(|depth| self.path.array_index(depth))
+                        .transpose()?
+                };
+                self.input.reader.consume(1);
+                self.frames.push(JsonPathFrame::Array {
+                    prefix,
+                    wanted,
+                    index: 0,
+                    selected,
+                });
+            }
+            b'"' => {
+                self.read_string(false)?;
+            }
+            b't' => self.literal(b"true")?,
+            b'f' => self.literal(b"false")?,
+            b'n' => self.literal(b"null")?,
+            b'-' | b'0'..=b'9' => self.skip_number()?,
+            _ => return Err(self.syntax("expected a JSON value")),
+        }
+        Ok(())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let byte = self
+            .input
+            .peek()?
+            .ok_or_else(|| self.syntax("unexpected end of input"))?;
+        self.input.reader.consume(1);
+        Ok(byte)
+    }
+
+    fn literal(&mut self, expected: &[u8]) -> Result<()> {
+        for &byte in expected {
+            if self.byte()? != byte {
+                return Err(self.syntax("invalid JSON literal"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate arbitrarily long ignored numbers without retaining their spelling.
+    fn skip_number(&mut self) -> Result<()> {
+        let mut state = NumberState::Start;
+        loop {
+            let available = match self.input.reader.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(json_array_read_error(error)),
+            };
+            if available.is_empty() {
+                return if state.complete() {
+                    Ok(())
+                } else {
+                    Err(self.syntax("incomplete JSON number"))
+                };
+            }
+            let mut consumed = 0;
+            for &byte in available {
+                let Some(next) = state.advance(byte) else {
+                    break;
+                };
+                state = next;
+                consumed += 1;
+            }
+            let delimiter = available.get(consumed).copied();
+            self.input.reader.consume(consumed);
+            if let Some(byte) = delimiter {
+                return if state.complete()
+                    && (json_whitespace(byte) || matches!(byte, b',' | b']' | b'}'))
+                {
+                    Ok(())
+                } else {
+                    Err(self.syntax("invalid JSON number"))
+                };
+            }
+        }
+    }
+
+    /// Ordinary ASCII runs stay borrowed. Discarded strings never allocate, while matched
+    /// ancestor keys retain only the one decoded key needed for pointer comparison.
+    fn read_string(&mut self, retain: bool) -> Result<String> {
+        if self.byte()? != b'"' {
+            return Err(self.syntax("expected a quoted object member name"));
+        }
+        let mut output = Vec::new();
+        loop {
+            let byte = loop {
+                let available = match self.input.reader.fill_buf() {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(json_array_read_error(error)),
+                };
+                if available.is_empty() {
+                    return Err(self.syntax("unterminated JSON string"));
+                }
+                let count = available
+                    .iter()
+                    .take_while(|&&byte| {
+                        (0x20..0x80).contains(&byte) && !matches!(byte, b'"' | b'\\')
+                    })
+                    .count();
+                if retain {
+                    output.extend_from_slice(&available[..count]);
+                }
+                let special = available.get(count).copied();
+                self.input
+                    .reader
+                    .consume(count + usize::from(special.is_some()));
+                if let Some(byte) = special {
+                    break byte;
+                }
+            };
+            let scalar = match byte {
+                b'"' => {
+                    return String::from_utf8(output).map_err(|error| self.syntax(error));
+                }
+                b'\\' => self.escaped_scalar()?,
+                0..=0x1f => return Err(self.syntax("unescaped control byte in JSON string")),
+                _ => self.utf8_scalar(byte)?,
+            };
+            if retain {
+                let mut bytes = [0; 4];
+                output.extend_from_slice(scalar.encode_utf8(&mut bytes).as_bytes());
+            }
+        }
+    }
+
+    fn utf8_scalar(&mut self, first: u8) -> Result<char> {
+        let length = match first {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return Err(self.syntax("invalid UTF-8 in JSON string")),
+        };
+        let mut bytes = [first, 0, 0, 0];
+        for byte in &mut bytes[1..length] {
+            *byte = self.byte()?;
+        }
+        let text = std::str::from_utf8(&bytes[..length]).map_err(|error| self.syntax(error))?;
+        text.chars()
+            .next()
+            .ok_or_else(|| self.syntax("invalid UTF-8 in JSON string"))
+    }
+
+    fn escaped_scalar(&mut self) -> Result<char> {
+        match self.byte()? {
+            b'"' => Ok('"'),
+            b'\\' => Ok('\\'),
+            b'/' => Ok('/'),
+            b'b' => Ok('\u{8}'),
+            b'f' => Ok('\u{c}'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => {
+                let first = self.hex_quad()?;
+                let scalar = if (0xd800..=0xdbff).contains(&first) {
+                    if self.byte()? != b'\\' || self.byte()? != b'u' {
+                        return Err(self.syntax("missing low surrogate after a high surrogate"));
+                    }
+                    let second = self.hex_quad()?;
+                    if !(0xdc00..=0xdfff).contains(&second) {
+                        return Err(self.syntax("invalid low surrogate in JSON string"));
+                    }
+                    0x1_0000 + ((u32::from(first) - 0xd800) << 10) + u32::from(second) - 0xdc00
+                } else {
+                    u32::from(first)
+                };
+                char::from_u32(scalar)
+                    .ok_or_else(|| self.syntax("unpaired low surrogate in JSON string"))
+            }
+            _ => Err(self.syntax("invalid escape in JSON string")),
+        }
+    }
+
+    fn hex_quad(&mut self) -> Result<u16> {
+        let mut result = 0;
+        for _ in 0..4 {
+            let digit = match self.byte()? {
+                byte @ b'0'..=b'9' => byte - b'0',
+                byte @ b'a'..=b'f' => byte - b'a' + 10,
+                byte @ b'A'..=b'F' => byte - b'A' + 10,
+                _ => return Err(self.syntax("invalid hexadecimal escape in JSON string")),
+            };
+            result = (result << 4) | u16::from(digit);
+        }
+        Ok(result)
     }
 }
 
@@ -2158,6 +2596,417 @@ mod array_reader_tests {
             let calls = state.fills.get();
             assert!(items.next().is_none());
             assert_eq!(state.fills.get(), calls);
+        }
+    }
+
+    #[test]
+    fn selected_arrays_preserve_pointer_and_record_semantics_across_chunks() {
+        let cases = [
+            ("[]", "", "[]"),
+            (
+                concat!(
+                    "\u{feff} ",
+                    r#"{"ignored":[1e9999,{"text":"\uD83D\uDE00"}],"data":{"records":["#,
+                    r#"null,true,-0,1e400,0.3333333333333333333333,"#,
+                    r#"{"same":1,"same":{"last":2}}]},"tail":{"ok":false}}"#,
+                ),
+                "/data/records",
+                r#"[null,true,0,null,0.3333333333333333,{"same":{"last":2}}]"#,
+            ),
+            (
+                r#"{"a/b":{"m~n":[{"id":1},[true,null]]}}"#,
+                "/a~1b/m~0n",
+                r#"[{"id":1},[true,null]]"#,
+            ),
+            (r#"{"":{"01":{"-":[3]}}}"#, "//01/-", "[3]"),
+            (
+                r#"[{"ignored":[1]},{"records":[2,3]},{"other":4}]"#,
+                "/1/records",
+                "[2,3]",
+            ),
+            (
+                r#"{"\u96ea\uD83D\uDE00":{"a\u002fb":["☃","\\","\""]}}"#,
+                "/雪😀/a~1b",
+                r#"["☃","\\","\""]"#,
+            ),
+            (
+                r#"{"ignored":1,"ignored":2,"records":[],"ignored":3}"#,
+                "/records",
+                "[]",
+            ),
+        ];
+        for (input, path, expected) in cases {
+            let JsonValue::Array(expected) = JsonValue::from(parse_json_str(expected).unwrap())
+            else {
+                unreachable!();
+            };
+            for chunk in [1, 2, 3, 7, 64] {
+                let state = ReadState::default();
+                let mut reader = ObservedReader::new(input.as_bytes(), &state, chunk);
+                reader.interrupts = true;
+                let actual = json_array_items_at_path_from_reader(reader, path)
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(actual, expected, "path {path:?}, chunk {chunk}");
+                assert!(state.ended.get());
+                assert!(state.dropped.get());
+                assert_eq!(state.consumed.get(), input.len());
+            }
+        }
+    }
+
+    #[test]
+    fn selected_arrays_validate_skipped_json_before_and_after_records() {
+        for invalid in [
+            b"truefalse".as_slice(),
+            b"false0",
+            b"nulltrue",
+            br#""a""b""#,
+            b"1true",
+            b"01",
+            b"-01",
+            b"+1",
+            b"1e",
+            b"1e+",
+            b"0.",
+            b"-.1",
+            b"NaN",
+            b"[true,]",
+            b"[1 2]",
+            b"[,1]",
+            br#"{"a":1,}"#,
+            br#"{"a" 1}"#,
+            br#"{"a":}"#,
+            br#"{"a":1]"#,
+            br#""bad\x""#,
+            br#""\uD800""#,
+            br#""\uDC00""#,
+            br#""\uD800\uD800""#,
+            br#""\uD800\n""#,
+            br#""\u12x4""#,
+            b"\"raw\nnewline\"",
+            b"\"\0\"",
+            b"\"\xff\"",
+            b"\"\xc0\xaf\"",
+            b"\"\xe0\x80\xaf\"",
+            b"\"\xed\xa0\x80\"",
+            b"\"\xf4\x90\x80\x80\"",
+            b"\"\xf0\x9f\"",
+            b"\"\x80\"",
+            b"[\xc2\xa0]",
+        ] {
+            for before in [true, false] {
+                let mut input = if before {
+                    b"{\"skipped\":".to_vec()
+                } else {
+                    b"{\"records\":[1],\"skipped\":".to_vec()
+                };
+                input.extend_from_slice(invalid);
+                input.extend_from_slice(if before { b",\"records\":[1]}" } else { b"}" });
+                for chunk in [1, 7] {
+                    let state = ReadState::default();
+                    let mut items = json_array_items_at_path_from_reader(
+                        ObservedReader::new(&input, &state, chunk),
+                        "/records",
+                    )
+                    .unwrap();
+                    let mut yielded = 0;
+                    loop {
+                        match items.next() {
+                            Some(Ok(_)) => yielded += 1,
+                            Some(Err(_)) => break,
+                            None => panic!("accepted skipped JSON {invalid:?}, before={before}"),
+                        }
+                    }
+                    assert_eq!(yielded, usize::from(!before));
+                    assert!(state.dropped.get());
+                    let calls = state.fills.get();
+                    assert!(items.next().is_none());
+                    assert_eq!(state.fills.get(), calls);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_arrays_reject_missing_ambiguous_and_incomplete_paths() {
+        for (input, path, yielded, message) in [
+            (r#"{"other":[]}"#, "/records", 0, "not found"),
+            (r#"{"records":{}}"#, "/records", 0, "expected an array"),
+            (r#"{"records":null}"#, "/records", 0, "expected an array"),
+            (r#"{"a":1}"#, "/a/records", 0, "not found"),
+            (
+                r#"{"records":[1],"records":[2]}"#,
+                "/records",
+                1,
+                "repeated",
+            ),
+            (
+                r#"{"r\u0065cords":[1],"records":[2]}"#,
+                "/records",
+                1,
+                "repeated",
+            ),
+            (
+                r#"{"a":{"records":[1]},"a":{"other":[]}}"#,
+                "/a/records",
+                1,
+                "repeated",
+            ),
+            (
+                r#"{"a":{"other":[]},"a":{"records":[1]}}"#,
+                "/a/records",
+                0,
+                "repeated",
+            ),
+            (r#"{"records":[],"records":[]}"#, "/records", 0, "repeated"),
+            (r#"{"records":[1]} true"#, "/records", 1, "trailing content"),
+            (r#"{"records":[1]"#, "/records", 1, "closing container"),
+            (r#"{"records":[1,]}"#, "/records", 1, "array element"),
+            (r#"{"records":[1],}"#, "/records", 1, "quoted object"),
+            ("[{}]", "/1/records", 0, "not found"),
+        ] {
+            let state = ReadState::default();
+            let mut items = json_array_items_at_path_from_reader(
+                ObservedReader::new(input.as_bytes(), &state, 1),
+                path,
+            )
+            .unwrap();
+            for _ in 0..yielded {
+                assert!(items.next().unwrap().is_ok());
+            }
+            let error = items.next().unwrap().unwrap_err();
+            assert!(error.to_string().contains(message), "{input}: {error}");
+            assert!(state.dropped.get());
+            assert!(items.next().is_none());
+        }
+        for path in [
+            "/00/records",
+            "/-/records",
+            "/999999999999999999999999/records",
+        ] {
+            assert!(
+                json_array_items_at_path_from_reader(b"[{}]".as_slice(), path)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn selected_arrays_are_lazy_fused_and_own_the_parsed_pointer() {
+        let input = br#"{"data":{"records":[{"id":1},{"id":2}]},"tail":true} "#;
+        let state = ReadState::default();
+        let mut items = {
+            let path = String::from("/data/records");
+            json_array_items_at_path_from_reader(ObservedReader::new(input, &state, 1), &path)
+                .unwrap()
+        };
+        assert_eq!(state.fills.get(), 0);
+        assert!(!state.dropped.get());
+        assert_eq!(
+            items.next().unwrap().unwrap(),
+            JsonValue::from(serde_json::json!({"id":1}))
+        );
+        assert_eq!(
+            state.consumed.get(),
+            br#"{"data":{"records":[{"id":1}"#.len()
+        );
+        assert_eq!(
+            items.next().unwrap().unwrap(),
+            JsonValue::from(serde_json::json!({"id":2}))
+        );
+        assert!(!state.ended.get());
+        assert!(items.next().is_none());
+        assert!(state.ended.get());
+        assert!(state.dropped.get());
+        let calls = state.fills.get();
+        for _ in 0..3 {
+            assert!(items.next().is_none());
+        }
+        assert_eq!(state.fills.get(), calls);
+
+        let state = ReadState::default();
+        let mut items = json_array_items_at_path_from_reader(
+            ObservedReader::new(input, &state, 1),
+            "/data/records",
+        )
+        .unwrap();
+        assert!(items.next().unwrap().is_ok());
+        let consumed = state.consumed.get();
+        drop(items);
+        assert!(state.dropped.get());
+        assert_eq!(state.consumed.get(), consumed);
+
+        for path in ["records", "/bad~2", "/bad~"] {
+            let state = ReadState::default();
+            assert!(
+                json_array_items_at_path_from_reader(ObservedReader::new(input, &state, 1), path,)
+                    .is_err()
+            );
+            assert_eq!(state.fills.get(), 0);
+            assert!(state.dropped.get());
+        }
+    }
+
+    #[test]
+    fn selected_arrays_preserve_original_io_failures_at_every_phase() {
+        let input = concat!(
+            "\u{feff}",
+            r#"{"skip":["☃","\uD83D\uDE00",-1e400],"data":{"records":[{"id":1},true]},"tail":"é"} "#,
+        );
+        for fail_after in 0..=input.len() {
+            let state = ReadState::default();
+            let mut reader = ObservedReader::new(input.as_bytes(), &state, 3);
+            reader.fail_after = Some(fail_after);
+            let mut items = json_array_items_at_path_from_reader(reader, "/data/records").unwrap();
+            let error = loop {
+                match items.next() {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => break error,
+                    None => panic!("lost source error at byte {fail_after}"),
+                }
+            };
+            let ToonError::Io {
+                operation, source, ..
+            } = error
+            else {
+                panic!("source error replaced at byte {fail_after}: {error}");
+            };
+            assert_eq!(operation, "Failed to read JSON input");
+            assert_eq!(
+                source.get_ref().unwrap().downcast_ref::<IoFailure>(),
+                Some(&IoFailure::Input)
+            );
+            assert!(state.dropped.get());
+            let calls = state.fills.get();
+            assert!(items.next().is_none());
+            assert_eq!(state.fills.get(), calls);
+        }
+    }
+
+    #[test]
+    fn selected_arrays_count_selected_and_skipped_physical_ancestors() {
+        for depth in [124, 125] {
+            let input = format!(
+                "{{\"data\":{{\"records\":[{}0{}]}}}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            let result = json_array_items_at_path_from_reader(input.as_bytes(), "/data/records")
+                .unwrap()
+                .collect::<Result<Vec<_>>>();
+            assert_eq!(result.is_ok(), depth == 124);
+            if let Err(error) = result {
+                assert!(error.to_string().contains("nesting depth"));
+            }
+        }
+        for before in [true, false] {
+            for depth in [126, 127] {
+                let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                let input = if before {
+                    format!("{{\"skip\":{nested},\"records\":[1]}}")
+                } else {
+                    format!("{{\"records\":[1],\"skip\":{nested}}}")
+                };
+                let result = json_array_items_at_path_from_reader(input.as_bytes(), "/records")
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>();
+                assert_eq!(result.is_ok(), depth == 126);
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("nesting depth"));
+                }
+            }
+        }
+        let path = "/a".repeat(126);
+        for item in ["0", "[]"] {
+            let input = format!("{}[{item}]{}", r#"{"a":"#.repeat(126), "}".repeat(126));
+            let result = json_array_items_at_path_from_reader(input.as_bytes(), &path)
+                .unwrap()
+                .collect::<Result<Vec<_>>>();
+            assert_eq!(result.is_ok(), item == "0");
+        }
+    }
+
+    #[test]
+    fn selected_arrays_skip_large_values_and_yield_before_the_document_tail() {
+        struct Tail<'a> {
+            ready: &'a Cell<bool>,
+            bytes: &'a [u8],
+        }
+
+        impl Read for Tail<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                assert!(self.ready.get(), "read the tail before yielding the record");
+                self.bytes.read(output)
+            }
+        }
+
+        let ready = Cell::new(false);
+        let source = b"{\"text\":\""
+            .as_slice()
+            .chain(io::repeat(b'x').take(1_000_000))
+            .chain(b"\",\"number\":1".as_slice())
+            .chain(io::repeat(b'0').take(1_000_000))
+            .chain(b",\"records\":[{\"id\":1}".as_slice())
+            .chain(Tail {
+                ready: &ready,
+                bytes: b"],\"tail\":true}",
+            });
+        let mut items =
+            json_array_items_at_path_from_reader(BufReader::with_capacity(31, source), "/records")
+                .unwrap();
+        assert_eq!(
+            items.next().unwrap().unwrap(),
+            JsonValue::from(serde_json::json!({"id":1}))
+        );
+        ready.set(true);
+        assert!(items.next().is_none());
+    }
+
+    #[test]
+    fn selected_arrays_compose_with_table_auto_count_and_atomic_publication() {
+        let input = br#"{"ignored":1e9999,"records":[{"label":"Ada","id":0.3333333333333333333333},{"id":-1e400,"label":"Lin"}],"tail":true}"#;
+        let mut staging = std::io::Cursor::new(Vec::new());
+        let mut output = Vec::new();
+        let count = crate::write_toon_from_object_rows_auto(
+            &["id", "label"],
+            json_array_items_at_path_from_reader(input.as_slice(), "/records").unwrap(),
+            Some(EncodeOptions {
+                delimiter: Some('|'),
+                indent: Some(4),
+                ..Default::default()
+            }),
+            &mut staging,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            output,
+            b"[2|]{id|label}:\n    0.3333333333333333|Ada\n    null|Lin"
+        );
+
+        for input in [
+            br#"{"records":[1],"tail":"\uD800"}"#.as_slice(),
+            br#"{"records":[1],"records":[2]}"#,
+            br#"{"records":[1]} false"#,
+        ] {
+            let mut staging = std::io::Cursor::new(Vec::new());
+            let mut output = b"previous".to_vec();
+            assert!(
+                crate::write_toon_from_array_items_auto(
+                    json_array_items_at_path_from_reader(input, "/records").unwrap(),
+                    None,
+                    &mut staging,
+                    &mut output,
+                )
+                .is_err()
+            );
+            assert_eq!(output, b"previous");
         }
     }
 

@@ -2740,3 +2740,401 @@ fn auto_counted_pipe_waits_for_eof_validation_before_publishing() {
         }
     }
 }
+
+#[test]
+fn array_path_encodes_nested_records_with_schema_counts_and_original_statistics() {
+    let input = concat!(
+        "\u{feff}",
+        r#"{"meta":{"overflow":1e400,"ignored":[true,{"text":"é"}]},"groups":[{"items":[99]},{"it\u0065ms":[{"name":"A|da","id":0,"id":1,"n":1e400},{"n":-0,"id":2,"name":"Lin"}]}],"after":{"ok":true}}"#,
+        "\r\n",
+    );
+    let expected = "[2|]{id|name|n}:\n    1|\"A|da\"|null\n    2|Lin|0\n";
+    for count in ["2", "auto"] {
+        let output = toon_with_stats(true)
+            .args([
+                "--encode",
+                "--stream",
+                "--array-length",
+                count,
+                "--array-path",
+                "/groups/1/items",
+                "--fields",
+                r#"["id","name","n"]"#,
+                "--delimiter",
+                "pipe",
+                "--indent",
+                "4",
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected)
+            .get_output()
+            .clone();
+        let estimate = |text: &str| {
+            (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                .max(text.split_whitespace().count())
+                .max(1)
+        };
+        assert!(String::from_utf8(output.stderr).unwrap().contains(&format!(
+            "Token estimates: ~{} (JSON) → ~{} (TOON)",
+            estimate(input.trim_start_matches('\u{feff}')),
+            estimate(expected),
+        )));
+    }
+}
+
+#[test]
+fn array_path_decodes_wrapped_records_with_local_merging_and_expansion() {
+    let input = concat!(
+        "\u{feff}meta: demo\n",
+        "response:\n",
+        "  records[2]:\n",
+        "    - id: 0\n",
+        "      id: 1\n",
+        "      a.b: 1\n",
+        "      \"a.b\": 2\n",
+        "      a.c: 3\n",
+        "      merge:\n",
+        "        x: 1\n",
+        "      merge:\n",
+        "        y: 2\n",
+        "    - [2]: true,null\n",
+        "  skipped[1]{x}:\n",
+        "    3\n",
+        "tail: done\n",
+    );
+    for (expansion, expected) in [
+        (
+            "off",
+            "{\"id\":1,\"a.b\":2,\"a.c\":3,\"merge\":{\"x\":1,\"y\":2}}\n[true,null]\n",
+        ),
+        (
+            "safe",
+            "{\"id\":1,\"a\":{\"b\":1,\"c\":3},\"a.b\":2,\"merge\":{\"x\":1,\"y\":2}}\n[true,null]\n",
+        ),
+    ] {
+        let output = toon_with_stats(true)
+            .args([
+                "--decode",
+                "--jsonl",
+                "--array-path",
+                "/response/records",
+                "--no-strict",
+                "--expand-paths",
+                expansion,
+                "--json-indent",
+                "0",
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected)
+            .get_output()
+            .clone();
+        let estimate = |text: &str| {
+            (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                .max(text.split_whitespace().count())
+                .max(1)
+        };
+        assert!(String::from_utf8(output.stderr).unwrap().contains(&format!(
+            "Token estimates: ~{} (JSON) → ~{} (TOON)",
+            estimate(expected),
+            estimate(input.trim_start_matches('\u{feff}')),
+        )));
+    }
+}
+
+#[test]
+fn array_path_matches_exact_escaped_empty_and_numeric_object_keys() {
+    for (input, pointer, record) in [
+        ("[7]", "", 7),
+        (r#"{"": [7]}"#, "/", 7),
+        (r#"{"a/b":{"~":{"01":{"-":[7]}}}}"#, "/a~1b/~0/01/-", 7),
+        (r#"{"a.b":[7],"a":{"b":[8]}}"#, "/a.b", 7),
+        (r#"{"a.b":[7],"a":{"b":[8]}}"#, "/a/b", 8),
+        (r#"{"~1":[9],"/":[8]}"#, "/~01", 9),
+        (r#"{"%2F":[10],"/":[8]}"#, "/%2F", 10),
+        (r#"{"é":[11],"e\u0301":[12]}"#, "/é", 11),
+    ] {
+        toon()
+            .args([
+                "--encode",
+                "--stream",
+                "--array-length",
+                "auto",
+                "--array-path",
+                pointer,
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(format!("[1]:\n  - {record}\n"));
+        // The ordinary encoder supplies a valid TOON document independently of
+        // either selective reader; the expected selected scalar is explicit.
+        let document = toon::encode(
+            serde_json::from_str::<serde_json::Value>(input).unwrap(),
+            None,
+        );
+        toon()
+            .args(["--decode", "--jsonl", "--array-path", pointer])
+            .write_stdin(document)
+            .assert()
+            .success()
+            .stdout(format!("{record}\n"));
+    }
+    toon()
+        .args([
+            "--encode",
+            "--stream",
+            "--array-length",
+            "auto",
+            "--array-path",
+            "/rows",
+        ])
+        .write_stdin(r#"{"rows":[],"tail":true}"#)
+        .assert()
+        .success()
+        .stdout("[0]:\n");
+    toon()
+        .args(["--decode", "--jsonl", "--array-path", "/rows"])
+        .write_stdin("rows[0]:\ntail: true\n")
+        .assert()
+        .success()
+        .stdout("");
+}
+
+#[test]
+fn array_path_rejects_missing_nonarray_and_noncanonical_index_targets() {
+    let json = r#"[{"items":[1]}]"#;
+    let document = "[1]:\n  - items[1]: 1\n";
+    for pointer in [
+        "/01/items",
+        "/-/items",
+        "/+0/items",
+        "/99/items",
+        "/0/missing",
+        "/0/items/0",
+    ] {
+        toon()
+            .args([
+                "--encode",
+                "--stream",
+                "--array-length",
+                "auto",
+                "--array-path",
+                pointer,
+            ])
+            .write_stdin(json)
+            .assert()
+            .failure()
+            .stdout("");
+        toon()
+            .args(["--decode", "--jsonl", "--array-path", pointer])
+            .write_stdin(document)
+            .assert()
+            .failure()
+            .stdout("");
+    }
+}
+
+fn selected_rows_command(count: Option<&str>, stats: bool) -> Command {
+    let mut command = toon_with_stats(stats);
+    if let Some(count) = count {
+        command.args(["--encode", "--stream", "--array-length", count]);
+    } else {
+        command.args(["--decode", "--jsonl"]);
+    }
+    command.args(["--array-path", "/data/rows"]);
+    command
+}
+
+#[test]
+fn array_path_late_ambiguity_and_skipped_input_errors_keep_files_atomic() {
+    let directory = TempDir::new().unwrap();
+    let input_path = directory.path().join("input.data");
+    let output_path = directory.path().join("output.data");
+    let sentinel = b"previous output must survive\n";
+    for (count, input) in [
+        (Some("1"), r#"{"data":{"rows":[1]},"data":{"rows":[2]}}"#),
+        (Some("auto"), r#"{"data":{"rows":[1],"rows":[2]}}"#),
+        (Some("auto"), r#"{"before":[true,],"data":{"rows":[1]}}"#),
+        (Some("auto"), r#"{"data":{"rows":[1]},"tail":[false,]}"#),
+        (Some("auto"), r#"{"data":{"rows":[1]}} trailing"#),
+        (Some("auto"), r#"{"data":{"rows":[]},"tail":[false,]}"#),
+        (None, "data:\n  rows[1]: 1\ndata:\n  rows[1]: 2\n"),
+        (None, "data:\n  rows[1]: 1\n  rows[1]: 2\n"),
+        (None, "before[2]: 1\ndata:\n  rows[1]: 1\n"),
+        (None, "data:\n  rows[1]: 1\ntail[2]: 1\n"),
+        (None, "data:\n  rows[0]:\ntail[2]: 1\n"),
+    ] {
+        for destination in [&output_path, &input_path] {
+            fs::write(&input_path, input).unwrap();
+            fs::write(&output_path, sentinel).unwrap();
+            selected_rows_command(count, true)
+                .arg(&input_path)
+                .arg("-o")
+                .arg(destination)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Token estimates:").not())
+                .stderr(predicate::str::contains("Encoded").not())
+                .stderr(predicate::str::contains("Decoded").not());
+            assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
+            assert_eq!(fs::read(&output_path).unwrap(), sentinel);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+        if count == Some("auto") {
+            selected_rows_command(count, true)
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Token estimates:").not());
+        }
+    }
+}
+
+#[test]
+fn array_path_same_path_conversions_publish_only_the_selected_records() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("records.data");
+    for (count, input, expected) in [
+        (
+            Some("auto"),
+            r#"{"meta":1,"data":{"rows":[{"name":"Ada","id":1},{"id":2,"name":"Lin"}]},"tail":true}"#,
+            "[2]{id,name}:\n  1,Ada\n  2,Lin\n",
+        ),
+        (
+            None,
+            "meta: 1\ndata:\n  rows[2]{id,name}:\n    1,Ada\n    2,Lin\ntail: true\n",
+            "{\"id\":1,\"name\":\"Ada\"}\n{\"id\":2,\"name\":\"Lin\"}\n",
+        ),
+    ] {
+        fs::write(&path, input).unwrap();
+        let mut command = selected_rows_command(count, true);
+        if count.is_some() {
+            command.args(["--fields", r#"["id","name"]"#]);
+        }
+        command
+            .arg(&path)
+            .arg("-o")
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(predicate::str::contains("Token estimates:"))
+            .stderr(predicate::str::contains(if count.is_some() {
+                "Encoded"
+            } else {
+                "Decoded"
+            }));
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn array_path_output_failures_retain_the_destination_context() {
+    let value = "x".repeat(20_000);
+    let json = format!(
+        "{{\"meta\":true,\"data\":{{\"rows\":[{{\"id\":1,\"text\":\"{value}\"}}]}},\"tail\":false}}"
+    );
+    let document =
+        format!("meta: true\ndata:\n  rows[1]{{id,text}}:\n    1,{value}\ntail: false\n");
+    for count in [Some("1"), Some("auto"), None] {
+        let mut command = selected_rows_command(count, true);
+        if count.is_some() {
+            command.args(["--fields", r#"["id","text"]"#]);
+        }
+        command
+            .args(["-o", "/dev/full"])
+            .write_stdin(if count.is_some() {
+                json.as_str()
+            } else {
+                document.as_str()
+            })
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Failed to write to file"))
+            .stderr(predicate::str::contains("/dev/full"))
+            .stderr(predicate::str::contains("Failed to read").not())
+            .stderr(predicate::str::contains("Token estimates:").not());
+    }
+}
+
+#[test]
+fn array_path_jsonl_emits_records_before_the_wrapper_and_source_end() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut child = ChildGuard(
+        ProcessCommand::new(env!("CARGO_BIN_EXE_toon"))
+            .args([
+                "--decode",
+                "--jsonl",
+                "--array-path",
+                "/data/rows",
+                "--stats",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let output = child.0.stdout.take().unwrap();
+    let (first_record, received) = mpsc::channel();
+    let reading = std::thread::spawn(move || -> std::io::Result<String> {
+        let mut reader = BufReader::new(output);
+        let mut first = String::new();
+        reader.read_line(&mut first)?;
+        first_record.send(first).map_err(std::io::Error::other)?;
+        let mut remaining = String::new();
+        reader.read_to_string(&mut remaining)?;
+        Ok(remaining)
+    });
+    input
+        .write_all(b"meta: demo\ndata:\n  rows[2]{id}:\n    1\n")
+        .unwrap();
+    input.flush().unwrap();
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "{\"id\":1}\n",
+        "the first selected record must be delivered while stdin and its wrappers remain open"
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
+    input.write_all(b"    2\ntail[2]: 1\n").unwrap();
+    drop(input);
+    let status = child.0.wait().unwrap();
+    let remaining = reading.join().unwrap().unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success(),
+        "the unselected trailing array is malformed"
+    );
+    assert_eq!(remaining, "{\"id\":2}\n");
+    assert!(stderr.to_ascii_lowercase().contains("expected"), "{stderr}");
+    assert!(!stderr.contains("Token estimates:"));
+}
