@@ -6,15 +6,15 @@ pub mod primitives;
 pub mod replacer;
 
 pub use encoders::EncodeLines;
-pub use event_input::write_toon_from_events;
+pub use event_input::{EncodeEventLines, try_encode_events_lines, write_toon_from_events};
 
 #[cfg(feature = "async-stream")]
 pub mod async_encode;
 
 #[cfg(feature = "async-stream")]
 pub use async_encode::{
-    AsyncEncodeEventStream, AsyncEncodeObjectRowStream, AsyncEncodeRowStream, AsyncEncodeStream,
-    encode_async, encode_events_async, encode_lines_async,
+    AsyncEncodeEventStream, AsyncEncodeFromEventsStream, AsyncEncodeObjectRowStream,
+    AsyncEncodeRowStream, AsyncEncodeStream, encode_async, encode_events_async, encode_lines_async,
 };
 
 use crate::encode::normalize::{discard_value, try_normalize_json_value};

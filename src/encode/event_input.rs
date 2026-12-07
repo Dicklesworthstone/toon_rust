@@ -1,6 +1,7 @@
 //! Bounded TOON output from fallible structural events.
 
 use std::io::Write;
+use std::iter::FusedIterator;
 
 use crate::JsonStreamEvent;
 use crate::decode::event_builder::EventValidator;
@@ -54,31 +55,178 @@ pub fn write_toon_from_events(
     options: Option<EncodeOptions>,
     writer: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    let options = try_resolve_encode_options(options)?;
-    if options.replacer.is_some() {
-        return Err(ToonError::message(
-            "Replacers are not supported when encoding structural events",
-        ));
-    }
-    if options.key_folding != KeyFoldingMode::Off {
-        return Err(ToonError::message(
-            "Key folding is not supported when encoding structural events",
-        ));
-    }
-
-    let mut validator = EventValidator::default();
-    let mut output = EventOutput {
-        frames: Vec::new(),
-        indent: options.indent,
-        delimiter: options.delimiter,
-        has_output: false,
-    };
+    let mut encoder = EventEncoder::new(options)?;
     for event in events {
         let event = event?;
-        validator.accept(&event)?;
-        output.write_event(&event, writer)?;
+        encoder.write_event(&event, writer)?;
     }
-    validator.finish()
+    encoder.finish()
+}
+
+/// Lazy TOON lines from fallible structural events, without retaining a complete record.
+///
+/// Construct this with [`try_encode_events_lines`]. Each line excludes its newline
+/// separator and is returned as soon as its last event arrives, before requesting another
+/// event. An array-item object's initial `-` remains pending until its first key or closing
+/// event determines whether that object is empty. Only the current line and open-container
+/// state are retained. Dropping the iterator stops input requests immediately.
+///
+/// Drain the iterator to validate declared lengths, closing events, and trailing input.
+/// Errors are returned once and release the source; the iterator then remains exhausted.
+pub struct EncodeEventLines<I: Iterator<Item = Result<JsonStreamEvent>>> {
+    state: Option<(I, EventLineEncoder)>,
+}
+
+/// Prepare a lazy TOON line iterator from fallible structural events.
+///
+/// Layout, exact array counts, quotation metadata, primitive normalization, and accepted
+/// options match [`write_toon_from_events`]. Options are checked before converting the
+/// source into an iterator; construction requests no events. Each output line is buffered
+/// in full. Use the writer API when large individual strings must be escaped in chunks.
+/// An empty root object produces no lines. Completed lines may precede a late error.
+///
+/// # Errors
+///
+/// Invalid options, replacers, or key folding fail at construction. Malformed events,
+/// count/depth errors, and original source errors are yielded during iteration.
+///
+/// ```
+/// use toon::{decode_stream_from_reader, try_encode_events_lines};
+///
+/// let input = b"records[2]{id}:\n  1\n  2";
+/// let events = decode_stream_from_reader(&input[..], None);
+/// let lines = try_encode_events_lines(events, None)?;
+/// assert_eq!(lines.collect::<toon::error::Result<Vec<_>>>()?,
+///            ["records[2]:", "  - id: 1", "  - id: 2"]);
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn try_encode_events_lines<I>(
+    events: I,
+    options: Option<EncodeOptions>,
+) -> Result<EncodeEventLines<I::IntoIter>>
+where
+    I: IntoIterator<Item = Result<JsonStreamEvent>>,
+{
+    let encoder = EventLineEncoder::new(options)?;
+    Ok(EncodeEventLines {
+        state: Some((events.into_iter(), encoder)),
+    })
+}
+
+impl<I: Iterator<Item = Result<JsonStreamEvent>>> Iterator for EncodeEventLines<I> {
+    type Item = Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (mut events, mut encoder) = self.state.take()?;
+        loop {
+            match events.next() {
+                Some(Ok(event)) => match encoder.push(&event) {
+                    Ok(Some(line)) => {
+                        self.state = Some((events, encoder));
+                        return Some(Ok(line));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Some(Err(error)),
+                },
+                Some(Err(error)) => return Some(Err(error)),
+                None => return encoder.finish().err().map(Err),
+            }
+        }
+    }
+}
+
+impl<I: Iterator<Item = Result<JsonStreamEvent>>> FusedIterator for EncodeEventLines<I> {}
+
+struct EventEncoder {
+    validator: EventValidator,
+    output: EventOutput,
+}
+
+impl EventEncoder {
+    fn new(options: Option<EncodeOptions>) -> Result<Self> {
+        let options = try_resolve_encode_options(options)?;
+        if options.replacer.is_some() {
+            return Err(ToonError::message(
+                "Replacers are not supported when encoding structural events",
+            ));
+        }
+        if options.key_folding != KeyFoldingMode::Off {
+            return Err(ToonError::message(
+                "Key folding is not supported when encoding structural events",
+            ));
+        }
+        Ok(Self {
+            validator: EventValidator::default(),
+            output: EventOutput {
+                frames: Vec::new(),
+                indent: options.indent,
+                delimiter: options.delimiter,
+                has_output: false,
+            },
+        })
+    }
+
+    fn write_event(
+        &mut self,
+        event: &JsonStreamEvent,
+        writer: &mut (impl Write + ?Sized),
+    ) -> Result<bool> {
+        self.validator.accept(event)?;
+        self.output.write_event(event, writer)
+    }
+
+    fn finish(&self) -> Result<()> {
+        self.validator.finish()
+    }
+}
+
+/// Share line completion and validation with both synchronous and asynchronous sources.
+pub(super) struct EventLineEncoder {
+    encoder: EventEncoder,
+    line: LineBuffer,
+}
+
+impl EventLineEncoder {
+    pub(super) fn new(options: Option<EncodeOptions>) -> Result<Self> {
+        Ok(Self {
+            encoder: EventEncoder::new(options)?,
+            line: LineBuffer(Vec::new()),
+        })
+    }
+
+    pub(super) fn push(&mut self, event: &JsonStreamEvent) -> Result<Option<String>> {
+        if !self.encoder.write_event(event, &mut self.line)? {
+            return Ok(None);
+        }
+        let bytes = std::mem::take(&mut self.line.0);
+        Ok(Some(
+            String::from_utf8(bytes).expect("TOON formatting produces valid UTF-8"),
+        ))
+    }
+
+    pub(super) fn finish(&self) -> Result<()> {
+        self.encoder.finish()
+    }
+}
+
+struct LineBuffer(Vec<u8>);
+
+impl Write for LineBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // The shared formatter separates physical lines with one leading newline. String
+        // data is escaped, so only that separator can occur at the start of a new buffer.
+        let content = if self.0.is_empty() {
+            bytes.strip_prefix(b"\n").unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        self.0.extend_from_slice(content);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -179,16 +327,18 @@ impl EventOutput {
         &mut self,
         event: &JsonStreamEvent,
         writer: &mut (impl Write + ?Sized),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Drain the bounded formatter after each event, before the source is polled again.
         // This deliberately does not call Write::flush, including on failure or drop.
         let mut output = ToonWriter::new(writer);
+        let mut complete = false;
         match event {
             JsonStreamEvent::StartObject => {
                 let (fields_depth, first_inline) = match self.start_value()? {
                     Position::Root => (0, false),
                     Position::Member(depth) => {
                         output.text(":").map_err(write_error)?;
+                        complete = true;
                         (depth + 1, false)
                     }
                     Position::Item(depth) => {
@@ -230,9 +380,18 @@ impl EventOutput {
                     length: *length,
                     seen: 0,
                 });
+                complete = true;
             }
             JsonStreamEvent::EndObject => {
-                self.frames.pop();
+                // An array item's bare '-' becomes a complete line only when the empty
+                // object closes. Nonempty objects completed their lines as fields arrived.
+                complete = matches!(
+                    self.frames.pop(),
+                    Some(Frame::Object {
+                        first_inline: true,
+                        ..
+                    })
+                );
             }
             JsonStreamEvent::EndArray => {
                 if let Some(Frame::Array { length, seen, .. }) = self.frames.last()
@@ -259,9 +418,11 @@ impl EventOutput {
                 output
                     .primitive(value, self.delimiter)
                     .map_err(write_error)?;
+                complete = true;
             }
         }
-        output.finish().map_err(write_error)
+        output.finish().map_err(write_error)?;
+        Ok(complete)
     }
 }
 
@@ -310,6 +471,329 @@ mod tests {
         )
         .collect::<Result<_>>()
         .unwrap()
+    }
+
+    #[test]
+    fn lazy_lines_match_the_writer_for_nested_layouts_options_and_quotation() {
+        for input in [
+            "",
+            "[0]:",
+            "false",
+            "[3|]: true|null|\"a|b\"",
+            "rows[2]{id,name}:\n  1,Ada\n  2,Lin",
+            "rows[3]:\n  - values[2]: x,y\n    nested:\n      child: true\n    after: null\n  - [2]:\n    - key:\n    - [0]:\n  -\ntail:",
+            "a.b: 1\n\"a.b\": 2\na.b: 3\n\"\": \"\"",
+        ] {
+            let events = read_events(input, 2);
+            for delimiter in [',', '|', '\t'] {
+                for indent in [1, 4] {
+                    let options = Some(EncodeOptions {
+                        delimiter: Some(delimiter),
+                        indent: Some(indent),
+                        ..Default::default()
+                    });
+                    let mut expected = Vec::new();
+                    write_toon_from_events(
+                        events.iter().cloned().map(Ok),
+                        options.clone(),
+                        &mut expected,
+                    )
+                    .unwrap();
+                    let lines = try_encode_events_lines(events.iter().cloned().map(Ok), options)
+                        .unwrap()
+                        .collect::<Result<Vec<_>>>()
+                        .unwrap();
+                    assert!(lines.iter().all(|line| !line.contains('\n')));
+                    assert_eq!(lines.join("\n").as_bytes(), expected, "{input:?}");
+                    assert_eq!(read_events(&lines.join("\n"), indent), events);
+                    if input.is_empty() {
+                        assert_eq!(lines, [] as [String; 0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_lines_return_every_complete_boundary_before_polling_more_events() {
+        let delivered = Cell::new(0);
+        let mut steps = [
+            (0, Some(JsonStreamEvent::StartArray { length: 4 })),
+            (1, Some(JsonStreamEvent::StartObject)),
+            (1, Some(key("first", false))),
+            (1, Some(JsonStreamEvent::StartObject)),
+            (2, Some(key("child", false))),
+            (2, Some(number(1.0))),
+            (3, Some(JsonStreamEvent::EndObject)),
+            (3, Some(key("second", false))),
+            (3, Some(JsonStreamEvent::StartArray { length: 1 })),
+            (4, Some(string("value"))),
+            (5, Some(JsonStreamEvent::EndArray)),
+            (5, Some(JsonStreamEvent::EndObject)),
+            (5, Some(JsonStreamEvent::StartObject)),
+            (5, Some(JsonStreamEvent::EndObject)),
+            (6, Some(JsonStreamEvent::StartArray { length: 0 })),
+            (7, Some(JsonStreamEvent::EndArray)),
+            (
+                7,
+                Some(JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::Bool(false),
+                }),
+            ),
+            (8, Some(JsonStreamEvent::EndArray)),
+            (8, None),
+        ]
+        .into_iter();
+        let reads = Cell::new(0);
+        let source = std::iter::from_fn(|| {
+            let (required, event) = steps.next().expect("source resumed after EOF");
+            assert_eq!(
+                delivered.get(),
+                required,
+                "polled before returning the completed line"
+            );
+            reads.set(reads.get() + 1);
+            event.map(Ok)
+        });
+        let mut lines = try_encode_events_lines(source, None).unwrap();
+        assert_eq!(reads.get(), 0);
+        for expected in [
+            "[4]:",
+            "  - first:",
+            "      child: 1",
+            "    second[1]:",
+            "      - value",
+            "  -",
+            "  - [0]:",
+            "  - false",
+        ] {
+            assert_eq!(lines.next().unwrap().unwrap(), expected);
+            delivered.set(delivered.get() + 1);
+        }
+        assert!(lines.next().is_none());
+        assert!(lines.next().is_none());
+        assert_eq!(reads.get(), 19);
+    }
+
+    #[test]
+    fn lazy_lines_keep_unicode_complete_across_formatter_chunks_and_normalize_numbers() {
+        let large = "é🦀\n\r\t\"\\".repeat(3000);
+        let events = [
+            JsonStreamEvent::StartObject,
+            key(&large, true),
+            string(&large),
+            JsonStreamEvent::EndObject,
+        ];
+        let expected = encoded(events.clone());
+        let actual = try_encode_events_lines(events.into_iter().map(Ok), None)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(actual, [expected]);
+        for (value, expected) in [(-0.0, "0"), (f64::INFINITY, "null"), (f64::NAN, "null")] {
+            let lines = try_encode_events_lines([Ok(number(value))], None)
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(lines, [expected]);
+        }
+    }
+
+    #[test]
+    fn lazy_lines_reject_invalid_options_before_converting_the_source() {
+        struct NeverIterate(Rc<Cell<bool>>);
+        impl IntoIterator for NeverIterate {
+            type Item = Result<JsonStreamEvent>;
+            type IntoIter = std::iter::Empty<Self::Item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                panic!("source converted before option validation");
+            }
+        }
+        impl Drop for NeverIterate {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        for options in [
+            EncodeOptions {
+                indent: Some(0),
+                ..Default::default()
+            },
+            EncodeOptions {
+                delimiter: Some(';'),
+                ..Default::default()
+            },
+            EncodeOptions {
+                key_folding: Some(KeyFoldingMode::Safe),
+                ..Default::default()
+            },
+            EncodeOptions {
+                replacer: Some(Arc::new(|_, _, _| panic!("replacer must not run"))),
+                ..Default::default()
+            },
+        ] {
+            let dropped = Rc::new(Cell::new(false));
+            assert!(
+                try_encode_events_lines(NeverIterate(Rc::clone(&dropped)), Some(options)).is_err()
+            );
+            assert!(dropped.get());
+        }
+    }
+
+    #[test]
+    fn lazy_lines_report_structure_and_count_errors_without_emitting_partial_lines() {
+        for events in [
+            vec![],
+            vec![JsonStreamEvent::StartObject, key("unfinished", true)],
+            vec![
+                JsonStreamEvent::StartObject,
+                key("first", false),
+                key("second", false),
+            ],
+            vec![JsonStreamEvent::StartArray { length: 0 }, number(7.0)],
+            vec![
+                JsonStreamEvent::StartArray { length: 1 },
+                JsonStreamEvent::EndArray,
+            ],
+            vec![
+                JsonStreamEvent::StartArray { length: 1 },
+                JsonStreamEvent::EndObject,
+            ],
+            vec![number(1.0), number(2.0)],
+            vec![
+                JsonStreamEvent::StartArray { length: 1 },
+                JsonStreamEvent::StartObject,
+                key("unfinished", true),
+                JsonStreamEvent::EndObject,
+            ],
+            vec![JsonStreamEvent::StartArray {
+                length: MAX_DECLARED_ARRAY_LENGTH + 1,
+            }],
+        ] {
+            let expected =
+                write_toon_from_events(events.iter().cloned().map(Ok), None, &mut Vec::new())
+                    .unwrap_err()
+                    .to_string();
+            let mut lines = try_encode_events_lines(events.into_iter().map(Ok), None).unwrap();
+            loop {
+                match lines.next().expect("invalid input must yield an error") {
+                    Ok(line) => assert!(matches!(line.as_str(), "[0]:" | "[1]:" | "1")),
+                    Err(error) => {
+                        assert_eq!(error.to_string(), expected);
+                        break;
+                    }
+                }
+            }
+            assert!(lines.next().is_none());
+            assert!(lines.next().is_none());
+        }
+    }
+
+    #[test]
+    fn lazy_lines_preserve_typed_terminal_errors_and_release_sources_on_eof_or_cancel() {
+        struct Source {
+            reads: Rc<Cell<usize>>,
+            dropped: Rc<Cell<bool>>,
+            fail: bool,
+        }
+        impl Iterator for Source {
+            type Item = Result<JsonStreamEvent>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                let read = self.reads.get();
+                self.reads.set(read + 1);
+                match read {
+                    0 => Some(Ok(number(7.0))),
+                    1 if self.fail => Some(Err(ToonError::io(
+                        "read event source",
+                        Some("events.input".into()),
+                        io::Error::new(io::ErrorKind::ConnectionReset, IoPayload),
+                    ))),
+                    1 => None,
+                    _ => panic!("source resumed after terminal result"),
+                }
+            }
+        }
+        impl Drop for Source {
+            fn drop(&mut self) {
+                self.dropped.set(true);
+            }
+        }
+        for fail in [false, true] {
+            for cancel_after in [Some(0), Some(1), None] {
+                let reads = Rc::new(Cell::new(0));
+                let dropped = Rc::new(Cell::new(false));
+                let source = Source {
+                    reads: Rc::clone(&reads),
+                    dropped: Rc::clone(&dropped),
+                    fail,
+                };
+                let mut lines = try_encode_events_lines(source, None).unwrap();
+                if cancel_after != Some(0) {
+                    assert_eq!(lines.next().unwrap().unwrap(), "7");
+                    assert_eq!(reads.get(), 1);
+                }
+                if cancel_after.is_none() {
+                    if fail {
+                        let ToonError::Io {
+                            operation,
+                            path,
+                            source,
+                        } = lines.next().unwrap().unwrap_err()
+                        else {
+                            panic!("source error must retain its original payload");
+                        };
+                        assert_eq!(operation, "read event source");
+                        assert_eq!(path, Some("events.input".into()));
+                        assert_eq!(source.kind(), io::ErrorKind::ConnectionReset);
+                        assert!(source.get_ref().unwrap().is::<IoPayload>());
+                    } else {
+                        assert!(lines.next().is_none());
+                    }
+                    assert!(dropped.get());
+                    assert_eq!(reads.get(), 2);
+                    assert!(lines.next().is_none());
+                    assert!(lines.next().is_none());
+                }
+                let before_drop = reads.get();
+                drop(lines);
+                assert!(dropped.get());
+                assert_eq!(reads.get(), before_drop);
+                assert_eq!(before_drop, cancel_after.unwrap_or(2));
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_lines_keep_validating_selected_wrappers_after_the_last_output_line() {
+        let input = b"payload:\n  rows[1]{id}:\n    7\nafter: valid\nbad[2]: 1";
+        let events =
+            crate::decode_array_stream_at_path_from_reader(&input[..], "/payload/rows", None)
+                .unwrap();
+        let mut lines = try_encode_events_lines(events, None).unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "[1]:");
+        assert_eq!(lines.next().unwrap().unwrap(), "  - id: 7");
+        assert!(lines.next().unwrap().is_err());
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn lazy_lines_enforce_the_same_container_depth_as_the_writer() {
+        use crate::decode::decoders::MAX_NESTING_DEPTH;
+
+        for depth in [MAX_NESTING_DEPTH, MAX_NESTING_DEPTH + 1] {
+            let events = std::iter::repeat_n(JsonStreamEvent::StartArray { length: 1 }, depth)
+                .chain([number(7.0)])
+                .chain(std::iter::repeat_n(JsonStreamEvent::EndArray, depth));
+            let result = try_encode_events_lines(events.map(Ok), None)
+                .unwrap()
+                .collect::<Result<Vec<_>>>();
+            assert_eq!(result.is_ok(), depth == MAX_NESTING_DEPTH);
+            if let Err(error) = result {
+                assert!(error.to_string().contains("Nesting depth"));
+            }
+        }
     }
 
     #[test]

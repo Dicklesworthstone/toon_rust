@@ -28,6 +28,7 @@
 //! ```
 
 use crate::encode::encoders::EncodeStep;
+use crate::encode::event_input::EventLineEncoder;
 use crate::encode::normalize::{DiscardValue, NormalizationSteps, discard_value};
 use crate::encode::replacer::{ReplacerStep, ReplacerWalk};
 use crate::encode::{
@@ -44,6 +45,104 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 const ITEMS_PER_YIELD: usize = 64;
+
+/// Convert a fallible asynchronous event source into TOON lines without collecting records.
+///
+/// Layout and validation follow [`crate::encode::try_encode_events_lines`]. Arrays use
+/// expanded list form and require exact declared lengths. Source-order duplicates and
+/// explicit key quotation are preserved. Replacers and key folding are rejected.
+///
+/// Each completed physical line is returned before polling another event. Only that line,
+/// the current event, and open-container state are retained. Sources need not implement
+/// [`Unpin`], and source readiness is forwarded through the caller's task context. Event
+/// processing shares a persistent 64-step budget across emitted lines and events that do
+/// not produce output. Formatting one event, including a large key or scalar, runs to
+/// completion. Each line is buffered in full and excludes its newline separator.
+///
+/// Drain the stream to check closing events, exact counts, and trailing source failures.
+/// An empty root object yields no lines. Errors are returned once with original source
+/// payloads preserved, then the source is released and the stream stays exhausted.
+/// Dropping the stream stops source polling immediately and releases retained state.
+///
+/// ```
+/// use asupersync::stream::{Stream, StreamExt};
+/// use toon::decode::AsyncDecodeArrayEventStream;
+/// use toon::encode::AsyncEncodeFromEventsStream;
+/// use toon::error::Result;
+///
+/// async fn extract<S: Stream<Item = Result<String>>>(lines: S) -> Result<()> {
+///     let events = AsyncDecodeArrayEventStream::try_new(lines, "/payload/rows", None)?;
+///     let mut output = AsyncEncodeFromEventsStream::try_new(events, None)?;
+///     while let Some(line) = output.next().await {
+///         println!("{}", line?);
+///     }
+///     Ok(())
+/// }
+/// ```
+pub struct AsyncEncodeFromEventsStream<S: Stream<Item = Result<JsonStreamEvent>>> {
+    state: Option<(Pin<Box<S>>, EventLineEncoder)>,
+    steps: usize,
+}
+
+impl<S: Stream<Item = Result<JsonStreamEvent>>> AsyncEncodeFromEventsStream<S> {
+    /// Check options and pin the source without polling it or producing output.
+    ///
+    /// # Errors
+    ///
+    /// Invalid options, replacers, or key folding fail immediately. Malformed events,
+    /// count/depth errors, and source failures are reported while streaming.
+    pub fn try_new(events: S, options: Option<EncodeOptions>) -> Result<Self> {
+        let encoder = EventLineEncoder::new(options)?;
+        Ok(Self {
+            state: Some((Box::pin(events), encoder)),
+            steps: 0,
+        })
+    }
+}
+
+impl<S: Stream<Item = Result<JsonStreamEvent>>> Stream for AsyncEncodeFromEventsStream<S> {
+    type Item = Result<String>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            let Some((events, encoder)) = this.state.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if this.steps == ITEMS_PER_YIELD {
+                this.steps = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let event = match events.as_mut().poll_next(cx) {
+                Poll::Pending => {
+                    this.steps = 0;
+                    return Poll::Pending;
+                }
+                Poll::Ready(event) => event,
+            };
+            this.steps += 1;
+            match event {
+                Some(Ok(event)) => match encoder.push(&event) {
+                    Ok(Some(line)) => return Poll::Ready(Some(Ok(line))),
+                    Ok(None) => {}
+                    Err(error) => {
+                        this.state = None;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                },
+                Some(Err(error)) => {
+                    this.state = None;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                None => {
+                    let (_, encoder) = this.state.take().expect("active event line encoder");
+                    return Poll::Ready(encoder.finish().err().map(Err));
+                }
+            }
+        }
+    }
+}
 
 /// Guard unchecked input and replacements across every preparation suspension.
 struct PendingInput(Option<JsonValue>);
@@ -2658,6 +2757,344 @@ mod array_item_tests {
                 .map(|(key, value)| (key.to_string(), value))
                 .collect(),
         )
+    }
+
+    mod from_events {
+        use super::*;
+        use crate::JsonStreamEvent::{
+            EndArray, EndObject, Key, Primitive, StartArray, StartObject,
+        };
+        use crate::decode::AsyncDecodeArrayEventStream;
+        use crate::encode::try_encode_events_lines;
+
+        #[test]
+        fn event_lines_match_sync_output_with_pinned_ready_and_pending_sources() {
+            for input in [
+                "",
+                "null",
+                "[0]:",
+                "rows[2]{id,name}:\n  1,Ada\n  2,Lin",
+                "rows[3]:\n  - nested:\n      child: true\n    empty[0]:\n  -\n  - [1]: null",
+                "a.b: 1\n\"a.b\": 2\na.b: 3\n\"\": \"é🦀\\n\"",
+            ] {
+                let events = crate::decode_stream_from_reader(input.as_bytes(), None)
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                for delimiter in [',', '|', '\t'] {
+                    for deferred in [false, true] {
+                        let options = Some(EncodeOptions {
+                            indent: Some(4),
+                            delimiter: Some(delimiter),
+                            ..Default::default()
+                        });
+                        let expected = try_encode_events_lines(
+                            events.iter().cloned().map(Ok),
+                            options.clone(),
+                        )
+                        .unwrap()
+                        .collect::<Result<Vec<_>>>()
+                        .unwrap();
+                        let (source, probe) = Source::new(events.iter().cloned().map(Ok), deferred);
+                        let stream = AsyncEncodeFromEventsStream::try_new(source, options).unwrap();
+                        assert_eq!(probe.polls.get(), 0);
+                        assert_eq!(collect(stream).unwrap(), expected, "{input:?}");
+                        assert_eq!(probe.reads.get(), events.len() + 1);
+                        assert!(probe.dropped.get());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn event_lines_publish_headers_and_empty_objects_before_requesting_more_input() {
+            for deferred in [false, true] {
+                let delivered = Cell::new(0);
+                let mut events = [
+                    (0, StartArray { length: 2 }),
+                    (1, StartObject),
+                    (
+                        1,
+                        Key {
+                            key: "a.b".into(),
+                            was_quoted: true,
+                        },
+                    ),
+                    (1, StartArray { length: 0 }),
+                    (2, EndArray),
+                    (2, EndObject),
+                    (2, StartObject),
+                    (2, EndObject),
+                    (3, EndArray),
+                ]
+                .into_iter();
+                let source = std::iter::from_fn(|| {
+                    if let Some((required, event)) = events.next() {
+                        assert_eq!(delivered.get(), required, "read ahead of completed output");
+                        Some(Ok(event))
+                    } else {
+                        assert_eq!(delivered.get(), 3);
+                        None
+                    }
+                });
+                let (source, probe) = Source::new(source, deferred);
+                let mut stream = AsyncEncodeFromEventsStream::try_new(source, None).unwrap();
+                for (index, expected) in ["[2]:", "  - \"a.b\"[0]:", "  -"].iter().enumerate() {
+                    assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), *expected);
+                    delivered.set(index + 1);
+                }
+                assert!(poll_ready(&mut stream).is_none());
+                assert_eq!(probe.reads.get(), 10);
+                assert!(probe.dropped.get());
+                assert!(poll_ready(&mut stream).is_none());
+                assert_eq!(probe.reads.get(), 10);
+            }
+        }
+
+        #[test]
+        fn event_lines_check_options_before_polling_and_release_cancelled_pinned_sources() {
+            for options in [
+                EncodeOptions {
+                    indent: Some(0),
+                    ..Default::default()
+                },
+                EncodeOptions {
+                    delimiter: Some(';'),
+                    ..Default::default()
+                },
+                EncodeOptions {
+                    key_folding: Some(KeyFoldingMode::Safe),
+                    ..Default::default()
+                },
+                EncodeOptions {
+                    replacer: Some(Arc::new(|_, _, _| panic!("replacer must not run"))),
+                    ..Default::default()
+                },
+            ] {
+                let (source, probe) = Source::new(
+                    std::iter::from_fn(|| -> Option<Result<JsonStreamEvent>> {
+                        panic!("invalid options must not poll the source")
+                    }),
+                    false,
+                );
+                assert!(AsyncEncodeFromEventsStream::try_new(source, Some(options)).is_err());
+                assert_eq!(probe.polls.get(), 0);
+                assert!(probe.dropped.get());
+            }
+            for pending in [false, true] {
+                let (source, probe) = Source::new(std::iter::once(Ok(StartObject)), true);
+                let mut stream = AsyncEncodeFromEventsStream::try_new(source, None).unwrap();
+                if pending {
+                    let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+                    let waker = Waker::from(counter.clone());
+                    let mut context = Context::from_waker(&waker);
+                    assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+                    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+                }
+                drop(stream);
+                assert_eq!(probe.polls.get(), usize::from(pending));
+                assert_eq!(probe.reads.get(), 0);
+                assert!(probe.dropped.get());
+            }
+        }
+
+        #[test]
+        fn event_lines_preserve_typed_late_errors_and_the_first_eof() {
+            for partial in [false, true] {
+                let prefix = if partial {
+                    vec![
+                        StartObject,
+                        Key {
+                            key: "unfinished".into(),
+                            was_quoted: true,
+                        },
+                    ]
+                } else {
+                    vec![Primitive {
+                        value: JsonPrimitive::Number(7.0),
+                    }]
+                };
+                let source = prefix
+                    .into_iter()
+                    .map(Ok)
+                    .chain(std::iter::once_with(|| Err(original_error())))
+                    .chain(std::iter::once_with(|| {
+                        panic!("polled after terminal error")
+                    }));
+                let (source, probe) = Source::new(source, true);
+                let mut stream = AsyncEncodeFromEventsStream::try_new(source, None).unwrap();
+                if !partial {
+                    assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), "7");
+                }
+                let ToonError::Io {
+                    operation, source, ..
+                } = poll_ready(&mut stream).unwrap().unwrap_err()
+                else {
+                    panic!("source error must retain its type");
+                };
+                assert_eq!(operation, "Read array item");
+                assert!(source.get_ref().unwrap().is::<OriginalFailure>());
+                assert!(probe.dropped.get());
+                let polls = probe.polls.get();
+                assert!(poll_ready(&mut stream).is_none());
+                assert_eq!(probe.polls.get(), polls);
+            }
+
+            let mut calls = 0;
+            let source = std::iter::from_fn(|| {
+                calls += 1;
+                match calls {
+                    1 => Some(Ok(StartObject)),
+                    2 => Some(Ok(EndObject)),
+                    3 => None,
+                    _ => panic!("nonfused source was resumed"),
+                }
+            });
+            let (source, probe) = Source::new(source, false);
+            let mut stream = AsyncEncodeFromEventsStream::try_new(source, None).unwrap();
+            assert!(poll_ready(&mut stream).is_none());
+            assert!(probe.dropped.get());
+            assert!(poll_ready(&mut stream).is_none());
+            assert_eq!(probe.reads.get(), 3);
+        }
+
+        #[test]
+        fn event_line_encoder_errors_drop_sources_and_fuse_during_push_or_finish() {
+            let null = Primitive {
+                value: JsonPrimitive::Null,
+            };
+            for (events, expected_lines, reaches_eof) in [
+                (
+                    vec![StartArray { length: 0 }, null.clone()],
+                    vec!["[0]:"],
+                    false,
+                ),
+                (
+                    vec![StartArray { length: 1 }, EndArray],
+                    vec!["[1]:"],
+                    false,
+                ),
+                (vec![StartArray { length: 0 }], vec!["[0]:"], true),
+                (
+                    vec![
+                        StartObject,
+                        Key {
+                            key: "unfinished".into(),
+                            was_quoted: true,
+                        },
+                    ],
+                    vec![],
+                    true,
+                ),
+                (vec![null, StartObject], vec!["null"], false),
+            ] {
+                for deferred in [false, true] {
+                    let expected_reads = events.len() + usize::from(reaches_eof);
+                    let mut events = events.iter().cloned();
+                    let mut ended = false;
+                    let source = std::iter::from_fn(move || {
+                        assert!(!ended, "nonfused source was resumed after EOF");
+                        if let Some(event) = events.next() {
+                            Some(Ok(event))
+                        } else {
+                            assert!(reaches_eof, "read beyond the malformed event");
+                            ended = true;
+                            None
+                        }
+                    });
+                    let (source, probe) = Source::new(source, deferred);
+                    let mut stream = AsyncEncodeFromEventsStream::try_new(source, None).unwrap();
+                    for expected in &expected_lines {
+                        assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), *expected);
+                    }
+                    assert!(matches!(
+                        poll_ready(&mut stream).unwrap().unwrap_err(),
+                        ToonError::EventStream { .. }
+                    ));
+                    assert!(probe.dropped.get());
+                    assert_eq!(probe.reads.get(), expected_reads);
+                    let polls = probe.polls.get();
+                    assert!(poll_ready(&mut stream).is_none());
+                    assert!(poll_ready(&mut stream).is_none());
+                    assert_eq!(probe.polls.get(), polls);
+                }
+            }
+        }
+
+        #[test]
+        fn event_lines_keep_one_budget_across_output_and_non_output_events() {
+            for cancel in [false, true] {
+                let events = std::iter::repeat_n(StartArray { length: 1 }, 100)
+                    .chain(std::iter::once(Primitive {
+                        value: JsonPrimitive::Bool(true),
+                    }))
+                    .chain(std::iter::repeat_n(EndArray, 100))
+                    .map(Ok);
+                let (source, probe) = Source::new(events, false);
+                let mut stream = AsyncEncodeFromEventsStream::try_new(source, None).unwrap();
+                for _ in 0..101 {
+                    assert!(poll_ready(&mut stream).unwrap().is_ok());
+                }
+                assert_eq!(probe.reads.get(), 101);
+                let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+                let waker = Waker::from(counter.clone());
+                let mut context = Context::from_waker(&waker);
+                assert!(Pin::new(&mut stream).poll_next(&mut context).is_pending());
+                assert_eq!(probe.reads.get(), ITEMS_PER_YIELD * 2);
+                assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+                assert!(!probe.dropped.get());
+                if !cancel {
+                    assert!(poll_ready(&mut stream).is_none());
+                    assert_eq!(probe.reads.get(), 202);
+                }
+                drop(stream);
+                assert_eq!(
+                    probe.reads.get(),
+                    if cancel { ITEMS_PER_YIELD * 2 } else { 202 }
+                );
+                assert!(probe.dropped.get());
+            }
+        }
+
+        #[test]
+        fn selected_async_events_publish_each_row_before_reading_more_and_check_the_tail() {
+            for malformed in [false, true] {
+                for deferred in [false, true] {
+                    let delivered = Cell::new(0);
+                    let source = [
+                        (0, "payload:"),
+                        (0, "  rows[2]{id}:"),
+                        (1, "    1"),
+                        (2, "    2"),
+                        (3, if malformed { "bad[2]: 1" } else { "tail: true" }),
+                    ]
+                    .into_iter()
+                    .map(|(required, line)| {
+                        assert_eq!(delivered.get(), required, "next row read before output");
+                        Ok(line.to_owned())
+                    });
+                    let (source, probe) = Source::new(source, deferred);
+                    let events =
+                        AsyncDecodeArrayEventStream::try_new(source, "/payload/rows", None)
+                            .unwrap();
+                    let mut stream = AsyncEncodeFromEventsStream::try_new(events, None).unwrap();
+                    assert_eq!(probe.polls.get(), 0);
+                    for (index, expected) in ["[2]:", "  - id: 1", "  - id: 2"].iter().enumerate() {
+                        assert_eq!(poll_ready(&mut stream).unwrap().unwrap(), *expected);
+                        delivered.set(index + 1);
+                        assert_eq!(probe.reads.get(), index + 2);
+                    }
+                    if malformed {
+                        assert!(poll_ready(&mut stream).unwrap().is_err());
+                    } else {
+                        assert!(poll_ready(&mut stream).is_none());
+                    }
+                    assert!(probe.dropped.get());
+                    let polls = probe.polls.get();
+                    assert!(poll_ready(&mut stream).is_none());
+                    assert_eq!(probe.polls.get(), polls);
+                }
+            }
+        }
     }
 
     mod object_rows {

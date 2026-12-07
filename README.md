@@ -1023,6 +1023,23 @@ Unknown array counts need the record-staging APIs above. The first EOF completes
 and late source errors or additional roots still fail. The caller controls buffering,
 flushing, final newlines, and atomic publication. An empty root object produces empty output.
 
+`try_encode_events_lines(events, options)?` provides the same conversion as an
+`EncodeEventLines` iterator of fallible TOON lines without trailing newlines. Each physical
+line is returned as soon as its final event arrives, before another event is requested.
+This includes array headers and nested-object headers; an array item's bare `-` waits until
+the next event determines whether the object is empty. Only the current output line and
+open containers are retained. Options are checked before source conversion or polling.
+Drain the iterator to validate closing events, exact array lengths, and trailing source
+errors. EOF and errors release the source and permanently exhaust the iterator.
+
+With `async-stream`, `AsyncEncodeFromEventsStream::try_new(events, options)?` accepts a
+genuine asynchronous source of `Result<JsonStreamEvent>` and yields the same fallible lines.
+It composes directly with `AsyncDecodeLineStream` or `AsyncDecodeArrayEventStream`, so
+event pipelines do not need to build individual records. Non-`Unpin` sources are supported,
+source readiness is forwarded, and a persistent 64-event budget includes events that produce
+no output. Cancellation drops the source and any unfinished line. Individual output lines
+must fit in memory; the synchronous byte writer remains available for bounded string escaping.
+
 The existing `encode_lines`, `decode_stream_sync`, and asynchronous vector-returning helpers
 collect their results. With `--features async-stream`, `AsyncEncodeStream` and
 `AsyncDecodeStream` expose incremental streams with cooperative scheduler handoffs, using the
