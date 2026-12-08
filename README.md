@@ -218,8 +218,9 @@ input directly to a JSON writer; the second accepts fallible structural events. 
 only the current line/event and open-container state. They preserve repeated object members
 and leave output flushing to the caller; the streaming examples below explain error handling.
 
-To also enable `serde_json::Value` conversions and JSON-text input through `json_to_toon`
-without pulling in the CLI (`clap`), enable `serde`:
+To encode and decode typed Rust values, and also enable `serde_json::Value` conversions
+and JSON-text input through `json_to_toon`, enable `serde`. This does not pull in the CLI
+(`clap`):
 
 ```toml
 [dependencies]
@@ -251,6 +252,112 @@ fn main() {
     let decoded = decode(&toon, None);
 }
 ```
+
+### Typed Rust structs, enums, and collections
+
+The `serde` feature includes native Serde serialization and deserialization. Applications
+can use their existing `Serialize` and `Deserialize` types directly:
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct User {
+    id: u64,
+    name: String,
+    #[serde(default)]
+    active: bool,
+}
+
+fn main() -> Result<(), toon::error::ToonError> {
+    let users = vec![
+        User { id: 7, name: "Ada".into(), active: true },
+        User { id: 9, name: "Grace".into(), active: false },
+    ];
+    let text = toon::to_string(&users, None)?;
+    assert_eq!(text, "[2]{id,name,active}:\n  7,Ada,true\n  9,Grace,false");
+    let decoded: Vec<User> = toon::from_str(&text, None)?;
+    assert_eq!(decoded, users);
+    Ok(())
+}
+```
+
+These APIs are available on the repository's `main` branch. Before the next crate release,
+use a Git dependency and enable Serde's derive macros in the application:
+
+```toml
+[dependencies]
+toon = { package = "tru", git = "https://github.com/Dicklesworthstone/toon_rust", branch = "main", default-features = false, features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+```
+
+| API | Input and output |
+|-----|------------------|
+| `to_string(&value, options)` | Rust value to canonical TOON text |
+| `to_writer(&mut writer, &value, options)` | Rust value to any `Write` destination |
+| `to_value(&value)` | Rust value to the native `JsonValue` model |
+| `from_str::<T>(text, options)` | Complete TOON text to an owned Rust value |
+| `from_reader(reader, options)` | Complete `BufRead` input to an owned Rust value |
+| `from_value::<T>(value)` | Owned native value to an owned Rust value |
+| `from_value_ref::<T>(&value)` | Borrowed native value, allowing borrowed string fields |
+
+Struct fields retain serialization order. Sequences, tuples, maps, optional values,
+newtypes, and all four externally tagged enum variant shapes are supported. Serde's
+rename, default, flatten, internally tagged, adjacently tagged, and untagged representations
+use the same native conversion. Map keys may be strings, characters, booleans, integers,
+finite floats, unit enum variants, or transparent newtypes around those types. Unsupported
+keys and keys that collide after conversion are errors. Encoding options, key folding, and
+replacers use the existing checked encoder. Invalid options are rejected before calling
+the application's serializer.
+
+The text and reader functions validate the complete document and apply the existing
+duplicate-key and path-expansion rules before deserializing. Type errors use
+`ToonError::Serde { path, message }`, with plain JSON Pointer paths such as `/users/1/id`.
+Serde's buffered enum and flatten implementations can replace inner errors with their own
+messages, so those representations may provide a less specific path. Original parser and
+I/O errors remain unchanged. The writer adds no final newline and leaves flushing to the
+caller; a writer failure can leave partial output.
+
+These convenience APIs materialize one semantic value tree. The writer avoids collecting
+the complete encoded text, and the borrowed value API avoids a second tree or copies of
+borrowed strings. Typed conversion enforces the 127-container format limit and a separate
+256-level Serde traversal limit, including transparent wrappers. The minimal `lib` build
+retains its zero-dependency runtime.
+
+#### Exact integer fields
+
+Native integer serialization uses the existing `JsonValue::from_integer` rule: integers
+in the inclusive range `-(2^53 - 1)..=(2^53 - 1)` become numbers, and larger magnitudes
+become exact decimal strings. Integer deserialization accepts integral numbers in that
+safe range or canonical decimal strings outside it, with the destination type's range
+checked exactly. An unquoted number outside the safe range is rejected for an integer
+field because its original decimal digits are no longer recoverable from binary64.
+Ordinary quoted small numbers remain strings. Floating-point and JSON-text input retain
+their existing binary64 semantics; the generic `to_*` functions honor the integer or
+floating-point type supplied by a value's `Serialize` implementation.
+
+For large IDs inside flattened fields or buffered enum representations, use the explicit
+decimal-string field helper. Serde buffers generic content for internally tagged and
+untagged enums, and for an adjacently tagged payload encountered before its tag. Its
+internal buffer does not apply the format's implicit wide-integer conversion. The helper
+works through that buffer and through other Serde formats:
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind")]
+enum Event {
+    Created {
+        #[serde(with = "toon::serde_helpers::decimal_integer")]
+        id: u128,
+        #[serde(default, with = "toon::serde_helpers::decimal_integer::option")]
+        parent_id: Option<u64>,
+    },
+}
+```
+
+This helper always writes integers as decimal strings, including small values. It rejects
+numeric tokens, overflow, leading zeros, a plus sign, negative zero, and whitespace. The
+optional helper accepts null; `#[serde(default)]` additionally accepts an absent field.
 
 ---
 

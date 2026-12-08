@@ -2,6 +2,8 @@
 
 #[cfg(feature = "cli")]
 pub mod cli;
+#[cfg(feature = "serde")]
+pub mod de;
 pub mod decode;
 pub mod encode;
 pub mod error;
@@ -12,11 +14,17 @@ mod json_input;
 #[path = "cli/json_stream.rs"]
 pub mod json_stream;
 pub mod options;
+#[cfg(feature = "serde")]
+pub mod ser;
+#[cfg(feature = "serde")]
+pub mod serde_helpers;
 pub mod shared;
 
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+#[cfg(feature = "serde")]
+pub use de::{from_reader, from_str, from_value, from_value_ref};
 pub use decode::{
     DecodeStream, decode, decode_array_items_at_path_from_lines,
     decode_array_items_at_path_from_reader, decode_array_items_from_reader,
@@ -46,6 +54,8 @@ pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,
     ResolvedEncodeOptions,
 };
+#[cfg(feature = "serde")]
+pub use ser::{to_string, to_value, to_writer};
 
 /// Convenience wrapper: parse JSON text and encode to TOON.
 ///

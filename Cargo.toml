@@ -43,7 +43,8 @@ clap = { version = "4.6.9", features = ["derive", "env"], optional = true }
 # Stage regular-file CLI output before replacing an existing destination.
 tempfile = { version = "3.27.0", optional = true }
 
-# JSON interoperability (optional, enabled by `serde`, `cli`, and `wasm` features)
+# Typed Rust values and JSON interoperability (optional, enabled by `serde`, `cli`, and `wasm`)
+serde = { version = "1.0.229", optional = true }
 # float_roundtrip: JSON number text is read as the nearest binary64 (the default fast path drops
 # digits beyond a 64-bit significand and rounds twice, so `0.3333333333333333333333` became
 # 0.33333333333333337 and the largest finite double was rejected as out of range).
@@ -114,8 +115,8 @@ opt-level = 1
 default = ["lib", "serde", "cli"]
 # Minimal zero-dependency TOON encoder/decoder over `JsonValue`.
 lib = []
-# Optional `serde_json::Value` conversions and JSON-text input through `json_to_toon`.
-serde = ["lib", "dep:serde_json"]
+# Typed Serde encoding/decoding, `serde_json::Value` conversions, and JSON-text input.
+serde = ["lib", "dep:serde", "dep:serde_json"]
 # CLI binary (`toon`) and `toon::cli` module.
 cli = ["lib", "serde", "dep:clap", "dep:tempfile"]
 conformance = ["serde", "cli"]

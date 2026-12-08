@@ -26,6 +26,10 @@ pub enum ToonError {
     /// JSON serialization/deserialization error (the message names the operation)
     Json { message: String },
 
+    /// A typed Serde conversion failed at a plain JSON Pointer path.
+    #[cfg(feature = "serde")]
+    Serde { path: String, message: String },
+
     /// Generic message (for backward compatibility)
     Message { message: String },
 }
@@ -53,6 +57,14 @@ impl fmt::Display for ToonError {
                 }
             }
             Self::Json { message } | Self::Message { message } => f.write_str(message),
+            #[cfg(feature = "serde")]
+            Self::Serde { path, message } => {
+                if path.is_empty() {
+                    write!(f, "Serde error: {message}")
+                } else {
+                    write!(f, "Serde error at '{path}': {message}")
+                }
+            }
         }
     }
 }
@@ -69,6 +81,31 @@ impl std::error::Error for ToonError {
 pub type Result<T> = std::result::Result<T, ToonError>;
 
 impl ToonError {
+    /// Create a typed conversion error at the root value.
+    #[cfg(feature = "serde")]
+    #[must_use]
+    pub fn serde(message: impl Into<String>) -> Self {
+        Self::Serde {
+            path: String::new(),
+            message: message.into(),
+        }
+    }
+
+    /// Add a field/index to a typed error while preserving parser and I/O errors.
+    #[cfg(feature = "serde")]
+    pub(crate) fn prepend_serde_path(self, segment: &str) -> Self {
+        match self {
+            Self::Serde { path, message } => {
+                let escaped = segment.replace('~', "~0").replace('/', "~1");
+                Self::Serde {
+                    path: format!("/{escaped}{path}"),
+                    message,
+                }
+            }
+            other => other,
+        }
+    }
+
     // =========================================================================
     // Backward-compatible constructor (preserves existing API)
     // =========================================================================
@@ -269,10 +306,48 @@ impl From<serde_json::Error> for ToonError {
     }
 }
 
+#[cfg(feature = "serde")]
+impl serde::ser::Error for ToonError {
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        Self::serde(message.to_string())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::de::Error for ToonError {
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        Self::serde(message.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn typed_error_paths_escape_pointer_segments_and_preserve_io() {
+        let error = ToonError::serde("expected an integer")
+            .prepend_serde_path("a/b~c")
+            .prepend_serde_path("3")
+            .prepend_serde_path("rows");
+        let ToonError::Serde { path, message } = &error else {
+            panic!("typed error lost its category");
+        };
+        assert_eq!(path, "/rows/3/a~1b~0c");
+        assert_eq!(message, "expected an integer");
+        assert_eq!(
+            error.to_string(),
+            "Serde error at '/rows/3/a~1b~0c': expected an integer"
+        );
+        let error =
+            ToonError::stdin_read(std::io::Error::from_raw_os_error(5)).prepend_serde_path("rows");
+        let ToonError::Io { source, .. } = error else {
+            panic!("I/O error lost its category");
+        };
+        assert_eq!(source.raw_os_error(), Some(5));
+    }
 
     #[test]
     fn display_and_source_match_expected_formats() {
