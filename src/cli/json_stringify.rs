@@ -18,7 +18,7 @@ use std::io::{self, Write};
 pub fn json_stringify(value: &JsonValue, indent: usize) -> String {
     let estimated_size = estimate_json_size(value, indent);
     let mut buf = String::with_capacity(estimated_size);
-    stringify_value_to_buf(value, indent, &mut buf).unwrap_or_else(|never| match never {});
+    stringify_value_to_buf(value, indent, 0, &mut buf).unwrap_or_else(|never| match never {});
     buf
 }
 
@@ -46,7 +46,24 @@ pub fn write_json(
     indent: usize,
     writer: &mut (impl Write + ?Sized),
 ) -> io::Result<()> {
-    stringify_value_to_buf(value, indent, &mut IoOutput(writer))
+    stringify_value_to_buf(value, indent, 0, &mut IoOutput(writer))
+}
+
+/// Write the separator and value of one record at depth one in a streaming JSON array.
+#[cfg(feature = "cli")]
+pub(crate) fn write_array_item(
+    value: &JsonValue,
+    first: bool,
+    indent: usize,
+    writer: &mut (impl Write + ?Sized),
+) -> io::Result<()> {
+    let mut output = IoOutput(writer);
+    output.text(if first { "[" } else { "," })?;
+    if indent > 0 {
+        output.text("\n")?;
+        push_indent(&mut output, 1, indent)?;
+    }
+    stringify_value_to_buf(value, indent, 1, &mut output)
 }
 
 /// The same formatter writes to an infallible String or a fallible I/O destination.
@@ -162,6 +179,7 @@ fn estimate_json_size(value: &JsonValue, indent: usize) -> usize {
 fn stringify_value_to_buf<O: JsonOutput>(
     value: &JsonValue,
     indent: usize,
+    base_depth: usize,
     buf: &mut O,
 ) -> std::result::Result<(), O::Error> {
     let mut next = Some(value);
@@ -189,7 +207,7 @@ fn stringify_value_to_buf<O: JsonOutput>(
             }
         }
 
-        let depth = stack.len();
+        let depth = base_depth + stack.len();
         let Some(frame) = stack.last_mut() else {
             return Ok(());
         };

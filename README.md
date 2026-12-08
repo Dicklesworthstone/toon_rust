@@ -540,11 +540,16 @@ toon response.toon --jsonl --array-path /data/records --expand-paths safe
 
 # Extract a named TOON array directly to JSON without building its records
 toon response.toon --stream --array-path /data/records --json-indent 0 -o records.json
+
+# Expand folded keys in each record while streaming a single JSON array
+toon response.toon --stream --array-path /data/records --expand-paths safe -o expanded.json
 ```
 
-When decoding, `--stream` retains the current input line, its pending events, and open-container state.
+When decoding with path expansion off, `--stream` retains the current input line, its pending events, and open-container state.
 Object members are emitted in source order, including repeated names; they are not merged.
-Use ordinary decoding for a single JSON document with object merging or safe path expansion.
+For a root or selected array, `--stream --expand-paths safe` resolves duplicate members and
+expands dotted keys within one record at a time. It writes those records as a single JSON
+array. Use ordinary decoding for safe expansion across an entire root object.
 `--no-strict` still controls TOON
 syntax and count validation. Use `--json-indent 0` for compact JSON, or a positive value
 for different output spacing. `--indent` continues to describe the TOON input; when
@@ -552,7 +557,7 @@ for different output spacing. `--indent` continues to describe the TOON input; w
 override also works with ordinary decoding, `--stats`, and `--expand-paths safe`.
 
 For stdout and special-file destinations, streaming decode flushes each completed JSON
-event before requesting more input. JSONL decode likewise flushes each complete record,
+event when expansion is off. JSONL decode and streaming array expansion flush each complete record,
 including when output is directed through `/dev/stdout` or a pipe. A producer can wait for
 the JSON prefix or record before sending the next input line. Regular output files remain
 buffered and are published atomically after the complete input succeeds; public library
@@ -613,16 +618,16 @@ their publication guarantees.
 Statistics count the complete raw source document and the selected published output once.
 
 For TOON, the pointer follows literal source keys before path expansion. `/a.b` selects a
-key named `a.b`; `/a/b` follows two nested objects. With `--jsonl`, `--expand-paths safe` resolves
+key named `a.b`; `/a/b` follows two nested objects. With either `--jsonl` or `--stream`, `--expand-paths safe` resolves
 dotted keys inside each selected record, and the original surrounding containers count
 toward the nesting limit. Skipped branches are not materialized for duplicate-object merges
 or path expansion, so selecting a raw path does not apply whole-document merge or expansion
 semantics to its ancestors.
 
-With `--stream`, selected TOON events go directly to the JSON writer. The current input line,
+With `--stream --expand-paths off`, selected TOON events go directly to the JSON writer. The current input line,
 pending events, and open containers must fit in memory; a complete selected record is not
 built. Output is a JSON array with the requested `--json-indent`, preserving repeated member
-names in source order. As with ordinary `--stream` decoding, safe path expansion is unavailable.
+names in source order.
 
 With `--fields '["id","name"]'`, either streamed JSON arrays or `--encode --jsonl` sources
 produce a compact table. Columns follow the supplied order, even if a record's keys arrive in

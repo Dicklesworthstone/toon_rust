@@ -43,10 +43,11 @@ pub struct Args {
     /// Stream decoding, or encode a JSON array with --array-length
     #[arg(
         long,
-        long_help = "Decode directly to JSON without retaining the document. When decoding, requires \
-         --expand-paths off. Object members are emitted in source order, including repeated \
-         keys; they are not merged. Supports --stats without buffering the document. \
-         Each decoded event is flushed to stdout or special files before requesting another event. \
+        long_help = "Decode directly to JSON. By default, object members are emitted in source order, \
+         including repeated keys, and each event is flushed to stdout or special files. \
+         With --expand-paths safe, decode a root array or --array-path selection one record at a time. \
+         Dotted paths expand and duplicate keys resolve within each record before it is written and flushed. \
+         Both modes support --stats and --json-indent. \
          For encoding, provide --array-length N or auto to read a JSON root array one element at a \
          time. Numeric counts emit expanded-list TOON, or a table with --fields, and are checked against the input. \
          Numeric counts publish the header and flush each completed record to stdout or special files before reading more input. \

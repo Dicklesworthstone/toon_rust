@@ -1440,11 +1440,7 @@ fn streaming_stats_count_repeated_members_without_merging() {
 fn streaming_decode_rejects_incompatible_modes_before_output() {
     let tmp = TempDir::new().unwrap();
     let output = tmp.path().join("output.json");
-    for flags in [
-        &["--stream", "--encode"][..],
-        &["--stream", "--decode", "--expand-paths", "safe"],
-        &["--stream"],
-    ] {
+    for flags in [&["--stream", "--encode"][..], &["--stream"]] {
         fs::write(&output, "previous document\n").unwrap();
         toon()
             .args(flags)
@@ -3112,8 +3108,21 @@ fn array_path_output_failures_retain_the_destination_context() {
 }
 
 #[test]
-fn array_path_jsonl_emits_records_before_the_wrapper_and_source_end() {
-    use std::io::{BufRead, BufReader, Read, Write};
+fn array_path_records_flush_before_the_wrapper_and_source_end() {
+    assert_records_flushed(
+        "--jsonl",
+        "{\"user\":{\"id\":1}}\n",
+        "{\"user\":{\"id\":2}}\n",
+    );
+    assert_records_flushed(
+        "--stream",
+        "[{\"user\":{\"id\":1}}",
+        ",{\"user\":{\"id\":2}}",
+    );
+}
+
+fn assert_records_flushed(mode: &str, first: &'static str, second: &str) {
+    use std::io::{Read, Write};
     use std::process::{Child, Command as ProcessCommand, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -3130,7 +3139,11 @@ fn array_path_jsonl_emits_records_before_the_wrapper_and_source_end() {
         ProcessCommand::new(env!("CARGO_BIN_EXE_toon"))
             .args([
                 "--decode",
-                "--jsonl",
+                mode,
+                "--expand-paths",
+                "safe",
+                "--json-indent",
+                "0",
                 "--array-path",
                 "/data/rows",
                 "--stats",
@@ -3145,21 +3158,21 @@ fn array_path_jsonl_emits_records_before_the_wrapper_and_source_end() {
     let output = child.0.stdout.take().unwrap();
     let (first_record, received) = mpsc::channel();
     let reading = std::thread::spawn(move || -> std::io::Result<String> {
-        let mut reader = BufReader::new(output);
-        let mut first = String::new();
-        reader.read_line(&mut first)?;
-        first_record.send(first).map_err(std::io::Error::other)?;
+        let mut reader = output;
+        let mut bytes = vec![0; first.len()];
+        reader.read_exact(&mut bytes)?;
+        first_record.send(bytes).map_err(std::io::Error::other)?;
         let mut remaining = String::new();
         reader.read_to_string(&mut remaining)?;
         Ok(remaining)
     });
     input
-        .write_all(b"meta: demo\ndata:\n  rows[2]{id}:\n    1\n")
+        .write_all(b"meta: demo\ndata:\n  rows[2]{user.id}:\n    1\n")
         .unwrap();
     input.flush().unwrap();
     assert_eq!(
         received.recv_timeout(Duration::from_secs(5)).unwrap(),
-        "{\"id\":1}\n",
+        first.as_bytes(),
         "the first selected record must be delivered while stdin and its wrappers remain open"
     );
     assert!(child.0.try_wait().unwrap().is_none());
@@ -3179,7 +3192,7 @@ fn array_path_jsonl_emits_records_before_the_wrapper_and_source_end() {
         !status.success(),
         "the unselected trailing array is malformed"
     );
-    assert_eq!(remaining, "{\"id\":2}\n");
+    assert_eq!(remaining, second);
     assert!(stderr.to_ascii_lowercase().contains("expected"), "{stderr}");
     assert!(!stderr.contains("Token estimates:"));
 }
@@ -3715,4 +3728,114 @@ mod inferred_layout {
                 .stderr(predicate::str::contains("Token estimates:").not());
         }
     }
+}
+
+#[test]
+fn streaming_safe_expansion_writes_resolved_json_arrays() {
+    let records =
+        "[2]:\n  - a.b: 1\n    a.c: 2\n    \"literal.key\": true\n  - id: 3\n    nested[2]: x,y";
+    for indent in ["0", "4"] {
+        let expected = toon()
+            .args([
+                "--decode",
+                "--expand-paths",
+                "safe",
+                "--json-indent",
+                indent,
+            ])
+            .write_stdin(records)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        for stats in [false, true] {
+            toon_with_stats(stats)
+                .args([
+                    "--decode",
+                    "--stream",
+                    "--expand-paths",
+                    "safe",
+                    "--json-indent",
+                    indent,
+                ])
+                .write_stdin(records)
+                .assert()
+                .success()
+                .stdout(expected.clone());
+            let wrapped = format!("meta: first\nrecords{records}\nend: true");
+            toon_with_stats(stats)
+                .args([
+                    "--decode",
+                    "--stream",
+                    "--expand-paths",
+                    "safe",
+                    "--array-path",
+                    "/records",
+                    "--json-indent",
+                    indent,
+                ])
+                .write_stdin(wrapped)
+                .assert()
+                .success()
+                .stdout(expected.clone());
+        }
+    }
+    for input in ["[0]:", "[0]{id}:"] {
+        toon()
+            .args(["--decode", "--stream", "--expand-paths", "safe"])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout("[]\n");
+    }
+}
+
+#[test]
+fn streaming_safe_expansion_rejects_non_arrays_and_preserves_files_on_late_errors() {
+    let args = [
+        "--decode",
+        "--stream",
+        "--expand-paths",
+        "safe",
+        "--json-indent",
+        "0",
+    ];
+    toon()
+        .args(args)
+        .write_stdin("a: 1")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("root TOON array"));
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("records.json");
+    fs::write(&path, b"previous").unwrap();
+    for input in [
+        "[2]:\n  - x: 1\n  - a: false\n    a.b: true",
+        "[1]{x}:\n  1\ntrailing: true",
+    ] {
+        toon()
+            .args(args)
+            .arg("-o")
+            .arg(&path)
+            .write_stdin(input)
+            .assert()
+            .failure();
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        toon()
+            .args(args)
+            .write_stdin(input)
+            .assert()
+            .failure()
+            .stdout("[{\"x\":1}");
+    }
+    toon()
+        .args(args)
+        .arg("--no-strict")
+        .write_stdin("[1]:\n  - a: false\n    a.b: true")
+        .assert()
+        .success()
+        .stdout("[{\"a\":{\"b\":true}}]\n");
 }

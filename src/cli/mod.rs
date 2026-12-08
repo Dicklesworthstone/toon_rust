@@ -355,11 +355,6 @@ fn encode_reader(
 }
 
 fn run_decode(args: &Args) -> Result<()> {
-    if args.stream && args.expand_paths == ExpandPathsArg::Safe {
-        return Err(ToonError::message(
-            "--stream cannot expand paths; omit --stream to use --expand-paths safe",
-        ));
-    }
     if args.jsonl && args.json_indent.is_some_and(|indent| indent > 0) {
         return Err(ToonError::message(
             "--jsonl requires compact JSON output; use --json-indent 0 or omit --json-indent",
@@ -420,28 +415,28 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
                 None => ToonError::stdout_write(error),
             };
             let decode = |reader: &mut dyn BufRead, writer: &mut dyn Write| {
-                if args.jsonl {
-                    if let Some(path) = args.array_path.as_deref() {
-                        write_jsonl_items(
-                            crate::decode_array_items_at_path_from_reader(
-                                reader,
+                if args.jsonl || args.expand_paths == ExpandPathsArg::Safe {
+                    let lines = reader_lines(reader, read_error);
+                    let items: Box<dyn Iterator<Item = Result<crate::JsonValue>> + '_> =
+                        if let Some(path) = args.array_path.as_deref() {
+                            Box::new(crate::decode_array_items_at_path_from_lines(
+                                lines,
                                 path,
                                 Some(options),
-                            )?,
-                            read_error,
-                            writer,
-                            &write_error,
-                            direct_output,
-                        )
-                    } else {
-                        write_jsonl_items(
-                            crate::decode_array_items_from_reader(reader, Some(options)),
-                            read_error,
-                            writer,
-                            &write_error,
-                            direct_output,
-                        )
-                    }
+                            )?)
+                        } else {
+                            Box::new(crate::decode::decode_array_items_from_lines(
+                                lines,
+                                Some(options),
+                            ))
+                        };
+                    write_json_records(
+                        items,
+                        (!args.jsonl).then_some(json_indent),
+                        writer,
+                        &write_error,
+                        direct_output,
+                    )
                 } else {
                     stream_decode_reader(
                         reader,
@@ -495,23 +490,37 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
     Ok(())
 }
 
-fn write_jsonl_items(
+/// A JSON array can close only after its source has validated the entire document.
+fn write_json_records(
     items: impl Iterator<Item = Result<crate::JsonValue>>,
-    read_error: &dyn Fn(io::Error) -> ToonError,
+    array_indent: Option<usize>,
     writer: &mut dyn Write,
     write_error: &dyn Fn(io::Error) -> ToonError,
     flush_records: bool,
 ) -> Result<()> {
+    let mut first = true;
     for item in items {
-        let item = item.map_err(|error| match error {
-            ToonError::Io { source, .. } => read_error(source),
-            error => error,
-        })?;
-        json_stringify::write_json(&item, 0, writer).map_err(write_error)?;
-        writer.write_all(b"\n").map_err(write_error)?;
+        let item = item?;
+        if let Some(indent) = array_indent {
+            json_stringify::write_array_item(&item, first, indent, writer).map_err(write_error)?;
+        } else {
+            json_stringify::write_json(&item, 0, writer).map_err(write_error)?;
+            writer.write_all(b"\n").map_err(write_error)?;
+        }
+        first = false;
         if flush_records {
             writer.flush().map_err(write_error)?;
         }
+    }
+    if let Some(indent) = array_indent {
+        let end = if first {
+            "[]"
+        } else if indent > 0 {
+            "\n]"
+        } else {
+            "]"
+        };
+        writer.write_all(end.as_bytes()).map_err(write_error)?;
     }
     Ok(())
 }
