@@ -362,6 +362,12 @@ impl IncrementalDecoder {
     }
 
     fn start_root(&mut self, line: ParsedLine) -> Result<()> {
+        // A structural line at positive depth cannot open a document. Without this
+        // check its indentation is discarded and siblings can be read as children.
+        // A lone scalar still permits surrounding token whitespace.
+        if self.strict && line.depth != 0 && is_key_value_content(&line.content) {
+            return Err(over_indented_line(&line, 0));
+        }
         if is_array_header_content(&line.content)
             && let Some(header) = parse_array_header_line(&line.content, DEFAULT_DELIMITER)?
         {
@@ -452,14 +458,20 @@ impl IncrementalDecoder {
     }
 
     fn key_value(&mut self, content: &str, base_depth: Depth, line_number: usize) -> Result<()> {
-        if let Some(mut parsed) = parse_array_header_line(content, DEFAULT_DELIMITER)?
-            && let Some(key) = parsed.header.key.take()
-        {
-            self.events.push_back(JsonStreamEvent::Key {
-                key,
-                was_quoted: parsed.header.key_was_quoted,
-            });
-            return self.start_array(parsed, base_depth, line_number);
+        if let Some(mut parsed) = parse_array_header_line(content, DEFAULT_DELIMITER)? {
+            if let Some(key) = parsed.header.key.take() {
+                self.events.push_back(JsonStreamEvent::Key {
+                    key,
+                    was_quoted: parsed.header.key_was_quoted,
+                });
+                return self.start_array(parsed, base_depth, line_number);
+            }
+            if self.strict {
+                return Err(ToonError::validation(
+                    line_number,
+                    "An array header in an object must have a field name",
+                ));
+            }
         }
         let (key, end, was_quoted) = parse_key_token(content, 0)?;
         self.events
@@ -1561,6 +1573,75 @@ mod tests {
                 assert!(stream.next().is_none());
                 assert!(stream.next().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn strict_decode_rejects_indented_structural_roots_before_emitting_events() {
+        for first in [
+            "  account: true",
+            "  outer:",
+            "  rows[1]: 7",
+            "  [1]:",
+            "  [1]: 7",
+            "  [1]{id}:",
+        ] {
+            let mut events = decode_stream_from_lines(
+                ["\u{feff}", first]
+                    .into_iter()
+                    .map(|s| Ok(s.to_owned()))
+                    .chain(std::iter::from_fn(|| {
+                        panic!("read past the invalid root: {first}")
+                    })),
+                None,
+            );
+            assert_eq!(
+                events.next().unwrap().unwrap_err().to_string(),
+                "Validation error at line 2: Over-indented line: expected depth 0, but found 1"
+            );
+            assert!(events.next().is_none());
+        }
+
+        let input = "  [1]:\n  - value";
+        assert!(crate::try_decode_from_reader(input.as_bytes(), None).is_err());
+        assert_eq!(decode_lax(input), decode("[1]: value"));
+        assert_eq!(decode("  42  "), decode("42"));
+    }
+
+    #[test]
+    fn anonymous_arrays_are_values_but_cannot_stand_in_for_object_fields() {
+        for (input, line) in [
+            ("config:\n  [2]: x,y", 2),
+            ("ok: true\n[0]:", 2),
+            ("ok: true\n[1]{id}:\n  1", 2),
+            ("[1]:\n  - ok: true\n    [0]:", 3),
+        ] {
+            let error = crate::try_decode_from_reader(input.as_bytes(), None).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Validation error at line {line}: An array header in an object must have a field name"
+                )
+            );
+        }
+        assert_eq!(
+            crate::try_decode(
+                "ok: true\n[2]: x,y",
+                Some(crate::DecodeOptions {
+                    strict: Some(false),
+                    ..Default::default()
+                })
+            )
+            .unwrap(),
+            crate::try_decode("ok: true\n\"[2]\": x,y", None).unwrap(),
+        );
+        for input in [
+            "[2]: x,y",
+            "[1]:\n  - [2]: x,y",
+            "\"[2]\": x,y",
+            "ok: true\n[abc]: x,y",
+        ] {
+            assert!(crate::try_decode(input, None).is_ok(), "{input}");
         }
     }
 
