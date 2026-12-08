@@ -19,6 +19,8 @@ pub mod ser;
 #[cfg(feature = "serde")]
 pub mod serde_helpers;
 pub mod shared;
+#[cfg(feature = "serde")]
+mod typed_stream;
 
 #[cfg(feature = "wasm")]
 pub mod wasm;
@@ -56,6 +58,8 @@ pub use options::{
 };
 #[cfg(feature = "serde")]
 pub use ser::{to_string, to_value, to_writer};
+#[cfg(feature = "serde")]
+pub use typed_stream::{deserialize_records, serialize_records};
 
 /// Convenience wrapper: parse JSON text and encode to TOON.
 ///

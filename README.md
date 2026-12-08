@@ -771,6 +771,53 @@ the complete surrounding source is still parsed before successful iterator exhau
 Missing paths, non-array targets and duplicate referenced members are errors. Construction
 failure, source error, first EOF and cancellation release owned source state.
 
+With the `serde` feature, `deserialize_records::<T>(values)` converts those semantic
+records directly into application types. `serialize_records(records)` converts fallible
+Rust records back into native values for any array encoder. Both adapters are lazy and
+retain only the current conversion. The decoding adapter accepts the existing root/selected
+TOON array, JSON array, and JSON Lines sources:
+
+```rust
+use serde::{Deserialize, Serialize};
+use toon::{
+    decode_array_items_at_path_from_reader, deserialize_records, serialize_records,
+    write_toon_from_object_rows,
+};
+
+#[derive(Deserialize, Serialize)]
+struct Record { id: u64, name: String }
+
+let input = b"payload:\n  rows[2]{id,name}:\n    7,Ada\n    9,Grace\ndone: true";
+let values = decode_array_items_at_path_from_reader(&input[..], "/payload/rows", None)?;
+let records = deserialize_records::<Record>(values).map(|record| {
+    record.map(|mut record| {
+        record.name.make_ascii_uppercase();
+        record
+    })
+});
+let mut output = Vec::new();
+write_toon_from_object_rows(
+    &["id", "name"], 2, serialize_records(records), None, &mut output,
+)?;
+assert_eq!(output, b"[2]{id,name}:\n  7,ADA\n  9,GRACE");
+# Ok::<(), toon::error::ToonError>(())
+```
+
+For unknown record counts or inferred compact layouts, pass the same serialized records
+to `write_toon_from_array_items_auto` or `write_toon_from_array_items_inferred` with
+caller-provided staging storage. Borrowed Rust records are also accepted by
+`serialize_records`; decoding records requires owned output types because the temporary
+native value is released after conversion.
+
+Construction invokes neither source conversion nor serialization. A type error, source
+error, or first EOF releases the source immediately and permanently ends iteration.
+New conversion errors include the record index, such as `/3/id`, relative to this stream;
+source errors retain their original paths and I/O payloads. Complete exhaustion still
+validates counts and the enclosing document's suffix. A late error cannot retract records
+already returned or bytes already written; use a staged encoder when output must wait for
+successful input completion. Selected input retains its original nesting ancestry, and
+output encoders independently validate the additional root-array container.
+
 To avoid building individual records, use `decode_array_stream_at_path_from_reader` or
 `decode_array_stream_at_path_from_lines` with `DecodeStreamOptions`. These checked constructors
 yield the selected array's raw `JsonStreamEvent`s, including its opening and closing events.
