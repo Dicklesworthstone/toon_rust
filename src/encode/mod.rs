@@ -39,6 +39,9 @@ pub fn encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> St
 
 /// Encode a JSON value to TOON, rejecting options that would corrupt its structure.
 ///
+/// Writes directly into the returned buffer, including wide table rows, inline arrays,
+/// and escaped strings. No additional complete output line is retained.
+///
 /// Input conversion runs even when options are invalid, so rejected owned trees can
 /// be discarded without recursive teardown. See [`try_encode_lines_iter`].
 ///
@@ -48,14 +51,11 @@ pub fn encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> St
 /// or calling the optional replacer. Option errors take precedence over excessive input
 /// nesting. Also rejects input or replacement values beyond the decoder's nesting limit.
 pub fn try_encode(input: impl Into<JsonValue>, options: Option<EncodeOptions>) -> Result<String> {
-    let mut output = String::new();
-    for (index, line) in try_encode_lines_iter(input, options)?.enumerate() {
-        if index > 0 {
-            output.push('\n');
-        }
-        output.push_str(&line);
-    }
-    Ok(output)
+    let mut output = Vec::new();
+    try_encode_lines_iter(input, options)?.write_to(&mut output)?;
+    String::from_utf8(output).map_err(|error| {
+        crate::error::ToonError::message(format!("Invalid UTF-8 in TOON output: {error}"))
+    })
 }
 
 /// Encode a JSON value to TOON lines.
