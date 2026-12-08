@@ -18,6 +18,8 @@ pub mod options;
 pub mod ser;
 #[cfg(feature = "serde")]
 pub mod serde_helpers;
+#[cfg(feature = "serde")]
+mod serde_value;
 pub mod shared;
 #[cfg(feature = "serde")]
 mod typed_stream;
@@ -91,6 +93,14 @@ pub type JsonPrimitive = StringOrNumberOrBoolOrNull;
 pub type JsonObject = Vec<(String, JsonValue)>;
 pub type JsonArray = Vec<JsonValue>;
 
+/// A TOON value with binary64 numbers and ordered object entries.
+///
+/// With the `serde` feature, typed records can contain dynamic `JsonValue` fields.
+/// Serde sees ordinary scalars, sequences, and string-keyed maps. Numeric input
+/// uses binary64 semantics. Quoted integers remain strings. Map deserialization
+/// preserves entries in the order supplied, including repeated names when the
+/// source exposes them. TOON text readers apply their usual duplicate resolution
+/// before typed conversion, and typed TOON writers reject repeated object keys.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
     Primitive(JsonPrimitive),
