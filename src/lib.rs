@@ -46,7 +46,9 @@ pub use encode::{
     write_toon_from_array_items_auto, write_toon_from_array_items_inferred, write_toon_from_events,
     write_toon_from_object_rows, write_toon_from_object_rows_auto, write_toon_from_rows,
 };
-pub use json::{json_stringify, write_json};
+pub use json::{
+    json_stringify, write_json, write_json_from_array_items, write_json_lines_from_items,
+};
 #[cfg(feature = "serde")]
 pub use json_input::{
     encode_json_reader, json_array_items_at_path_from_reader, json_array_items_from_reader,

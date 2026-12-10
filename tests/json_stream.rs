@@ -6,7 +6,8 @@ use toon::error::ToonError;
 use toon::json::json_stringify_lines;
 use toon::{
     JsonStreamEvent, JsonValue, StringOrNumberOrBoolOrNull, decode_stream_sync, encode,
-    encode_stream_events, json_stream_from_events, write_json_from_events, write_json_from_toon,
+    encode_stream_events, json_stream_from_events, write_json_from_array_items,
+    write_json_from_events, write_json_from_toon, write_json_lines_from_items,
 };
 
 #[test]
@@ -874,4 +875,476 @@ fn materialized_reader_resolves_paths_and_validates_the_whole_input() {
         toon::try_decode_from_reader(b"valid: true\nbad: \xff".as_slice(), None),
         Err(ToonError::Io { source, .. }) if source.kind() == io::ErrorKind::InvalidData
     ));
+}
+
+#[test]
+fn record_writers_preserve_canonical_bytes_and_repeated_members() {
+    let records = || {
+        [
+            JsonValue::Object(vec![
+                ("text".into(), JsonValue::from("雪😀\n\"\\\0")),
+                ("same".into(), JsonValue::from(1.0)),
+                ("same".into(), JsonValue::from(2.0)),
+                (
+                    "nested".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::from(true),
+                        JsonValue::Object(vec![("empty".into(), JsonValue::Array(vec![]))]),
+                    ]),
+                ),
+            ]),
+            JsonValue::Array(
+                [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0]
+                    .into_iter()
+                    .map(|value| {
+                        JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(value))
+                    })
+                    .collect(),
+            ),
+            JsonValue::Object(vec![]),
+        ]
+    };
+    let compact = r#"[{"text":"雪😀\n\"\\\u0000","same":1,"same":2,"nested":[true,{"empty":[]}]},[null,null,null,0],{}]"#;
+    let pretty = r#"[
+  {
+    "text": "雪😀\n\"\\\u0000",
+    "same": 1,
+    "same": 2,
+    "nested": [
+      true,
+      {
+        "empty": []
+      }
+    ]
+  },
+  [
+    null,
+    null,
+    null,
+    0
+  ],
+  {}
+]"#;
+    for (indent, expected) in [(0, compact), (2, pretty)] {
+        let mut output = Vec::new();
+        let writer: &mut dyn Write = &mut output;
+        write_json_from_array_items(records().map(Ok), indent, writer).unwrap();
+        assert_eq!(output, expected.as_bytes());
+    }
+    let mut output = Vec::new();
+    write_json_lines_from_items(records().map(Ok), &mut output).unwrap();
+    assert_eq!(
+        output,
+        concat!(
+            r#"{"text":"雪😀\n\"\\\u0000","same":1,"same":2,"nested":[true,{"empty":[]}]}"#,
+            "\n[null,null,null,0]\n{}\n"
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn record_writers_stop_at_first_eof_including_empty_sources() {
+    for jsonl in [false, true] {
+        for empty in [false, true] {
+            let polls = Cell::new(0);
+            let records = std::iter::from_fn(|| {
+                let poll = polls.get();
+                polls.set(poll + 1);
+                if poll == usize::from(!empty) {
+                    None
+                } else {
+                    // This deliberately nonfused source resumes after its first EOF.
+                    Some(Ok(JsonValue::from(true)))
+                }
+            });
+            let mut output = Vec::new();
+            if jsonl {
+                write_json_lines_from_items(records, &mut output).unwrap();
+                assert_eq!(output, if empty { b"".as_slice() } else { b"true\n" });
+            } else {
+                write_json_from_array_items(records, 0, &mut output).unwrap();
+                assert_eq!(output, if empty { b"[]".as_slice() } else { b"[true]" });
+            }
+            assert_eq!(polls.get(), if empty { 1 } else { 2 });
+        }
+    }
+}
+
+#[test]
+fn record_writers_expand_selected_toon_records_and_validate_the_wrapper_tail() {
+    let prefix = concat!(
+        "meta: ignored\ndata:\n  records[2]:\n",
+        "    - user.name: Ada\n      user.age: 7\n",
+        "    - \"literal.dot\": true\n      user.name: Lin\n"
+    );
+    let first = r#"{"user":{"name":"Ada","age":7}}"#;
+    let second = r#"{"literal.dot":true,"user":{"name":"Lin"}}"#;
+    for jsonl in [false, true] {
+        for valid_tail in [false, true] {
+            let input = format!(
+                "{prefix}tail: true\n{}",
+                if valid_tail { "" } else { "broken[2]: 1" }
+            );
+            let items = toon::decode_array_items_at_path_from_lines(
+                input.lines().map(|line| Ok(line.to_owned())),
+                "/data/records",
+                Some(toon::DecodeOptions {
+                    expand_paths: Some(toon::options::ExpandPathsMode::Safe),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let mut output = Vec::new();
+            let result = if jsonl {
+                write_json_lines_from_items(items, &mut output)
+            } else {
+                write_json_from_array_items(items, 0, &mut output)
+            };
+            assert_eq!(result.is_ok(), valid_tail);
+            let expected = if jsonl {
+                format!("{first}\n{second}\n")
+            } else {
+                format!("[{first},{second}{}", if valid_tail { "]" } else { "" })
+            };
+            assert_eq!(output, expected.as_bytes());
+            if let Err(error) = result {
+                assert!(error.to_string().contains("Expected 2"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn record_writers_finish_each_record_through_short_and_interrupted_writes() {
+    struct ShortWrites {
+        bytes: Rc<Cell<usize>>,
+        interrupt: bool,
+    }
+    impl Write for ShortWrites {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let written = bytes.len().min(2);
+            self.bytes.set(self.bytes.get() + written);
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("the caller owns flushing")
+        }
+    }
+
+    const RECORDS: usize = 1_000;
+    for jsonl in [false, true] {
+        let bytes = Rc::new(Cell::new(0));
+        let progress = Rc::clone(&bytes);
+        let mut index = 0;
+        let records = std::iter::from_fn(move || {
+            // The seven-byte JSON string plus its prefix/LF must be fully written.
+            assert_eq!(progress.get(), index * 8, "read ahead of the current record");
+            if index == RECORDS {
+                return None;
+            }
+            index += 1;
+            Some(Ok(JsonValue::from("雪\n")))
+        });
+        let mut writer = ShortWrites {
+            bytes: Rc::clone(&bytes),
+            interrupt: false,
+        };
+        if jsonl {
+            write_json_lines_from_items(records, &mut writer).unwrap();
+        } else {
+            write_json_from_array_items(records, 0, &mut writer).unwrap();
+        }
+        assert_eq!(bytes.get(), RECORDS * 8 + usize::from(!jsonl));
+    }
+}
+
+#[test]
+fn record_writers_preserve_destination_failures_and_stop_before_the_next_record() {
+    #[derive(Debug)]
+    struct DestinationFailure;
+    impl std::fmt::Display for DestinationFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("record destination failed")
+        }
+    }
+    impl std::error::Error for DestinationFailure {}
+
+    struct FailingWriter {
+        output: Vec<u8>,
+        capacity: usize,
+        failed: bool,
+    }
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(!self.failed, "destination called after its terminal error");
+            if self.output.len() == self.capacity {
+                self.failed = true;
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, DestinationFailure));
+            }
+            let count = bytes.len().min(self.capacity - self.output.len());
+            self.output.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("the caller owns flushing")
+        }
+    }
+
+    for jsonl in [false, true] {
+        // Fail before the record, within it, and on its LF or the final array bracket.
+        for capacity in [0, 4, if jsonl { 5 } else { 6 }] {
+            let polls = Cell::new(0);
+            let expected_polls = 1 + usize::from(!jsonl && capacity == 6);
+            let records = std::iter::from_fn(|| {
+                polls.set(polls.get() + 1);
+                assert!(polls.get() <= expected_polls, "source read ahead of output");
+                (polls.get() == 1).then(|| Ok(JsonValue::from("abc")))
+            });
+            let mut writer = FailingWriter {
+                output: Vec::new(),
+                capacity,
+                failed: false,
+            };
+            let result = if jsonl {
+                write_json_lines_from_items(records, &mut writer)
+            } else {
+                write_json_from_array_items(records, 0, &mut writer)
+            };
+            let ToonError::Io {
+                operation,
+                path,
+                source,
+            } = result.unwrap_err()
+            else {
+                panic!("destination error lost its I/O payload");
+            };
+            assert_eq!(
+                operation,
+                if jsonl {
+                    "Failed to write JSON Lines"
+                } else {
+                    "Failed to write JSON record array"
+                }
+            );
+            assert!(path.is_none());
+            assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+            assert!(source.get_ref().unwrap().is::<DestinationFailure>());
+            let expected = if jsonl {
+                b"\"abc\"\n".as_slice()
+            } else {
+                b"[\"abc\"]"
+            };
+            assert_eq!(writer.output, expected[..capacity]);
+            assert_eq!(polls.get(), expected_polls);
+        }
+    }
+}
+
+#[test]
+fn record_writers_return_source_errors_without_relabeling_or_closing_the_array() {
+    #[derive(Debug)]
+    struct SourceFailure;
+    impl std::fmt::Display for SourceFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("record source failed")
+        }
+    }
+    impl std::error::Error for SourceFailure {}
+
+    for jsonl in [false, true] {
+        let polls = Cell::new(0);
+        let items = [
+            Ok(JsonValue::from(true)),
+            Err(ToonError::io(
+                "original source operation",
+                Some(std::path::PathBuf::from("records.toon")),
+                io::Error::other(SourceFailure),
+            )),
+            Ok(JsonValue::from(false)),
+        ]
+        .into_iter()
+        .inspect(|_| {
+            polls.set(polls.get() + 1);
+            assert!(polls.get() <= 2, "polled after source failure");
+        });
+        let mut output = Vec::new();
+        let result = if jsonl {
+            write_json_lines_from_items(items, &mut output)
+        } else {
+            write_json_from_array_items(items, 0, &mut output)
+        };
+        let ToonError::Io {
+            operation,
+            path,
+            source,
+        } = result.unwrap_err()
+        else {
+            panic!("source I/O error was replaced");
+        };
+        assert_eq!(operation, "original source operation");
+        assert_eq!(path.as_deref(), Some(std::path::Path::new("records.toon")));
+        assert!(source.get_ref().unwrap().is::<SourceFailure>());
+        assert_eq!(output, if jsonl { b"true\n" } else { b"[true" });
+        assert_eq!(polls.get(), 2);
+
+        let items = [Err(ToonError::parse(19, "invalid first record"))];
+        let mut output = b"existing".to_vec();
+        let result = if jsonl {
+            write_json_lines_from_items(items, &mut output)
+        } else {
+            write_json_from_array_items(items, 2, &mut output)
+        };
+        assert!(matches!(
+            result,
+            Err(ToonError::Parse { line: 19, message }) if message == "invalid first record"
+        ));
+        assert_eq!(output, b"existing");
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn record_writers_compose_with_borrowed_typed_sources() {
+    #[derive(serde::Serialize)]
+    struct Record<'a> {
+        id: u32,
+        name: &'a str,
+        active: bool,
+    }
+    let records = [
+        Record {
+            id: 7,
+            name: "Ada",
+            active: true,
+        },
+        Record {
+            id: 9,
+            name: "雪",
+            active: false,
+        },
+    ];
+    let mut array = Vec::new();
+    write_json_from_array_items(
+        toon::serialize_records(records.iter().map(Ok)),
+        0,
+        &mut array,
+    )
+    .unwrap();
+    assert_eq!(
+        array,
+        r#"[{"id":7,"name":"Ada","active":true},{"id":9,"name":"雪","active":false}]"#
+            .as_bytes()
+    );
+    let mut lines = Vec::new();
+    write_json_lines_from_items(toon::serialize_records(records.iter().map(Ok)), &mut lines)
+        .unwrap();
+    assert_eq!(
+        lines,
+        concat!(
+            r#"{"id":7,"name":"Ada","active":true}"#,
+            "\n",
+            r#"{"id":9,"name":"雪","active":false}"#,
+            "\n"
+        )
+        .as_bytes()
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn record_writers_dispose_deep_values_on_success_and_output_failure() {
+    const CHILD: &str = "TOON_RECORD_WRITER_DEEP_TEST";
+    const NAME: &str = "record_writers_dispose_deep_values_on_success_and_output_failure";
+    const COMPLETED: &str = "deep record writer checks completed";
+    if std::env::var(CHILD).ok().as_deref() == Some(NAME) {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                struct Sink {
+                    output: Vec<u8>,
+                    fail: bool,
+                }
+                impl Write for Sink {
+                    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                        if self.fail && self.output.len() == 100 {
+                            return Err(io::Error::from_raw_os_error(32));
+                        }
+                        let count = if self.fail {
+                            bytes.len().min(100 - self.output.len())
+                        } else {
+                            bytes.len()
+                        };
+                        self.output.extend_from_slice(&bytes[..count]);
+                        Ok(count)
+                    }
+
+                    fn flush(&mut self) -> io::Result<()> {
+                        panic!("the caller owns flushing")
+                    }
+                }
+
+                const DEPTH: usize = 20_000;
+                for jsonl in [false, true] {
+                    for fail in [false, true] {
+                        let mut value = JsonValue::from(true);
+                        for _ in 0..DEPTH {
+                            value = JsonValue::Array(vec![value]);
+                        }
+                        let mut sink = Sink {
+                            output: Vec::new(),
+                            fail,
+                        };
+                        let result = if jsonl {
+                            write_json_lines_from_items([Ok(value)], &mut sink)
+                        } else {
+                            write_json_from_array_items([Ok(value)], 0, &mut sink)
+                        };
+                        if fail {
+                            assert!(matches!(
+                                result,
+                                Err(ToonError::Io { source, .. })
+                                    if source.raw_os_error() == Some(32)
+                            ));
+                            assert_eq!(sink.output, vec![b'['; 100]);
+                        } else {
+                            result.unwrap();
+                            let opens = DEPTH + usize::from(!jsonl);
+                            let end = sink.output.len() - usize::from(jsonl);
+                            assert_eq!(sink.output.len(), 2 * DEPTH + 6 - usize::from(jsonl));
+                            assert!(sink.output[..opens].iter().all(|&byte| byte == b'['));
+                            assert_eq!(&sink.output[opens..opens + 4], b"true");
+                            assert!(sink.output[opens + 4..end].iter().all(|&byte| byte == b']'));
+                            if jsonl {
+                                assert_eq!(sink.output.last(), Some(&b'\n'));
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        println!("{COMPLETED}");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD, NAME)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(COMPLETED));
 }

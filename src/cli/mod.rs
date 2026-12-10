@@ -430,12 +430,12 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
                                 Some(options),
                             ))
                         };
-                    write_json_records(
+                    json_stringify::write_json_records_with_error_context(
                         items,
                         (!args.jsonl).then_some(json_indent),
                         writer,
-                        &write_error,
                         direct_output,
+                        write_error,
                     )
                 } else {
                     stream_decode_reader(
@@ -486,41 +486,6 @@ fn run_streaming_decode(args: &Args, options: DecodeOptions, json_indent: usize)
     }
     if args.stats {
         report_stats(output_count.estimate(), input_count.estimate());
-    }
-    Ok(())
-}
-
-/// A JSON array can close only after its source has validated the entire document.
-fn write_json_records(
-    items: impl Iterator<Item = Result<crate::JsonValue>>,
-    array_indent: Option<usize>,
-    writer: &mut dyn Write,
-    write_error: &dyn Fn(io::Error) -> ToonError,
-    flush_records: bool,
-) -> Result<()> {
-    let mut first = true;
-    for item in items {
-        let item = item?;
-        if let Some(indent) = array_indent {
-            json_stringify::write_array_item(&item, first, indent, writer).map_err(write_error)?;
-        } else {
-            json_stringify::write_json(&item, 0, writer).map_err(write_error)?;
-            writer.write_all(b"\n").map_err(write_error)?;
-        }
-        first = false;
-        if flush_records {
-            writer.flush().map_err(write_error)?;
-        }
-    }
-    if let Some(indent) = array_indent {
-        let end = if first {
-            "[]"
-        } else if indent > 0 {
-            "\n]"
-        } else {
-            "]"
-        };
-        writer.write_all(end.as_bytes()).map_err(write_error)?;
     }
     Ok(())
 }

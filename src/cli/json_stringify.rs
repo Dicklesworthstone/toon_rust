@@ -1,11 +1,14 @@
 //! JSON text output over the native value model, without optional dependencies.
 //!
-//! Both outputs share iterative traversal and escaping. Object entries retain their
-//! stored order, including repeated names, and numbers use JavaScript binary64 text.
+//! Value and record outputs share iterative traversal and escaping. Object entries retain
+//! their stored order, including repeated names, and numbers use JavaScript binary64 text.
 //! Nonfinite numbers become null and negative zero becomes zero. Indent zero selects
-//! compact output; positive values select spaces per level. No final newline is added.
+//! compact output; positive values select spaces per level. JSON Lines records end in LF;
+//! other outputs do not add a final newline.
 
 use crate::JsonValue;
+use crate::encode::normalize::discard_value;
+use crate::error::{Result, ToonError};
 use std::convert::Infallible;
 use std::io::{self, Write};
 
@@ -49,9 +52,130 @@ pub fn write_json(
     stringify_value_to_buf(value, indent, 0, &mut IoOutput(writer))
 }
 
+/// Write fallible native records as a JSON array without collecting the source.
+///
+/// No count or staging storage is required. Each record is written completely before
+/// requesting the next; only that value and traversal frames proportional to its nesting
+/// are retained. Strings and keys are escaped directly to the writer. Formatting matches
+/// [`write_json`] for an array of the same records, including compact or indented output.
+/// The empty source writes `[]`. The caller controls flushing and any final newline.
+///
+/// Compose this with a semantic TOON array reader to resolve duplicate members and expand
+/// dotted paths per record, or with `serialize_records` when the `serde` feature
+/// is enabled. This writer preserves each supplied value's member order and repeated keys;
+/// it does not itself merge members or expand paths. Owned records are disposed of
+/// iteratively on success, failure, or unwinding, including arbitrarily deep native values.
+///
+/// The first EOF ends the source. The closing bracket is written only after successful
+/// exhaustion, so a semantic reader still validates counts and the complete document tail.
+/// Errors stop further input requests and output writes. Earlier bytes cannot be retracted;
+/// stage output separately when publication must be atomic.
+///
+/// # Errors
+///
+/// Source errors pass through unchanged. Output errors retain their original I/O payload
+/// with output-specific context. A failure may leave an incomplete JSON prefix.
+///
+/// ```
+/// use toon::{decode_array_items_from_reader, write_json_from_array_items};
+///
+/// let input = b"[2]{id,name}:\n  7,Ada\n  9,Grace";
+/// let items = decode_array_items_from_reader(&input[..], None);
+/// let mut output = Vec::new();
+/// write_json_from_array_items(items, 0, &mut output)?;
+/// assert_eq!(output, br#"[{"id":7,"name":"Ada"},{"id":9,"name":"Grace"}]"#);
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn write_json_from_array_items(
+    items: impl IntoIterator<Item = Result<JsonValue>>,
+    indent: usize,
+    writer: &mut (impl Write + ?Sized),
+) -> Result<()> {
+    write_json_records_with_error_context(items, Some(indent), writer, false, |error| {
+        ToonError::io("Failed to write JSON record array", None, error)
+    })
+}
+
+/// Write one compact JSON value and an LF terminator per fallible native record.
+///
+/// This shares [`write_json_from_array_items`]'s per-record demand, formatting, ownership,
+/// and error behavior. An empty source writes no bytes. Embedded newlines and control
+/// characters are escaped, so every successfully written record occupies one physical
+/// line. The caller controls flushing; buffer file destinations to coalesce small writes.
+///
+/// Drain the source through this writer to validate any record counts and document suffix.
+/// A late source error may follow complete records already written, while a destination
+/// error can interrupt the current record. Use separate staging for atomic publication.
+///
+/// # Errors
+///
+/// Source errors pass through unchanged. Output errors preserve their I/O payload with
+/// output-specific context. No more records or bytes are requested after an error.
+///
+/// ```
+/// use toon::{JsonValue, write_json_lines_from_items};
+///
+/// let mut output = Vec::new();
+/// write_json_lines_from_items([Ok(JsonValue::from("first\nsecond")), Ok(JsonValue::from(7_i64))],
+///                             &mut output)?;
+/// assert_eq!(output, b"\"first\\nsecond\"\n7\n");
+/// # Ok::<(), toon::error::ToonError>(())
+/// ```
+pub fn write_json_lines_from_items(
+    items: impl IntoIterator<Item = Result<JsonValue>>,
+    writer: &mut (impl Write + ?Sized),
+) -> Result<()> {
+    write_json_records_with_error_context(items, None, writer, false, |error| {
+        ToonError::io("Failed to write JSON Lines", None, error)
+    })
+}
+
+/// Share record framing with the CLI's direct-output flush and I/O-context policies.
+pub(crate) fn write_json_records_with_error_context(
+    items: impl IntoIterator<Item = Result<JsonValue>>,
+    array_indent: Option<usize>,
+    writer: &mut (impl Write + ?Sized),
+    flush_records: bool,
+    write_error: impl Fn(io::Error) -> ToonError,
+) -> Result<()> {
+    struct Record(JsonValue);
+    impl Drop for Record {
+        fn drop(&mut self) {
+            let value =
+                std::mem::replace(&mut self.0, JsonValue::Primitive(crate::JsonPrimitive::Null));
+            discard_value(value);
+        }
+    }
+
+    let mut first = true;
+    for item in items {
+        let item = Record(item?);
+        if let Some(indent) = array_indent {
+            write_array_item(&item.0, first, indent, writer).map_err(&write_error)?;
+        } else {
+            write_json(&item.0, 0, writer).map_err(&write_error)?;
+            writer.write_all(b"\n").map_err(&write_error)?;
+        }
+        first = false;
+        if flush_records {
+            writer.flush().map_err(&write_error)?;
+        }
+    }
+    if let Some(indent) = array_indent {
+        let end = if first {
+            "[]"
+        } else if indent > 0 {
+            "\n]"
+        } else {
+            "]"
+        };
+        writer.write_all(end.as_bytes()).map_err(write_error)?;
+    }
+    Ok(())
+}
+
 /// Write the separator and value of one record at depth one in a streaming JSON array.
-#[cfg(feature = "cli")]
-pub(crate) fn write_array_item(
+fn write_array_item(
     value: &JsonValue,
     first: bool,
     indent: usize,

@@ -776,6 +776,46 @@ the complete surrounding source is still parsed before successful iterator exhau
 Missing paths, non-array targets and duplicate referenced members are errors. Construction
 failure, source error, first EOF and cancellation release owned source state.
 
+Semantic records can stream to JSON without collecting an enclosing array. Use
+`write_json_from_array_items(items, indent, writer)` for a single JSON array or
+`write_json_lines_from_items(items, writer)` for one compact JSON value per line. Both
+accept fallible `JsonValue` iterators and are available in the zero-dependency core.
+They work with root or selected TOON array readers, generated or filtered values, and
+the JSON and typed record adapters when their features are enabled:
+
+```rust
+use toon::{
+    DecodeOptions, decode_array_items_at_path_from_reader, write_json_from_array_items,
+};
+use toon::options::ExpandPathsMode;
+
+let input = b"data:\n  records[2]:\n    - user.name: Ada\n    - user.name: Grace\ndone: true";
+let options = DecodeOptions {
+    expand_paths: Some(ExpandPathsMode::Safe),
+    ..Default::default()
+};
+let records = decode_array_items_at_path_from_reader(&input[..], "/data/records", Some(options))?;
+let mut output = Vec::new();
+write_json_from_array_items(records, 0, &mut output)?;
+assert_eq!(output, br#"[{"user":{"name":"Ada"}},{"user":{"name":"Grace"}}]"#);
+# Ok::<(), toon::error::ToonError>(())
+```
+
+No output count or staging file is needed. Each current record is completely written and
+released before the next is requested. Array output uses the same compact or pretty
+formatting as `write_json`; JSON Lines escapes embedded newlines and ends every record
+with LF. Empty input produces `[]` or no JSON Lines records, respectively. The writers
+preserve the supplied values' object order and repeated keys; semantic decoding performs
+duplicate resolution and path expansion before those values arrive.
+
+The array closes only after successful source exhaustion, including any late wrapper or
+count validation. Source errors keep their category and I/O payload; output errors carry
+destination context. A late error can leave partial output, so use separate staging when
+publication must be atomic. Library writers leave flushing to the caller. The CLI uses
+the same formatter and still flushes completed records to direct destinations. Only the
+current record and iterative traversal state are retained; even deeply nested native
+records are disposed of without recursive destruction.
+
 With the `serde` feature, `deserialize_records::<T>(values)` converts those semantic
 records directly into application types. `serialize_records(records)` converts fallible
 Rust records back into native values for any array encoder. Both adapters are lazy and
