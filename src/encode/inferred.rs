@@ -31,10 +31,12 @@ use super::{
 /// record. Once the source ends, only the selected encodings are copied to `writer`.
 /// Temporary storage therefore grows with the encoded input, and publication waits for EOF.
 ///
-/// Staging begins at its current position. Existing prefix and trailing bytes are excluded
-/// from output. Staging is flushed and rewound before publication. The caller owns both
-/// storage objects and controls destination flushing and any final newline. The first EOF
-/// ends the source permanently. No more records or writes are requested after an error.
+/// Staging begins at its current position and must honor overwrites after seeking.
+/// Append-only files cannot stage nonempty sources and are rejected before publication.
+/// Existing prefix and trailing bytes are excluded from output. Staging is flushed and
+/// rewound before publication. The caller owns both storage objects and controls destination
+/// flushing and any final newline. The first EOF ends the source permanently. No more
+/// records or writes are requested after an error.
 ///
 /// # Errors
 ///
@@ -91,14 +93,7 @@ where
     staging
         .flush()
         .map_err(|error| staging_error("flush", error))?;
-    let position = staging
-        .stream_position()
-        .map_err(|error| staging_error("seek", error))?;
-    if position != end {
-        return Err(invalid_staging(
-            "Staging storage did not retain the encoded records",
-        ));
-    }
+    check_position(staging, end)?;
     seek_to(staging, start)?;
     layout.write_header(length, &options, writer)?;
     publish_records(
@@ -239,9 +234,11 @@ fn stage_record(
     layout: &InferredLayout,
     options: &ResolvedEncodeOptions,
 ) -> Result<u64> {
+    let header_end = frame_end(start, 0, 0)?;
     staging
         .write_all(&[0; FRAME_BYTES])
         .map_err(|error| staging_error("write", error))?;
+    check_position(staging, header_end)?;
     let (compact, expanded) = {
         let mut output = StagingWrites {
             writer: &mut *staging,
@@ -265,6 +262,7 @@ fn stage_record(
         (compact, output.written - compact)
     };
     let end = frame_end(start, compact, expanded)?;
+    check_position(staging, end)?;
     seek_to(staging, start)?;
     let mut header = [0_u8; FRAME_BYTES];
     header[..8].copy_from_slice(&compact.to_le_bytes());
@@ -272,6 +270,9 @@ fn stage_record(
     staging
         .write_all(&header)
         .map_err(|error| staging_error("write", error))?;
+    // Append-mode files report successful seeks but direct this write to EOF. Check
+    // its actual ending position before the next seek can conceal the misplaced header.
+    check_position(staging, header_end)?;
     seek_to(staging, end)?;
     Ok(end)
 }
@@ -286,6 +287,22 @@ fn frame_end(start: u64, compact: u64, expanded: u64) -> Result<u64> {
 
 fn invalid_staging(message: &str) -> ToonError {
     staging_error("read", io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+fn check_position(staging: &mut (impl Seek + ?Sized), expected: u64) -> Result<()> {
+    let position = staging
+        .stream_position()
+        .map_err(|error| staging_error("seek", error))?;
+    if position != expected {
+        return Err(staging_error(
+            "seek",
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TOON staging storage did not retain the encoded records at their expected positions",
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn seek_to(staging: &mut (impl Seek + ?Sized), position: u64) -> Result<()> {
@@ -740,6 +757,159 @@ mod tests {
         assert_eq!(staging.data.get_ref().last(), Some(&b'X'));
         assert!(staging.largest_write <= WRITE_CHUNK_BYTES);
         assert!(output.largest_write <= WRITE_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn append_only_staging_is_rejected_before_publication_even_at_eof() {
+        struct AppendStage {
+            data: Cursor<Vec<u8>>,
+            reads: usize,
+        }
+
+        impl Write for AppendStage {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                // Match a File opened with append(true): reads/seeks use the cursor,
+                // but every write goes to EOF regardless of the requested position.
+                self.data.set_position(self.data.get_ref().len() as u64);
+                self.data.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Read for AppendStage {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                self.data.read(bytes)
+            }
+        }
+
+        impl Seek for AppendStage {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.data.seek(position)
+            }
+        }
+
+        for (prefix, start) in [
+            (&b""[..], 0),
+            (&b"old prefix"[..], 0),
+            (&b"old prefix"[..], 3),
+            (&b"old prefix"[..], 10),
+        ] {
+            let mut staging = AppendStage {
+                data: Cursor::new(prefix.to_vec()),
+                reads: 0,
+            };
+            staging.data.set_position(start);
+            let polls = Cell::new(0);
+            let source = std::iter::from_fn(|| {
+                polls.set(polls.get() + 1);
+                match polls.get() {
+                    1 => Some(Ok(true)),
+                    2 => None,
+                    _ => panic!("source polled after EOF"),
+                }
+            });
+            let mut output = b"existing destination".to_vec();
+            let error = write_toon_from_array_items_inferred(
+                source,
+                None,
+                &mut staging,
+                &mut output,
+            )
+            .unwrap_err();
+            let ToonError::Io {
+                operation, source, ..
+            } = error
+            else {
+                panic!("expected an incompatible staging position error");
+            };
+            assert_eq!(operation, "Failed to seek TOON staging storage");
+            assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(polls.get(), 1);
+            assert_eq!(staging.reads, 0, "invalid staging was replayed");
+            assert_eq!(output, b"existing destination");
+            assert_eq!(&staging.data.get_ref()[..prefix.len()], prefix);
+        }
+    }
+
+    #[test]
+    fn late_staging_position_errors_preserve_payload_and_destination() {
+        struct PositionFailure {
+            data: Cursor<Vec<u8>>,
+            queries: usize,
+            fail_on: usize,
+        }
+
+        impl Write for PositionFailure {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(self.queries < self.fail_on, "write after staging failure");
+                self.data.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("flush after staging failure")
+            }
+        }
+
+        impl Read for PositionFailure {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("invalid staging must not be replayed")
+            }
+        }
+
+        impl Seek for PositionFailure {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                assert!(self.queries < self.fail_on, "seek after staging failure");
+                self.data.seek(position)
+            }
+
+            fn stream_position(&mut self) -> io::Result<u64> {
+                self.queries += 1;
+                assert!(self.queries <= self.fail_on, "query after staging failure");
+                if self.queries == self.fail_on {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, IoFailure))
+                } else {
+                    Ok(self.data.position())
+                }
+            }
+        }
+
+        // The initial query succeeds. Fail after the placeholder, body, or patched header.
+        for fail_on in 2..=4 {
+            let mut staging = PositionFailure {
+                data: Cursor::new(Vec::new()),
+                queries: 0,
+                fail_on,
+            };
+            let polls = Cell::new(0);
+            let records = std::iter::from_fn(|| {
+                polls.set(polls.get() + 1);
+                assert_eq!(polls.get(), 1, "read another record after staging failure");
+                Some(Ok(true))
+            });
+            let mut output = b"existing destination".to_vec();
+            let error = write_toon_from_array_items_inferred(
+                records,
+                None,
+                &mut staging,
+                &mut output,
+            )
+            .unwrap_err();
+            let ToonError::Io {
+                operation, source, ..
+            } = error
+            else {
+                panic!("original staging I/O error expected");
+            };
+            assert_eq!(operation, "Failed to seek TOON staging storage");
+            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+            assert!(source.get_ref().unwrap().is::<IoFailure>());
+            assert_eq!(polls.get(), 1);
+            assert_eq!(output, b"existing destination");
+        }
     }
 
     #[test]
