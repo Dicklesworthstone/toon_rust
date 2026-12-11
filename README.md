@@ -1488,6 +1488,40 @@ appear once; errors, EOF, and cancellation release the source and stop further p
 Individual source polls, headers, cells, allocations, and cancellation teardown still run
 synchronously.
 
+For an asynchronous byte source implementing `asupersync::io::AsyncRead`, use
+`toon::decode::decode_stream_from_async_reader(reader, options)` for structural events,
+or `try_decode_from_async_reader(reader, options).await` for a complete value with
+duplicate-object merging and optional safe path expansion. Neither requires `Unpin`.
+`AsyncReaderLines::new(reader)` exposes the same byte framing for record selection:
+
+```rust
+use asupersync::io::AsyncRead;
+use asupersync::stream::StreamExt;
+use toon::decode::{AsyncDecodeArrayStream, AsyncReaderLines};
+use toon::error::Result;
+
+async fn count_received_records(reader: impl AsyncRead) -> Result<usize> {
+    let lines = AsyncReaderLines::new(reader);
+    let mut records = AsyncDecodeArrayStream::try_at_path(lines, "/payload/rows", None)?;
+    let mut count = 0;
+    while let Some(record) = records.next().await {
+        record?;
+        count += 1;
+    }
+    Ok(count)
+}
+```
+
+The framing adapter retains one physical line and an 8 KiB read buffer. It handles
+split UTF-8, BOM and CRLF framing, short reads, genuine readiness waits, and interrupted
+reads. The first EOF releases the source before returning an unterminated final line;
+I/O and invalid-UTF-8 errors appear once with their original source information.
+Reads and buffered line delivery yield cooperatively, even when a source is always ready.
+An unfinished line is validated as UTF-8 only at LF or EOF, so an intervening input I/O
+failure retains precedence. Cancelling a pending `next()` call preserves framing state
+when the adapter is retained. Dropping the adapter stops reading and discards its private
+read-ahead; whole-value decoding still retains the resulting value in memory.
+
 Use `AsyncDecodeArrayStream::try_at_path(lines, "/payload/rows", options)` to select
 records inside a wrapped TOON document without retaining the surrounding document.
 The pointer is validated and owned at construction. Selection follows literal source

@@ -27,7 +27,8 @@ pub use reader::{decode_stream_from_reader, try_decode_from_reader};
 #[cfg(feature = "async-stream")]
 pub use async_decode::{
     AsyncDecodeArrayEventStream, AsyncDecodeArrayStream, AsyncDecodeLineStream, AsyncDecodeStream,
-    decode_stream_async, try_decode_async, try_decode_from_async_lines, try_decode_stream_async,
+    AsyncReaderLines, decode_stream_async, decode_stream_from_async_reader, try_decode_async,
+    try_decode_from_async_lines, try_decode_from_async_reader, try_decode_stream_async,
 };
 
 /// Try to decode a TOON string into a JSON value, returning a Result.

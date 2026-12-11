@@ -27,15 +27,210 @@ use crate::decode::array_items::{ArrayItemBuilder, ArrayItemStep, ArraySelection
 use crate::decode::decoders::{
     DecodeAdvance, DecodeStep, DecodeStream, IncrementalDecoder, ResultLines,
 };
-use crate::error::Result;
+use crate::error::{Result, ToonError};
 use crate::options::{DecodeOptions, DecodeStreamOptions, resolve_decode_options};
 use crate::shared::array_path::ArrayPath;
+use asupersync::io::{AsyncRead, ReadBuf};
 use asupersync::stream::{Stream, StreamExt};
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 /// Bound event delivery, row validation, and blank-line scans between scheduler handoffs.
 const STEPS_PER_YIELD: usize = 64;
+
+/// Read UTF-8 physical lines from an asynchronous byte source.
+///
+/// This adapter connects byte readers to [`AsyncDecodeLineStream`],
+/// [`AsyncDecodeArrayStream`], and [`AsyncDecodeArrayEventStream`]. Construction performs
+/// no reads. The reader is pinned internally, so it need not implement [`Unpin`]. Each
+/// yielded line excludes its LF but retains any CR or initial BOM for the shared scanner.
+/// Empty input and a trailing LF do not manufacture a final empty line.
+///
+/// Memory retains one physical line and an 8 KiB read buffer. Read-ahead is limited to
+/// that buffer, and input is polled only after its buffered bytes have been consumed.
+/// Reads, chunk scans, and line delivery share a persistent cooperative budget, including
+/// immediately ready short reads and interrupted reads. A complete line's UTF-8 validation
+/// and allocation still run synchronously; a physical line must fit in memory.
+///
+/// The first EOF releases the reader before returning any final unterminated line.
+/// I/O and UTF-8 errors are yielded once, release the source and incomplete line, and fuse
+/// the stream. UTF-8 is checked only at LF or EOF, preserving an original I/O failure that
+/// interrupts an unfinished line. Dropping the adapter stops all reads; privately buffered
+/// bytes are discarded, so retaining this adapter is necessary to resume after cancellation.
+///
+/// ```
+/// use asupersync::io::AsyncRead;
+/// use asupersync::stream::StreamExt;
+/// use toon::decode::{AsyncDecodeArrayStream, AsyncReaderLines};
+/// use toon::error::Result;
+///
+/// async fn count_records(reader: impl AsyncRead) -> Result<usize> {
+///     let lines = AsyncReaderLines::new(reader);
+///     let mut records = AsyncDecodeArrayStream::try_at_path(lines, "/data/records", None)?;
+///     let mut count = 0;
+///     while let Some(record) = records.next().await {
+///         record?;
+///         count += 1;
+///     }
+///     Ok(count)
+/// }
+/// ```
+pub struct AsyncReaderLines<R: AsyncRead> {
+    reader: Option<Pin<Box<R>>>,
+    buffer: Box<[u8; crate::encode::primitives::WRITE_CHUNK_BYTES]>,
+    position: usize,
+    filled: usize,
+    line: Vec<u8>,
+    steps: usize,
+}
+
+impl<R: AsyncRead> AsyncReaderLines<R> {
+    /// Pin the reader without reading or validating any input.
+    #[must_use]
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader: Some(Box::pin(reader)),
+            buffer: Box::new([0; crate::encode::primitives::WRITE_CHUNK_BYTES]),
+            position: 0,
+            filled: 0,
+            line: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    fn fail(&mut self, source: io::Error) -> Poll<Option<Result<String>>> {
+        self.reader = None;
+        self.line = Vec::new();
+        self.position = 0;
+        self.filled = 0;
+        Poll::Ready(Some(Err(ToonError::io(
+            "Failed to read TOON input",
+            None,
+            source,
+        ))))
+    }
+
+    fn finish_line(&mut self) -> Poll<Option<Result<String>>> {
+        match String::from_utf8(std::mem::take(&mut self.line)) {
+            Ok(line) => Poll::Ready(Some(Ok(line))),
+            Err(error) => self.fail(io::Error::new(io::ErrorKind::InvalidData, error)),
+        }
+    }
+}
+
+impl<R: AsyncRead> Stream for AsyncReaderLines<R> {
+    type Item = Result<String>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.reader.is_none() {
+            return Poll::Ready(None);
+        }
+        loop {
+            if this.steps == STEPS_PER_YIELD {
+                this.steps = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.steps += 1;
+            if this.position < this.filled {
+                let available = &this.buffer[this.position..this.filled];
+                if let Some(end) = available.iter().position(|&byte| byte == b'\n') {
+                    this.line.extend_from_slice(&available[..end]);
+                    this.position += end + 1;
+                    return this.finish_line();
+                }
+                this.line.extend_from_slice(available);
+                this.position = this.filled;
+                continue;
+            }
+
+            let offered = this.buffer.as_ptr();
+            let mut buffer = ReadBuf::new(this.buffer.as_mut_slice());
+            let result = this
+                .reader
+                .as_mut()
+                .expect("active line reader owns its source")
+                .as_mut()
+                .poll_read(cx, &mut buffer);
+            let filled = buffer.filled();
+            // ReadBuf can be replaced by a provider. Only accept bytes actually written
+            // into the offered buffer, so foreign data cannot bypass the read-ahead bound.
+            let in_place = filled.is_empty()
+                || (filled.as_ptr() == offered
+                    && filled.len() <= crate::encode::primitives::WRITE_CHUNK_BYTES);
+            let count = filled.len();
+            if let Poll::Ready(Err(error)) = result {
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return this.fail(error);
+                }
+                if !in_place {
+                    return this.fail(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "asynchronous reader replaced the destination buffer",
+                    ));
+                }
+                this.position = 0;
+                this.filled = count;
+                continue;
+            }
+            if !in_place {
+                return this.fail(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "asynchronous reader replaced the destination buffer",
+                ));
+            }
+            if count > 0 {
+                // Asupersync readers may report in-place progress with Pending. Consume
+                // that progress before polling again, just like a successful short read.
+                this.position = 0;
+                this.filled = count;
+                continue;
+            }
+            if result.is_pending() {
+                this.steps = 0;
+                return Poll::Pending;
+            }
+            this.reader = None;
+            return if this.line.is_empty() {
+                Poll::Ready(None)
+            } else {
+                this.finish_line()
+            };
+        }
+    }
+}
+
+/// Decode an asynchronous byte reader into TOON structural events.
+///
+/// Shares all validation and backpressure behavior with [`AsyncDecodeLineStream`].
+/// [`AsyncReaderLines`] handles bounded byte buffering, UTF-8 framing, and source errors.
+/// Construction performs no reads. Drain the stream to validate the complete input.
+#[must_use]
+pub fn decode_stream_from_async_reader<R: AsyncRead>(
+    reader: R,
+    options: Option<DecodeStreamOptions>,
+) -> AsyncDecodeLineStream<AsyncReaderLines<R>> {
+    AsyncDecodeLineStream::new(AsyncReaderLines::new(reader), options)
+}
+
+/// Decode an asynchronous byte reader into a value with semantic duplicate resolution.
+///
+/// Input is read incrementally through [`AsyncReaderLines`]; value construction and safe
+/// path expansion use the same cooperative engine as [`try_decode_from_async_lines`].
+/// The resulting value is retained in memory. The reader need not implement [`Unpin`].
+///
+/// # Errors
+///
+/// Propagates original input I/O errors, invalid UTF-8, TOON validation errors, and
+/// path-expansion conflicts. An error stops source consumption immediately.
+pub async fn try_decode_from_async_reader(
+    reader: impl AsyncRead,
+    options: Option<DecodeOptions>,
+) -> Result<crate::JsonValue> {
+    try_decode_from_async_lines(AsyncReaderLines::new(reader), options).await
+}
 
 /// Async stream that yields `JsonStreamEvent` items from TOON input lines.
 ///
@@ -3103,5 +3298,679 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::{
+        AsyncDecodeArrayStream, AsyncReaderLines, decode_stream_from_async_reader,
+        try_decode_from_async_reader,
+    };
+    use crate::JsonValue;
+    use crate::error::{Result, ToonError};
+    use crate::options::{DecodeOptions, DecodeStreamOptions, ExpandPathsMode};
+    use asupersync::io::{AsyncRead, ReadBuf};
+    use asupersync::stream::{Stream, StreamExt};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::io;
+    use std::marker::PhantomPinned;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[derive(Clone, Copy)]
+    enum Progress {
+        Ready,
+        Pending,
+        Interrupted,
+    }
+
+    enum Action {
+        Bytes {
+            bytes: Vec<u8>,
+            offset: usize,
+            progress: Progress,
+        },
+        Pending,
+        Interrupted,
+        Eof,
+        Error(io::Error),
+        Foreign(Option<io::Error>),
+    }
+
+    impl Action {
+        fn bytes(bytes: &[u8], progress: Progress) -> Self {
+            Self::Bytes {
+                bytes: bytes.to_vec(),
+                offset: 0,
+                progress,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        polls: Cell<usize>,
+        bytes: Cell<usize>,
+        dropped: Cell<bool>,
+    }
+
+    // Interior mutation permits a genuinely !Unpin, non-Send source without unsafe code.
+    struct Reader {
+        actions: RefCell<VecDeque<Action>>,
+        chunk: usize,
+        probe: Rc<Probe>,
+        _pinned: PhantomPinned,
+    }
+
+    impl Reader {
+        fn new(actions: impl IntoIterator<Item = Action>, chunk: usize) -> (Self, Rc<Probe>) {
+            assert_ne!(chunk, 0);
+            let probe = Rc::new(Probe::default());
+            (
+                Self {
+                    actions: RefCell::new(actions.into_iter().collect()),
+                    chunk,
+                    probe: Rc::clone(&probe),
+                    _pinned: PhantomPinned,
+                },
+                probe,
+            )
+        }
+    }
+
+    impl AsyncRead for Reader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.as_ref().get_ref();
+            this.probe.polls.set(this.probe.polls.get() + 1);
+            let action = this
+                .actions
+                .borrow_mut()
+                .pop_front()
+                .expect("reader polled beyond its scripted terminal action");
+            match action {
+                Action::Bytes {
+                    bytes,
+                    offset,
+                    progress,
+                } => {
+                    let count = (bytes.len() - offset)
+                        .min(this.chunk)
+                        .min(buffer.remaining());
+                    buffer.put_slice(&bytes[offset..offset + count]);
+                    this.probe.bytes.set(this.probe.bytes.get() + count);
+                    if offset + count < bytes.len() {
+                        this.actions.borrow_mut().push_front(Action::Bytes {
+                            bytes,
+                            offset: offset + count,
+                            progress,
+                        });
+                    }
+                    match progress {
+                        Progress::Ready => Poll::Ready(Ok(())),
+                        Progress::Pending => Poll::Pending,
+                        Progress::Interrupted => {
+                            Poll::Ready(Err(io::ErrorKind::Interrupted.into()))
+                        }
+                    }
+                }
+                Action::Pending => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Action::Interrupted => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
+                Action::Eof => Poll::Ready(Ok(())),
+                Action::Error(error) => Poll::Ready(Err(error)),
+                Action::Foreign(error) => {
+                    // A provider can safely replace ReadBuf with unrelated static storage.
+                    let bytes = Box::leak(Box::new([0_u8; 1]));
+                    let mut foreign = ReadBuf::new(bytes);
+                    foreign.put_slice(b"x");
+                    *buffer = foreign;
+                    error.map_or(Poll::Pending, |error| Poll::Ready(Err(error)))
+                }
+            }
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.probe.dropped.set(true);
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..100_000 {
+            if let Poll::Ready(item) = Pin::new(&mut *stream).poll_next(&mut context) {
+                return item;
+            }
+        }
+        panic!("reader failed to make progress");
+    }
+
+    fn collect<S: Stream<Item = Result<T>> + Unpin, T>(mut stream: S) -> Result<Vec<T>> {
+        let mut values = Vec::new();
+        while let Some(value) = next(&mut stream) {
+            values.push(value?);
+        }
+        Ok(values)
+    }
+
+    fn run<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..100_000 {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+        panic!("decode future failed to make progress");
+    }
+
+    #[derive(Debug)]
+    struct InputFailure(&'static str);
+
+    impl std::fmt::Display for InputFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for InputFailure {}
+
+    fn assert_original_error(error: ToonError) {
+        let ToonError::Io {
+            operation,
+            path,
+            source,
+        } = error
+        else {
+            panic!("original input error lost: {error}");
+        };
+        assert_eq!(operation, "Failed to read TOON input");
+        assert_eq!(path, None);
+        assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            source
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<InputFailure>()
+                .unwrap()
+                .0,
+            "input marker",
+        );
+    }
+
+    fn original_error() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, InputFailure("input marker"))
+    }
+
+    fn require_send<T: Send>(_: T) {}
+
+    #[test]
+    fn async_reader_preserves_split_utf8_bom_crlf_and_pending_progress() {
+        let input = "\u{feff}name: 猫\r\nemoji: 🦀\r\n\r\nlast: true";
+        let expected = ["\u{feff}name: 猫\r", "emoji: 🦀\r", "\r", "last: true"];
+        for progress in [Progress::Ready, Progress::Pending, Progress::Interrupted] {
+            let (reader, probe) = Reader::new(
+                [
+                    Action::Pending,
+                    Action::Interrupted,
+                    Action::bytes(input.as_bytes(), progress),
+                    Action::Eof,
+                    Action::bytes(b"must not resurrect", Progress::Ready),
+                ],
+                1,
+            );
+            let mut lines = AsyncReaderLines::new(reader);
+            assert_eq!(probe.polls.get(), 0, "construction must not read");
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut context = Context::from_waker(&waker);
+            assert!(Pin::new(&mut lines).poll_next(&mut context).is_pending());
+            assert_eq!(
+                probe.polls.get(),
+                1,
+                "genuine Pending must return immediately"
+            );
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            assert_eq!(collect(lines).unwrap(), expected);
+            assert_eq!(probe.bytes.get(), input.len());
+            assert!(probe.dropped.get());
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn async_byte_decoding_matches_semantics_options_and_depth_limits() {
+        let inputs = [
+            "\u{feff}rows[2]{id,name}:\r\n  7,猫\r\n  9,🦀\r\ndone: true",
+            "a:\n  first: 1\na:\n  second: 2",
+            "\"a.b\": 1\na.b: 2",
+            "a: 1\na.b: 2\na: 3",
+            "[2]: 1",
+            "[3\t]: \t1\t\r\n",
+            "[0]:\ntrailing: true",
+        ];
+        for input in inputs {
+            for strict in [true, false] {
+                let stream_options = Some(DecodeStreamOptions {
+                    indent: None,
+                    strict: Some(strict),
+                });
+                let expected =
+                    crate::decode_stream_from_reader(input.as_bytes(), stream_options.clone())
+                        .collect::<Result<Vec<_>>>()
+                        .map_err(|error| error.to_string());
+                let (reader, probe) = Reader::new(
+                    [
+                        Action::bytes(input.as_bytes(), Progress::Ready),
+                        Action::Eof,
+                    ],
+                    3,
+                );
+                let actual = collect(decode_stream_from_async_reader(reader, stream_options))
+                    .map_err(|error| error.to_string());
+                assert_eq!(actual, expected, "event input={input:?}, strict={strict}");
+                assert!(probe.dropped.get());
+
+                for expansion in [ExpandPathsMode::Off, ExpandPathsMode::Safe] {
+                    let options = Some(DecodeOptions {
+                        strict: Some(strict),
+                        expand_paths: Some(expansion),
+                        ..Default::default()
+                    });
+                    let expected = crate::try_decode_from_reader(input.as_bytes(), options.clone())
+                        .map_err(|error| error.to_string());
+                    let (reader, probe) = Reader::new(
+                        [
+                            Action::bytes(input.as_bytes(), Progress::Ready),
+                            Action::Eof,
+                        ],
+                        3,
+                    );
+                    let actual = run(try_decode_from_async_reader(reader, options))
+                        .map_err(|error| error.to_string());
+                    assert_eq!(
+                        actual, expected,
+                        "input={input:?}, strict={strict}, expansion={expansion:?}"
+                    );
+                    assert!(probe.dropped.get());
+                }
+            }
+        }
+
+        for depth in [127, 128] {
+            let mut input = String::new();
+            for level in 0..depth - 1 {
+                input.push_str(&"  ".repeat(level));
+                input.push_str("nested:\n");
+            }
+            input.push_str(&"  ".repeat(depth - 1));
+            input.push_str("leaf: true");
+            let expected = crate::try_decode_from_reader(input.as_bytes(), None)
+                .map_err(|error| error.to_string());
+            assert_eq!(expected.is_ok(), depth == 127);
+            let (reader, _) = Reader::new(
+                [
+                    Action::bytes(input.as_bytes(), Progress::Ready),
+                    Action::Eof,
+                ],
+                11,
+            );
+            assert_eq!(
+                run(try_decode_from_async_reader(reader, None)).map_err(|error| error.to_string()),
+                expected
+            );
+        }
+
+        require_send(AsyncReaderLines::new(std::io::Cursor::new(b"x: 1")));
+        require_send(try_decode_from_async_reader(
+            std::io::Cursor::new(b"x: 1"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn async_reader_first_eof_releases_input_before_unterminated_line() {
+        let (reader, probe) = Reader::new(
+            [
+                Action::bytes(b"last line", Progress::Ready),
+                Action::Eof,
+                Action::bytes(b"resurrected", Progress::Ready),
+            ],
+            usize::MAX,
+        );
+        let mut lines = AsyncReaderLines::new(reader);
+        assert_eq!(next(&mut lines).unwrap().unwrap(), "last line");
+        assert!(
+            probe.dropped.get(),
+            "EOF must release the source before line delivery"
+        );
+        let polls = probe.polls.get();
+        for _ in 0..3 {
+            assert!(next(&mut lines).is_none());
+        }
+        assert_eq!(probe.polls.get(), polls);
+
+        for (input, expected) in [
+            ("", vec![]),
+            ("\n", vec![""]),
+            ("a\n", vec!["a"]),
+            ("a\n\n", vec!["a", ""]),
+            ("a\r", vec!["a\r"]),
+        ] {
+            let mut actions = Vec::new();
+            if !input.is_empty() {
+                actions.push(Action::bytes(input.as_bytes(), Progress::Ready));
+            }
+            actions.push(Action::Eof);
+            let (reader, probe) = Reader::new(actions, 1);
+            assert_eq!(
+                collect(AsyncReaderLines::new(reader)).unwrap(),
+                expected,
+                "{input:?}"
+            );
+            assert!(probe.dropped.get());
+        }
+    }
+
+    #[test]
+    fn async_reader_preserves_original_io_and_incomplete_utf8_error_precedence() {
+        for unfinished in [b"unfinished".as_slice(), b"invalid\xff", b"partial\xf0\x9f"] {
+            let (reader, probe) = Reader::new(
+                [
+                    Action::bytes(b"complete\n", Progress::Ready),
+                    Action::bytes(unfinished, Progress::Ready),
+                    Action::Error(original_error()),
+                    Action::bytes(b"must not read", Progress::Ready),
+                ],
+                usize::MAX,
+            );
+            let mut lines = AsyncReaderLines::new(reader);
+            assert_eq!(next(&mut lines).unwrap().unwrap(), "complete");
+            assert_original_error(next(&mut lines).unwrap().unwrap_err());
+            assert!(probe.dropped.get());
+            let polls = probe.polls.get();
+            assert!(next(&mut lines).is_none());
+            assert_eq!(probe.polls.get(), polls);
+        }
+
+        for input in [b"bad\xff\n".as_slice(), b"bad\xf0\x9f"] {
+            let (reader, probe) =
+                Reader::new([Action::bytes(input, Progress::Ready), Action::Eof], 1);
+            let mut lines = AsyncReaderLines::new(reader);
+            let ToonError::Io { source, .. } = next(&mut lines).unwrap().unwrap_err() else {
+                panic!("invalid UTF-8 must retain input I/O context");
+            };
+            assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+            assert!(source.get_ref().unwrap().is::<std::string::FromUtf8Error>());
+            assert!(probe.dropped.get());
+            assert!(next(&mut lines).is_none());
+        }
+
+        let (reader, probe) = Reader::new(
+            [
+                Action::bytes(b"valid: 1\nbroken: ", Progress::Ready),
+                Action::Error(original_error()),
+            ],
+            usize::MAX,
+        );
+        assert_original_error(run(try_decode_from_async_reader(reader, None)).unwrap_err());
+        assert!(probe.dropped.get());
+    }
+
+    #[test]
+    fn async_reader_rejects_foreign_buffers_without_hiding_provider_failure() {
+        for fatal in [false, true] {
+            let (reader, probe) = Reader::new(
+                [
+                    Action::Foreign(fatal.then(original_error)),
+                    Action::bytes(b"must not read", Progress::Ready),
+                ],
+                usize::MAX,
+            );
+            let mut lines = AsyncReaderLines::new(reader);
+            let error = next(&mut lines).unwrap().unwrap_err();
+            if fatal {
+                assert_original_error(error);
+            } else {
+                let ToonError::Io { source, .. } = error else {
+                    panic!("foreign buffer must be an input I/O error");
+                };
+                assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+            }
+            assert!(probe.dropped.get());
+            assert!(next(&mut lines).is_none());
+            assert_eq!(probe.polls.get(), 1);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn async_reader_bounds_prefetch_and_cooperates_on_long_and_ready_lines() {
+        let input = format!("first\n{}", "buffered\n".repeat(10_000));
+        let (reader, probe) = Reader::new(
+            [
+                Action::bytes(input.as_bytes(), Progress::Ready),
+                Action::Eof,
+            ],
+            usize::MAX,
+        );
+        let mut lines = AsyncReaderLines::new(reader);
+        assert_eq!(probe.polls.get(), 0);
+        assert_eq!(next(&mut lines).unwrap().unwrap(), "first");
+        assert!(
+            probe.bytes.get() <= 8_192,
+            "one line must not consume the document"
+        );
+        let polls = probe.polls.get();
+        for _ in 0..20 {
+            assert_eq!(next(&mut lines).unwrap().unwrap(), "buffered");
+        }
+        assert_eq!(
+            probe.polls.get(),
+            polls,
+            "consume buffered lines before another read"
+        );
+        drop(lines);
+        assert!(probe.dropped.get());
+
+        let length = 2 * 1024 * 1024;
+        let mut input = vec![b'x'; length];
+        input.push(b'\n');
+        let (reader, probe) = Reader::new(
+            [Action::bytes(&input, Progress::Ready), Action::Eof],
+            usize::MAX,
+        );
+        let mut lines = AsyncReaderLines::new(reader);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut lines).poll_next(&mut context).is_pending());
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        assert!(probe.bytes.get() > 0 && probe.bytes.get() < length);
+        let line = next(&mut lines).unwrap().unwrap();
+        assert_eq!(line.as_bytes(), &input[..length]);
+        assert!(next(&mut lines).is_none());
+        assert!(probe.dropped.get());
+
+        let (reader, probe) = Reader::new(
+            [Action::bytes(&[b'\n'; 4_096], Progress::Ready), Action::Eof],
+            usize::MAX,
+        );
+        let mut lines = AsyncReaderLines::new(reader);
+        let mut delivered = 0;
+        loop {
+            match Pin::new(&mut lines).poll_next(&mut context) {
+                Poll::Ready(Some(Ok(line))) => {
+                    assert_eq!(line, "");
+                    delivered += 1;
+                }
+                Poll::Pending => break,
+                other => panic!("ready-line source did not yield before exhaustion: {other:?}"),
+            }
+        }
+        assert!(delivered > 0 && delivered < 4_096);
+        assert_eq!(probe.polls.get(), 1);
+    }
+
+    #[test]
+    fn async_reader_cancellation_preserves_retained_state_and_stops_owned_sources() {
+        let actions = || {
+            [
+                Action::bytes(b"\xf0", Progress::Ready),
+                Action::Pending,
+                Action::bytes(b"\x9f\xa6\x80\n", Progress::Ready),
+                Action::Eof,
+            ]
+        };
+        let (reader, probe) = Reader::new(actions(), usize::MAX);
+        let mut lines = AsyncReaderLines::new(reader);
+        let mut context = Context::from_waker(Waker::noop());
+        {
+            let mut request = lines.next();
+            assert!(Pin::new(&mut request).poll(&mut context).is_pending());
+        }
+        assert_eq!(probe.bytes.get(), 1);
+        assert_eq!(next(&mut lines).unwrap().unwrap(), "🦀");
+        assert!(next(&mut lines).is_none());
+        assert!(probe.dropped.get());
+
+        let (reader, probe) = Reader::new(actions(), usize::MAX);
+        let mut lines = AsyncReaderLines::new(reader);
+        assert!(Pin::new(&mut lines).poll_next(&mut context).is_pending());
+        let polls = probe.polls.get();
+        drop(lines);
+        assert!(probe.dropped.get());
+        assert_eq!(probe.polls.get(), polls);
+
+        let (reader, probe) = Reader::new([Action::Eof], 1);
+        drop(try_decode_from_async_reader(reader, None));
+        assert_eq!(probe.polls.get(), 0);
+        assert!(probe.dropped.get());
+
+        let interruptions = std::iter::repeat_with(|| Action::Interrupted).take(2_048);
+        let (reader, probe) = Reader::new(interruptions.chain([Action::Eof]), 1);
+        let mut lines = AsyncReaderLines::new(reader);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut lines).poll_next(&mut context).is_pending());
+        assert!(probe.polls.get() > 0 && probe.polls.get() < 2_048);
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        drop(lines);
+        assert!(probe.dropped.get());
+    }
+
+    #[test]
+    fn async_byte_reader_composes_selected_semantic_and_typed_records() {
+        let input = "payload:\n  rows[2]{id,user.name}:\n    7,Ada\n    9,Grace\ntail: true";
+        let (reader, probe) = Reader::new(
+            [
+                Action::bytes(input.as_bytes(), Progress::Pending),
+                Action::Eof,
+            ],
+            5,
+        );
+        let options = Some(DecodeOptions {
+            expand_paths: Some(ExpandPathsMode::Safe),
+            ..Default::default()
+        });
+        let rows = AsyncDecodeArrayStream::try_at_path(
+            AsyncReaderLines::new(reader),
+            "/payload/rows",
+            options.clone(),
+        )
+        .unwrap();
+        let actual = collect(rows).unwrap();
+        let expected = [(7.0, "Ada"), (9.0, "Grace")].map(|(id, name)| {
+            JsonValue::Object(vec![
+                ("id".to_string(), JsonValue::from(id)),
+                (
+                    "user".to_string(),
+                    JsonValue::Object(vec![("name".to_string(), JsonValue::from(name))]),
+                ),
+            ])
+        });
+        assert_eq!(actual, expected);
+        assert!(probe.dropped.get());
+
+        #[cfg(feature = "serde")]
+        {
+            #[derive(Debug, PartialEq, serde::Deserialize)]
+            struct User {
+                name: String,
+            }
+            #[derive(Debug, PartialEq, serde::Deserialize)]
+            struct Row {
+                id: u32,
+                user: User,
+            }
+            let typed = actual
+                .into_iter()
+                .map(crate::from_value::<Row>)
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                typed,
+                [
+                    Row {
+                        id: 7,
+                        user: User {
+                            name: "Ada".to_string()
+                        }
+                    },
+                    Row {
+                        id: 9,
+                        user: User {
+                            name: "Grace".to_string()
+                        }
+                    },
+                ]
+            );
+        }
+
+        let input = input.replace("tail: true", "tail[2]: 1");
+        let (reader, probe) = Reader::new(
+            [
+                Action::bytes(input.as_bytes(), Progress::Ready),
+                Action::Eof,
+            ],
+            7,
+        );
+        let mut rows = AsyncDecodeArrayStream::try_at_path(
+            AsyncReaderLines::new(reader),
+            "/payload/rows",
+            options,
+        )
+        .unwrap();
+        assert_eq!(next(&mut rows).unwrap().unwrap(), expected[0]);
+        assert_eq!(next(&mut rows).unwrap().unwrap(), expected[1]);
+        assert!(
+            next(&mut rows).unwrap().is_err(),
+            "selected records must not hide an invalid tail"
+        );
+        assert!(probe.dropped.get());
+        assert!(next(&mut rows).is_none());
     }
 }
