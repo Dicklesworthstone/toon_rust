@@ -10,6 +10,8 @@ pub mod error;
 #[path = "cli/json_stringify.rs"]
 pub mod json;
 #[cfg(feature = "serde")]
+mod json_document;
+#[cfg(feature = "serde")]
 mod json_input;
 #[path = "cli/json_stream.rs"]
 pub mod json_stream;
@@ -49,6 +51,8 @@ pub use encode::{
 pub use json::{
     json_stringify, write_json, write_json_from_array_items, write_json_lines_from_items,
 };
+#[cfg(feature = "serde")]
+pub use json_document::write_toon_from_json_document;
 #[cfg(feature = "serde")]
 pub use json_input::{
     encode_json_reader, json_array_items_at_path_from_reader, json_array_items_from_reader,

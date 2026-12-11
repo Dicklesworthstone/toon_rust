@@ -141,8 +141,10 @@ pub(crate) fn write_json_records_with_error_context(
     struct Record(JsonValue);
     impl Drop for Record {
         fn drop(&mut self) {
-            let value =
-                std::mem::replace(&mut self.0, JsonValue::Primitive(crate::JsonPrimitive::Null));
+            let value = std::mem::replace(
+                &mut self.0,
+                JsonValue::Primitive(crate::JsonPrimitive::Null),
+            );
             discard_value(value);
         }
     }

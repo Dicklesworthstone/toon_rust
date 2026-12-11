@@ -813,13 +813,9 @@ mod tests {
                 }
             });
             let mut output = b"existing destination".to_vec();
-            let error = write_toon_from_array_items_inferred(
-                source,
-                None,
-                &mut staging,
-                &mut output,
-            )
-            .unwrap_err();
+            let error =
+                write_toon_from_array_items_inferred(source, None, &mut staging, &mut output)
+                    .unwrap_err();
             let ToonError::Io {
                 operation, source, ..
             } = error
@@ -891,13 +887,9 @@ mod tests {
                 Some(Ok(true))
             });
             let mut output = b"existing destination".to_vec();
-            let error = write_toon_from_array_items_inferred(
-                records,
-                None,
-                &mut staging,
-                &mut output,
-            )
-            .unwrap_err();
+            let error =
+                write_toon_from_array_items_inferred(records, None, &mut staging, &mut output)
+                    .unwrap_err();
             let ToonError::Io {
                 operation, source, ..
             } = error

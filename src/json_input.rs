@@ -32,7 +32,7 @@ pub fn parse_json_str(input: &str) -> serde_json::Result<serde_json::Value> {
 ///
 /// Scratch space is one numeric token, reused between numbers, plus the container stack.
 /// An individual JSON number may be arbitrarily long; no complete document is buffered.
-struct JsonNumberReader<R> {
+pub struct JsonNumberReader<R> {
     source: R,
     number: Vec<u8>,
     offset: usize,
@@ -52,7 +52,7 @@ enum JsonScanState {
 }
 
 impl<R> JsonNumberReader<R> {
-    const fn new(source: R) -> Self {
+    pub(crate) const fn new(source: R) -> Self {
         Self {
             source,
             number: Vec::new(),

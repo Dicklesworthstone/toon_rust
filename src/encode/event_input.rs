@@ -7,7 +7,9 @@ use crate::JsonStreamEvent;
 use crate::decode::event_builder::EventValidator;
 use crate::decode::parser::MAX_DECLARED_ARRAY_LENGTH;
 use crate::error::{Result, ToonError};
-use crate::options::{EncodeOptions, KeyFoldingMode, try_resolve_encode_options};
+use crate::options::{
+    EncodeOptions, KeyFoldingMode, ResolvedEncodeOptions, try_resolve_encode_options,
+};
 
 use super::primitives::{ToonWriter, format_header};
 
@@ -142,19 +144,24 @@ struct EventEncoder {
     output: EventOutput,
 }
 
+pub fn prepare_event_encoding(options: Option<EncodeOptions>) -> Result<ResolvedEncodeOptions> {
+    let options = try_resolve_encode_options(options)?;
+    if options.replacer.is_some() {
+        return Err(ToonError::message(
+            "Replacers are not supported when encoding structural events",
+        ));
+    }
+    if options.key_folding != KeyFoldingMode::Off {
+        return Err(ToonError::message(
+            "Key folding is not supported when encoding structural events",
+        ));
+    }
+    Ok(options)
+}
+
 impl EventEncoder {
     fn new(options: Option<EncodeOptions>) -> Result<Self> {
-        let options = try_resolve_encode_options(options)?;
-        if options.replacer.is_some() {
-            return Err(ToonError::message(
-                "Replacers are not supported when encoding structural events",
-            ));
-        }
-        if options.key_folding != KeyFoldingMode::Off {
-            return Err(ToonError::message(
-                "Key folding is not supported when encoding structural events",
-            ));
-        }
+        let options = prepare_event_encoding(options)?;
         Ok(Self {
             validator: EventValidator::default(),
             output: EventOutput {

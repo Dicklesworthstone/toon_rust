@@ -896,9 +896,7 @@ fn record_writers_preserve_canonical_bytes_and_repeated_members() {
             JsonValue::Array(
                 [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0]
                     .into_iter()
-                    .map(|value| {
-                        JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(value))
-                    })
+                    .map(|value| JsonValue::Primitive(StringOrNumberOrBoolOrNull::Number(value)))
                     .collect(),
             ),
             JsonValue::Object(vec![]),
@@ -1044,7 +1042,11 @@ fn record_writers_finish_each_record_through_short_and_interrupted_writes() {
         let mut index = 0;
         let records = std::iter::from_fn(move || {
             // The seven-byte JSON string plus its prefix/LF must be fully written.
-            assert_eq!(progress.get(), index * 8, "read ahead of the current record");
+            assert_eq!(
+                progress.get(),
+                index * 8,
+                "read ahead of the current record"
+            );
             if index == RECORDS {
                 return None;
             }
@@ -1085,7 +1087,10 @@ fn record_writers_preserve_destination_failures_and_stop_before_the_next_record(
             assert!(!self.failed, "destination called after its terminal error");
             if self.output.len() == self.capacity {
                 self.failed = true;
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, DestinationFailure));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    DestinationFailure,
+                ));
             }
             let count = bytes.len().min(self.capacity - self.output.len());
             self.output.extend_from_slice(&bytes[..count]);
@@ -1239,8 +1244,7 @@ fn record_writers_compose_with_borrowed_typed_sources() {
     .unwrap();
     assert_eq!(
         array,
-        r#"[{"id":7,"name":"Ada","active":true},{"id":9,"name":"雪","active":false}]"#
-            .as_bytes()
+        r#"[{"id":7,"name":"Ada","active":true},{"id":9,"name":"雪","active":false}]"#.as_bytes()
     );
     let mut lines = Vec::new();
     write_json_lines_from_items(toon::serialize_records(records.iter().map(Ok)), &mut lines)

@@ -7,6 +7,8 @@ pub mod primitives;
 pub mod replacer;
 
 pub use encoders::EncodeLines;
+#[cfg(feature = "serde")]
+pub(crate) use event_input::prepare_event_encoding;
 pub use event_input::{EncodeEventLines, try_encode_events_lines, write_toon_from_events};
 pub use inferred::write_toon_from_array_items_inferred;
 

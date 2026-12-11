@@ -38,13 +38,14 @@ struct ValueRef<'a>(&'a JsonValue, Depth);
 impl Serialize for ValueRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            JsonValue::Primitive(JsonPrimitive::Null) => serializer.serialize_unit(),
             JsonValue::Primitive(JsonPrimitive::Bool(value)) => serializer.serialize_bool(*value),
             JsonValue::Primitive(JsonPrimitive::String(value)) => serializer.serialize_str(value),
             JsonValue::Primitive(JsonPrimitive::Number(value)) if value.is_finite() => {
                 serializer.serialize_f64(if *value == 0.0 { 0.0 } else { *value })
             }
-            JsonValue::Primitive(JsonPrimitive::Number(_)) => serializer.serialize_unit(),
+            JsonValue::Primitive(JsonPrimitive::Null | JsonPrimitive::Number(_)) => {
+                serializer.serialize_unit()
+            }
             JsonValue::Array(values) => {
                 let depth = self.1.child(S::Error::custom)?;
                 serializer.collect_seq(values.iter().map(|v| Self(v, depth)))
