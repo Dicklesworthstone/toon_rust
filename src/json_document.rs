@@ -736,7 +736,7 @@ mod tests {
             assert!(dropped.get());
             if fail_at_end {
                 assert_io(result.unwrap_err(), "Failed to read JSON input");
-                assert!(output.is_empty());
+                assert_eq!(output, [] as [u8; 0]);
             } else {
                 result.unwrap();
                 assert_eq!(output, b"items[2]:\n  - 1\n  - true");

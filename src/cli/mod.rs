@@ -24,6 +24,11 @@ pub fn run() -> Result<()> {
     let args = Args::parse();
     let mode = args.detect_mode();
 
+    if args.stream_document && mode != Mode::Encode {
+        return Err(ToonError::message(
+            "--stream-document requires encoding JSON: use --encode or a .json input file",
+        ));
+    }
     if args.stream && mode != Mode::Decode && args.array_length.is_none() {
         return Err(ToonError::message(
             "--stream requires decoding or --array-length N or auto for encoding a JSON root array",
@@ -93,7 +98,9 @@ fn run_encode(args: &Args) -> Result<()> {
         replacer: None,
     };
 
-    if let Some(length) = args.array_length {
+    if args.stream_document {
+        run_streaming_document_encode(args, options)?;
+    } else if let Some(length) = args.array_length {
         run_streaming_encode(args, length, options)?;
     } else {
         let (lines, json_tokens) = read_encoded_input(args, options)?;
@@ -120,6 +127,61 @@ fn run_encode(args: &Args) -> Result<()> {
         ));
     }
 
+    Ok(())
+}
+
+fn run_streaming_document_encode(args: &Args, options: EncodeOptions) -> Result<()> {
+    // Validate before accessing input, destination, or temporary storage.
+    crate::encode::prepare_event_encoding(Some(options.clone()))?;
+    let file = tempfile::tempfile()
+        .map_err(|source| ToonError::io("Failed to create TOON staging file", None, source))?;
+    let mut staging = BufferedStaging(BufWriter::new(file));
+    let mut input_count = TokenCounter::new(true);
+    let mut output_count = TokenCounter::new(false);
+    let convert = |reader: &mut dyn BufRead, read_error: &dyn Fn(io::Error) -> ToonError| {
+        write_output_with(args, |writer, _| {
+            let result = if args.stats {
+                crate::write_toon_from_json_document(
+                    CountedReader::new(reader, &mut input_count),
+                    Some(options),
+                    &mut staging,
+                    &mut CountedWriter::new(writer, &mut output_count),
+                )
+            } else {
+                crate::write_toon_from_json_document(reader, Some(options), &mut staging, writer)
+            };
+            result
+                .map_err(|error| match error {
+                    ToonError::Io {
+                        operation, source, ..
+                    } if operation == "Failed to read JSON input" => read_error(source),
+                    ToonError::Io {
+                        operation, source, ..
+                    } if operation == "Failed to write TOON stream" => match args.output_file() {
+                        Some(path) => ToonError::file_write(path.to_path_buf(), source),
+                        None => ToonError::stdout_write(source),
+                    },
+                    error => error,
+                })
+                .map_err(DocumentError::Conversion)
+        })
+    };
+    if args.is_stdin() {
+        convert(&mut io::stdin().lock(), &ToonError::stdin_read)?;
+    } else {
+        let path = args
+            .input
+            .as_ref()
+            .ok_or_else(|| ToonError::message("No input file specified"))?;
+        // Open the source before atomic output setup, including same-path conversion.
+        let file = File::open(path).map_err(|error| ToonError::file_read(path.clone(), error))?;
+        convert(&mut BufReader::new(file), &|error| {
+            ToonError::file_read(path.clone(), error)
+        })?;
+    }
+    if args.stats {
+        report_stats(input_count.estimate(), output_count.estimate());
+    }
     Ok(())
 }
 

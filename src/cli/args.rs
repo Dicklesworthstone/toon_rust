@@ -21,6 +21,7 @@ use std::path::PathBuf;
     toon data.jsonl --encode --jsonl --array-length auto  # Infer count and compact layout with staging
     toon data.json --stream --array-length 1000 --fields '[\"id\",\"name\"]'  # Stream a table
     toon response.json --stream --array-length auto --array-path /data/records  # Select nested records
+    toon response.json --stream-document  # Encode the whole document using temporary storage
     toon response.toon --jsonl --array-path /data/records  # Extract a named array as JSON Lines
     toon input.json --stats          # Show token statistics")]
 pub struct Args {
@@ -58,6 +59,22 @@ pub struct Args {
          Regular output files are replaced only after the entire input succeeds."
     )]
     pub stream: bool,
+
+    /// Encode a complete JSON document using temporary storage for nested array lengths
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "stream", "jsonl", "array_length", "array_path", "fields", "decode", "json_indent"
+        ],
+        long_help = "Encode an entire JSON document without retaining its value tree. \
+         Temporary storage records the structure and discovers every nested array's length, \
+         preserving the surrounding objects and all arrays. Arrays use expanded list form. \
+         The complete input is validated before any output is published. Duplicate object \
+         members and --key-folding safe are rejected. Supports --delimiter, --indent and \
+         --stats. Regular output files are replaced only after conversion succeeds; a \
+         staging read or destination write failure during replay can leave partial stdout."
+    )]
+    pub stream_document: bool,
 
     /// Root-array length, or auto to infer count and layout using temporary storage
     #[arg(
@@ -274,6 +291,7 @@ mod tests {
             encode: true,
             decode: false,
             stream: false,
+            stream_document: false,
             array_length: None,
             array_path: None,
             fields: None,
@@ -298,6 +316,7 @@ mod tests {
             encode: false,
             decode: false,
             stream: false,
+            stream_document: false,
             array_length: None,
             array_path: None,
             fields: None,

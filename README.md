@@ -479,6 +479,8 @@ Common flags:
 - `-e, --encode`
 - `-d, --decode`
 - `--stream`: decode directly to JSON, or encode a JSON root array with `--array-length`
+- `--stream-document`: encode a complete JSON document using temporary storage to discover
+  nested array lengths while preserving the surrounding objects
 - `--array-length <N|auto>`: known root-array count, or count records using temporary storage,
   for `--stream` or `--encode --jsonl` encoding
 - `--array-path <pointer>`: select a nested record array, such as `/data/records`, for
@@ -521,6 +523,9 @@ toon large.toon --stream --stats --json-indent 0 -o compact.json
 
 # Encode a JSON root array whose item count is known, retaining one record at a time
 toon records.json --stream --array-length 100000 --stats -o records.toon
+
+# Encode a complete response, preserving its envelope and every nested array
+toon response.json --stream-document --stats -o response.toon
 
 # Encode a counted JSON Lines source without collecting its records
 toon records.jsonl --encode --jsonl --array-length 100000 --stats -o records.toon
@@ -671,6 +676,24 @@ original JSON Lines input incrementally.
 toon records.toon --jsonl --expand-paths safe |
   toon --encode --jsonl --array-length 100000 --key-folding safe -o folded.toon
 ```
+
+`--stream-document` encodes an entire JSON document, including several independently sized
+arrays inside nested objects or other arrays. It stages structural events in a temporary file,
+records each array's length when its closing bracket arrives, and publishes TOON after the
+complete JSON input succeeds. Arrays use expanded list form; object order, empty containers,
+scalar values, and numeric normalization are preserved. `--indent`, `--delimiter`, `--stats`,
+stdin, file output, and same-path conversion work normally.
+
+Memory is bounded by open-container metadata, the names of members in open objects, the
+largest scalar or key, and fixed I/O buffers. No array or complete semantic document is
+collected. Temporary disk space grows with the input's structural representation. This mode
+requires unique member names within every JSON object: repeated names are rejected before
+publication because JSON replacement and TOON object merging would otherwise differ.
+Key folding and replacers require the ordinary encoder or an appropriate record pipeline.
+`--stream-document` cannot be combined with record selection, explicit array counts, schemas,
+or JSON Lines. Input and staging failures before replay leave stdout empty; destination or
+staging-read failures during replay can leave partial stdout. Regular-file output retains
+atomic replacement.
 
 Ordinary `--stats` reads and validates the complete input and materializes its value before
 writing output, preserving ordinary encoding and decoding behavior. Both input and output
@@ -1124,6 +1147,32 @@ array layouts and lengths. It reads the source through a bounded buffer, retains
 the current numeric token, and writes one formatted TOON line at a time. Use `encode_json_reader`
 to consume those lines as an iterator. Both APIs accept one leading UTF-8 BOM. The writer leaves
 flushing and any final newline to the caller.
+
+For a complete JSON document with unknown nested array lengths,
+`write_toon_from_json_document(reader, options, staging, writer)` uses a seekable event tape
+instead of retaining the value tree. It preserves every surrounding object and array,
+validates the complete input before publication, and emits arrays in expanded list form:
+
+```rust
+use std::io::Cursor;
+use toon::write_toon_from_json_document;
+
+let input = br#"{"meta":{"page":1},"ids":[7,9],"flags":[true,false]}"#;
+let mut staging = Cursor::new(Vec::new()); // Use a read/write file for large inputs.
+let mut output = Vec::new();
+write_toon_from_json_document(&input[..], None, &mut staging, &mut output)?;
+assert_eq!(output,
+    b"meta:\n  page: 1\nids[2]:\n  - 7\n  - 9\nflags[2]:\n  - true\n  - false");
+# Ok::<(), toon::error::ToonError>(())
+```
+
+This API requires the `serde` feature. Staging starts at its current position and must
+support overwrites after seeking; existing prefix and tail bytes are excluded from replay.
+Use a file to keep document storage off the heap. Memory holds the current scalar/key,
+open-container state, distinct member names for open objects, and fixed I/O buffers.
+Duplicate JSON member names, replacers, and key folding are rejected. Input and staging
+failures before replay leave the destination untouched; replay read or output errors can
+leave partial output. Flushing and a final newline remain under the caller's control.
 
 For a large JSON root array, `json_array_items_from_reader(reader)` yields one
 `Result<JsonValue>` at a time. It shares the JSON number normalization and duplicate-key
