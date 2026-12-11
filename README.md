@@ -1522,6 +1522,36 @@ failure retains precedence. Cancelling a pending `next()` call preserves framing
 when the adapter is retained. Dropping the adapter stops reading and discards its private
 read-ahead; whole-value decoding still retains the resulting value in memory.
 
+To send any fallible asynchronous TOON line stream to an `asupersync::io::AsyncWrite`
+sink, use `toon::encode::write_toon_from_async_lines(lines, writer).await`. This connects
+the event, counted-record, and table encoders directly to asynchronous byte output.
+For example, a complete byte-to-byte selected-array pipeline needs no collected document:
+
+```rust
+use asupersync::io::{AsyncRead, AsyncWrite};
+use toon::decode::{AsyncDecodeArrayEventStream, AsyncReaderLines};
+use toon::encode::{AsyncEncodeFromEventsStream, write_toon_from_async_lines};
+use toon::error::Result;
+
+async fn extract_received_rows(reader: impl AsyncRead, writer: impl AsyncWrite) -> Result<()> {
+    let input = AsyncReaderLines::new(reader);
+    let events = AsyncDecodeArrayEventStream::try_new(input, "/payload/rows", None)?;
+    let output = AsyncEncodeFromEventsStream::try_new(events, None)?;
+    write_toon_from_async_lines(output, writer).await
+}
+```
+
+The sink retains one output line and writes it completely before requesting another.
+Each write request is at most 8 KiB; partial writes, readiness waits, interrupted writes,
+and repeated immediately ready operations preserve backpressure and cooperative progress.
+Newlines separate lines, with no automatically appended final newline. Both owned
+endpoints may be `!Unpin`; borrow an ordinary writer with `&mut writer`, or an already
+pinned writer with `pinned_writer.as_mut()`. The caller controls flushing and shutdown.
+The complete source is drained, so late validation and original source errors propagate.
+Errors or cancellation can leave a partial destination, even part of a line. Dropping the
+write future stops all I/O and discards its private write position; it is not resumable
+after drop. Retain the future when resumption is required.
+
 Use `AsyncDecodeArrayStream::try_at_path(lines, "/payload/rows", options)` to select
 records inside a wrapped TOON document without retaining the surrounding document.
 The pointer is validated and owned at construction. Selection follows literal source

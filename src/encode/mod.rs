@@ -19,6 +19,7 @@ pub mod async_encode;
 pub use async_encode::{
     AsyncEncodeEventStream, AsyncEncodeFromEventsStream, AsyncEncodeObjectRowStream,
     AsyncEncodeRowStream, AsyncEncodeStream, encode_async, encode_events_async, encode_lines_async,
+    write_toon_from_async_lines,
 };
 
 use crate::encode::normalize::{discard_value, try_normalize_json_value};

@@ -39,12 +39,147 @@ use crate::encode::{
 use crate::error::{Result, ToonError};
 use crate::options::{EncodeOptions, ResolvedEncodeOptions, try_resolve_encode_options};
 use crate::{JsonStreamEvent, JsonValue};
+use asupersync::io::AsyncWrite;
 use asupersync::stream::{Stream, StreamExt};
 use std::future::Future;
-use std::pin::Pin;
+use std::io;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 
 const ITEMS_PER_YIELD: usize = 64;
+
+/// Write a fallible asynchronous TOON line source directly to an asynchronous byte sink.
+///
+/// Lines are copied unchanged, with one newline between items and no final newline.
+/// This transport does not parse or validate the lines; pair it with an encoder such as
+/// [`AsyncEncodeFromEventsStream`] to validate structural input while writing. Only the
+/// current line is retained, and it is written completely before requesting another item.
+/// The source is drained to its first EOF, including any late validation or source error.
+///
+/// Both endpoints are pinned internally and may be `!Unpin`. Pass `&mut writer` to borrow
+/// an ordinary sink, or `pinned_writer.as_mut()` to borrow an already pinned sink. The
+/// future performs no input or output until polled. It forwards source and sink readiness,
+/// limits each write request to 8 KiB, and yields between bounded batches of ready polls,
+/// including short writes, interrupted writes, and empty lines.
+///
+/// The caller controls flushing and shutdown; neither is performed here. Dropping the
+/// future immediately stops polling and releases its owned source, sink, and current line.
+/// Cancellation or an error can leave a partial destination, including part of one line;
+/// this operation does not retain a resumable write position after the future is dropped.
+///
+/// # Errors
+///
+/// Source errors propagate unchanged. Write errors preserve their original I/O payload
+/// with TOON output context. A zero-byte write is `WriteZero`; a sink reporting more bytes
+/// than were offered is rejected as `InvalidData`.
+///
+/// ```
+/// use asupersync::io::AsyncWrite;
+/// use asupersync::stream::Stream;
+/// use toon::encode::{AsyncEncodeFromEventsStream, write_toon_from_async_lines};
+/// use toon::{JsonStreamEvent, error::Result};
+///
+/// async fn transmit<S, W>(events: S, writer: W) -> Result<()>
+/// where
+///     S: Stream<Item = Result<JsonStreamEvent>>,
+///     W: AsyncWrite,
+/// {
+///     let lines = AsyncEncodeFromEventsStream::try_new(events, None)?;
+///     write_toon_from_async_lines(lines, writer).await
+/// }
+/// ```
+pub async fn write_toon_from_async_lines(
+    lines: impl Stream<Item = Result<String>>,
+    writer: impl AsyncWrite,
+) -> Result<()> {
+    let mut lines = pin!(lines);
+    let mut writer = pin!(writer);
+    let mut current: Option<String> = None;
+    let mut offset = 0;
+    let mut separator = false;
+    let mut first_line = true;
+    let mut steps = 0;
+
+    std::future::poll_fn(|cx| {
+        loop {
+            if steps == ITEMS_PER_YIELD {
+                steps = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some(line) = &current {
+                if !separator && offset == line.len() {
+                    current = None;
+                    continue;
+                }
+                let bytes = if separator {
+                    &b"\n"[..]
+                } else {
+                    let end = offset
+                        + (line.len() - offset).min(crate::encode::primitives::WRITE_CHUNK_BYTES);
+                    &line.as_bytes()[offset..end]
+                };
+                steps += 1;
+                let count = match writer.as_mut().poll_write(cx, bytes) {
+                    Poll::Pending => {
+                        steps = 0;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                        continue;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(ToonError::io(
+                            "Failed to write TOON stream",
+                            None,
+                            error,
+                        )));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(ToonError::io(
+                            "Failed to write TOON stream",
+                            None,
+                            io::Error::new(io::ErrorKind::WriteZero, "Failed to write TOON line"),
+                        )));
+                    }
+                    Poll::Ready(Ok(count)) if count > bytes.len() => {
+                        return Poll::Ready(Err(ToonError::io(
+                            "Failed to write TOON stream",
+                            None,
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Async TOON writer reported more bytes than were offered",
+                            ),
+                        )));
+                    }
+                    Poll::Ready(Ok(count)) => count,
+                };
+                if separator {
+                    separator = false;
+                } else {
+                    offset += count;
+                }
+            } else {
+                steps += 1;
+                match lines.as_mut().poll_next(cx) {
+                    Poll::Pending => {
+                        steps = 0;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Some(Ok(line))) => {
+                        separator = !first_line;
+                        first_line = false;
+                        current = Some(line);
+                        offset = 0;
+                    }
+                    Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+                    Poll::Ready(None) => return Poll::Ready(Ok(())),
+                }
+            }
+        }
+    })
+    .await
+}
 
 /// Convert a fallible asynchronous event source into TOON lines without collecting records.
 ///
@@ -2192,6 +2327,574 @@ mod tests {
                 }
             },
         );
+    }
+
+    mod writer_tests {
+        use super::{WakeCounter, complete_future};
+        use crate::encode::async_encode::{
+            AsyncEncodeFromEventsStream, AsyncEncodeStream, ITEMS_PER_YIELD,
+            write_toon_from_async_lines,
+        };
+        use crate::error::{Result, ToonError};
+        use crate::options::{EncodeOptions, KeyFoldingMode};
+        use crate::{JsonPrimitive, JsonStreamEvent, JsonValue};
+        use asupersync::io::AsyncWrite;
+        use asupersync::stream::{Stream, StreamExt, iter};
+        use std::cell::{Cell, RefCell};
+        use std::future::Future;
+        use std::io;
+        use std::marker::PhantomPinned;
+        use std::pin::Pin;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Default)]
+        struct InputProbe {
+            polls: Cell<usize>,
+            reads: Cell<usize>,
+            ready: Cell<bool>,
+            waiting: RefCell<Option<Waker>>,
+            dropped: Cell<bool>,
+        }
+
+        struct Input<I> {
+            lines: RefCell<I>,
+            probe: Rc<InputProbe>,
+            _pinned: PhantomPinned,
+        }
+
+        impl<I> Input<I> {
+            fn new(lines: I) -> (Self, Rc<InputProbe>) {
+                let probe = Rc::new(InputProbe::default());
+                probe.ready.set(true);
+                (
+                    Self {
+                        lines: RefCell::new(lines),
+                        probe: Rc::clone(&probe),
+                        _pinned: PhantomPinned,
+                    },
+                    probe,
+                )
+            }
+        }
+
+        impl<I: Iterator<Item = Result<String>>> Stream for Input<I> {
+            type Item = Result<String>;
+
+            fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                let this = self.as_ref().get_ref();
+                this.probe.polls.set(this.probe.polls.get() + 1);
+                if !this.probe.ready.get() {
+                    *this.probe.waiting.borrow_mut() = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                this.probe.reads.set(this.probe.reads.get() + 1);
+                Poll::Ready(this.lines.borrow_mut().next())
+            }
+        }
+
+        impl<I> Drop for Input<I> {
+            fn drop(&mut self) {
+                self.probe.dropped.set(true);
+            }
+        }
+
+        #[derive(Default)]
+        struct OutputProbe {
+            bytes: RefCell<Vec<u8>>,
+            polls: Cell<usize>,
+            largest: Cell<usize>,
+            permits: Cell<usize>,
+            waiting: RefCell<Option<Waker>>,
+            dropped: Cell<bool>,
+        }
+
+        #[derive(Clone, Copy)]
+        enum Failure {
+            Original,
+            Zero,
+            TooMany,
+        }
+
+        #[derive(Debug)]
+        struct OriginalFailure;
+
+        impl std::fmt::Display for OriginalFailure {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("original transport failure")
+            }
+        }
+
+        impl std::error::Error for OriginalFailure {}
+
+        struct Output {
+            probe: Rc<OutputProbe>,
+            max_write: usize,
+            interrupted: Cell<usize>,
+            fail_at: Option<usize>,
+            failure: Failure,
+            _pinned: PhantomPinned,
+        }
+
+        impl Output {
+            fn new(max_write: usize) -> (Self, Rc<OutputProbe>) {
+                let probe = Rc::new(OutputProbe::default());
+                probe.permits.set(usize::MAX);
+                (
+                    Self {
+                        probe: Rc::clone(&probe),
+                        max_write,
+                        interrupted: Cell::new(0),
+                        fail_at: None,
+                        failure: Failure::Original,
+                        _pinned: PhantomPinned,
+                    },
+                    probe,
+                )
+            }
+        }
+
+        impl AsyncWrite for Output {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.as_ref().get_ref();
+                assert!(!bytes.is_empty(), "empty writes must not probe the sink");
+                this.probe.polls.set(this.probe.polls.get() + 1);
+                this.probe
+                    .largest
+                    .set(this.probe.largest.get().max(bytes.len()));
+                if this.probe.permits.get() == 0 {
+                    *this.probe.waiting.borrow_mut() = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                if this.interrupted.get() > 0 {
+                    this.interrupted.set(this.interrupted.get() - 1);
+                    return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+                }
+                let mut output = this.probe.bytes.borrow_mut();
+                if this.fail_at.is_some_and(|limit| output.len() == limit) {
+                    return Poll::Ready(match this.failure {
+                        Failure::Original => {
+                            Err(io::Error::new(io::ErrorKind::BrokenPipe, OriginalFailure))
+                        }
+                        Failure::Zero => Ok(0),
+                        Failure::TooMany => Ok(bytes.len() + 1),
+                    });
+                }
+                let remaining = this
+                    .fail_at
+                    .map_or(usize::MAX, |limit| limit - output.len());
+                let count = bytes.len().min(this.max_write).min(remaining);
+                output.extend_from_slice(&bytes[..count]);
+                if this.probe.permits.get() != usize::MAX {
+                    this.probe.permits.set(this.probe.permits.get() - 1);
+                }
+                Poll::Ready(Ok(count))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                panic!("flushing belongs to the caller")
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                panic!("shutdown belongs to the caller")
+            }
+        }
+
+        impl Drop for Output {
+            fn drop(&mut self) {
+                self.probe.dropped.set(true);
+            }
+        }
+
+        #[test]
+        fn async_line_writer_preserves_exact_framing_and_first_eof() {
+            for (lines, expected) in [
+                (&[][..], ""),
+                (&[""][..], ""),
+                (&["", ""][..], "\n"),
+                (
+                    &["", "name: \"雪\\n😀\"", "", "tail: true", ""][..],
+                    "\nname: \"雪\\n😀\"\n\ntail: true\n",
+                ),
+            ] {
+                let mut index = 0;
+                let source = std::iter::from_fn(|| {
+                    assert!(index <= lines.len(), "resumed a source after its first EOF");
+                    let line = lines.get(index).map(|line| Ok((*line).to_string()));
+                    index += 1;
+                    line
+                });
+                let (source, input) = Input::new(source);
+                let (writer, output) = Output::new(2);
+                writer.interrupted.set(3);
+                complete_future(write_toon_from_async_lines(source, writer))
+                    .0
+                    .unwrap();
+                assert_eq!(output.bytes.borrow().as_slice(), expected.as_bytes());
+                assert_eq!(input.reads.get(), lines.len() + 1);
+                assert!(input.dropped.get());
+                assert!(output.dropped.get());
+            }
+        }
+
+        #[test]
+        fn async_line_writer_matches_encoder_bytes_and_supports_borrowed_sinks() {
+            let value = JsonValue::Object(vec![
+                (
+                    "meta".into(),
+                    JsonValue::Object(vec![("page".into(), JsonValue::from(1.0))]),
+                ),
+                (
+                    "rows".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::Object(vec![
+                            ("id".into(), JsonValue::from(7.0)),
+                            ("name".into(), JsonValue::from("雪,\t|😀")),
+                        ]),
+                        JsonValue::Object(vec![
+                            ("id".into(), JsonValue::from(9.0)),
+                            ("name".into(), JsonValue::from("line\nquote\"")),
+                        ]),
+                    ]),
+                ),
+                ("empty".into(), JsonValue::Array(Vec::new())),
+            ]);
+            for delimiter in [',', '\t', '|'] {
+                for indent in [1, 4] {
+                    for key_folding in [KeyFoldingMode::Off, KeyFoldingMode::Safe] {
+                        let options = EncodeOptions {
+                            indent: Some(indent),
+                            delimiter: Some(delimiter),
+                            key_folding: Some(key_folding),
+                            ..Default::default()
+                        };
+                        let expected =
+                            crate::encode::try_encode(value.clone(), Some(options.clone()))
+                                .unwrap();
+                        let lines = AsyncEncodeStream::try_new(value.clone(), Some(options))
+                            .unwrap()
+                            .map(Ok);
+                        let mut output = Vec::new();
+                        let sink: &mut (dyn AsyncWrite + Unpin) = &mut output;
+                        complete_future(write_toon_from_async_lines(lines, sink))
+                            .0
+                            .unwrap();
+                        assert_eq!(output, expected.as_bytes());
+                    }
+                }
+            }
+            fn assert_send<T: Send>(_: &T) {}
+            assert_send(&write_toon_from_async_lines(
+                iter(std::iter::empty()),
+                Vec::<u8>::new(),
+            ));
+        }
+
+        #[test]
+        fn async_line_writer_forwards_pending_and_pins_borrowed_endpoints() {
+            let first = "name: \"雪😀\"";
+            let expected = format!("{first}\ntail: true");
+            let (source, input) =
+                Input::new([Ok(first.to_string()), Ok("tail: true".into())].into_iter());
+            input.ready.set(false);
+            let (writer, output) = Output::new(2);
+            output.permits.set(0);
+            let mut writer = Box::pin(writer);
+            let mut future = Box::pin(write_toon_from_async_lines(source, writer.as_mut()));
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut context = Context::from_waker(&waker);
+            assert!(future.as_mut().poll(&mut context).is_pending());
+            assert_eq!(input.reads.get(), 0);
+            assert_eq!(output.polls.get(), 0);
+            assert_eq!(counter.0.load(Ordering::Relaxed), 0);
+            input.ready.set(true);
+            input.waiting.borrow_mut().take().unwrap().wake();
+            let mut wakes = 1;
+            let mut completed = false;
+            for _ in 0..expected.len() + 2 {
+                if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+                    result.unwrap();
+                    completed = true;
+                    break;
+                }
+                let written = output.bytes.borrow().len();
+                assert_eq!(
+                    output.bytes.borrow().as_slice(),
+                    &expected.as_bytes()[..written]
+                );
+                assert_eq!(input.reads.get(), if written < first.len() { 1 } else { 2 });
+                assert_eq!(counter.0.load(Ordering::Relaxed), wakes);
+                output.permits.set(1);
+                output.waiting.borrow_mut().take().unwrap().wake();
+                wakes += 1;
+            }
+            assert!(completed);
+            assert_eq!(output.bytes.borrow().as_slice(), expected.as_bytes());
+            assert_eq!(input.reads.get(), 3);
+            assert!(input.dropped.get());
+            assert!(!output.dropped.get());
+            drop(future);
+            drop(writer);
+            assert!(output.dropped.get());
+        }
+
+        #[test]
+        fn async_line_writer_bounds_large_and_short_ready_writes() {
+            for max_write in [1, usize::MAX] {
+                let line = "x".repeat(8192 * 130 + 1);
+                let (source, input) = Input::new(std::iter::once(Ok(line.clone())));
+                let (writer, output) = Output::new(max_write);
+                let mut future = Box::pin(write_toon_from_async_lines(source, writer));
+                let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+                let waker = Waker::from(Arc::clone(&counter));
+                let mut context = Context::from_waker(&waker);
+                assert!(future.as_mut().poll(&mut context).is_pending());
+                assert_eq!(input.reads.get(), 1);
+                assert!(input.polls.get() + output.polls.get() <= ITEMS_PER_YIELD);
+                assert!((1..=8192).contains(&output.largest.get()));
+                assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+                assert!(output.bytes.borrow().len() < line.len());
+                // Finish the large-request case; the one-byte case also verifies cancellation.
+                if max_write == usize::MAX {
+                    complete_future(future.as_mut()).0.unwrap();
+                    assert_eq!(output.bytes.borrow().as_slice(), line.as_bytes());
+                }
+                let polls = (input.polls.get(), output.polls.get());
+                drop(future);
+                assert_eq!((input.polls.get(), output.polls.get()), polls);
+                assert!(input.dropped.get());
+                assert!(output.dropped.get());
+            }
+        }
+
+        #[test]
+        fn async_line_writer_bounds_interruptions_and_empty_lines() {
+            for interrupted in [false, true] {
+                let lines = if interrupted {
+                    vec!["ready".to_string()]
+                } else {
+                    vec![String::new(); 1000]
+                };
+                let expected = lines.join("\n");
+                let (source, input) = Input::new(lines.into_iter().map(Ok));
+                let (writer, output) = Output::new(usize::MAX);
+                if interrupted {
+                    writer.interrupted.set(ITEMS_PER_YIELD * 3);
+                }
+                let mut future = Box::pin(write_toon_from_async_lines(source, writer));
+                let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+                let waker = Waker::from(Arc::clone(&counter));
+                let mut context = Context::from_waker(&waker);
+                assert!(future.as_mut().poll(&mut context).is_pending());
+                assert!(input.polls.get() + output.polls.get() <= ITEMS_PER_YIELD);
+                assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+                if interrupted {
+                    assert_eq!(output.bytes.borrow().as_slice(), b"");
+                }
+                complete_future(future.as_mut()).0.unwrap();
+                assert_eq!(output.bytes.borrow().as_slice(), expected.as_bytes());
+                assert!(input.dropped.get());
+                assert!(output.dropped.get());
+            }
+        }
+
+        #[test]
+        fn async_line_writer_preserves_source_error_payload_and_context() {
+            for prefix in [0, 1] {
+                let lines = std::iter::repeat_with(|| Ok("ok: true".to_string()))
+                    .take(prefix)
+                    .chain(std::iter::once_with(|| {
+                        Err(ToonError::io(
+                            "read original source",
+                            Some("source.toon".into()),
+                            io::Error::new(io::ErrorKind::Interrupted, OriginalFailure),
+                        ))
+                    }))
+                    .chain(std::iter::once_with(|| {
+                        panic!("polled past source failure")
+                    }));
+                let (source, input) = Input::new(lines);
+                let (writer, output) = Output::new(usize::MAX);
+                let mut future = Box::pin(write_toon_from_async_lines(source, writer));
+                let mut context = Context::from_waker(Waker::noop());
+                let Poll::Ready(Err(ToonError::Io {
+                    operation,
+                    path,
+                    source,
+                })) = future.as_mut().poll(&mut context)
+                else {
+                    panic!("source failure must finish immediately with its original type");
+                };
+                assert_eq!(operation, "read original source");
+                assert_eq!(path, Some("source.toon".into()));
+                assert_eq!(source.kind(), io::ErrorKind::Interrupted);
+                assert!(source.get_ref().unwrap().is::<OriginalFailure>());
+                assert_eq!(input.reads.get(), prefix + 1);
+                assert_eq!(
+                    output.bytes.borrow().as_slice(),
+                    if prefix == 0 { &b""[..] } else { b"ok: true" }
+                );
+                assert!(input.dropped.get());
+                assert!(output.dropped.get());
+            }
+        }
+
+        #[test]
+        fn async_line_writer_stops_on_sink_errors_and_invalid_counts() {
+            for failure in [Failure::Original, Failure::Zero, Failure::TooMany] {
+                for (limit, reads) in [(0, 1), (1, 1), (6, 2)] {
+                    let lines = [Ok("abcdef".to_string()), Ok("tail".to_string())]
+                        .into_iter()
+                        .chain(std::iter::once_with(|| panic!("read after failed output")));
+                    let (source, input) = Input::new(lines);
+                    let (mut writer, output) = Output::new(usize::MAX);
+                    writer.fail_at = Some(limit);
+                    writer.failure = failure;
+                    let error = complete_future(write_toon_from_async_lines(source, writer))
+                        .0
+                        .unwrap_err();
+                    let ToonError::Io {
+                        operation,
+                        path,
+                        source,
+                    } = error
+                    else {
+                        panic!("sink failure must carry output I/O context");
+                    };
+                    assert_eq!(operation, "Failed to write TOON stream");
+                    assert!(path.is_none());
+                    assert_eq!(
+                        source.kind(),
+                        match failure {
+                            Failure::Original => io::ErrorKind::BrokenPipe,
+                            Failure::Zero => io::ErrorKind::WriteZero,
+                            Failure::TooMany => io::ErrorKind::InvalidData,
+                        }
+                    );
+                    if matches!(failure, Failure::Original) {
+                        assert!(source.get_ref().unwrap().is::<OriginalFailure>());
+                    }
+                    assert_eq!(input.reads.get(), reads);
+                    assert_eq!(output.bytes.borrow().as_slice(), &b"abcdef"[..limit]);
+                    assert!(input.dropped.get());
+                    assert!(output.dropped.get());
+                }
+            }
+        }
+
+        #[test]
+        fn async_line_writer_cancellation_never_polls_or_flushes_again() {
+            for phase in 0..3 {
+                let (source, input) =
+                    Input::new([Ok("first".into()), Ok("second".into())].into_iter());
+                input.ready.set(phase != 1);
+                let (writer, output) = Output::new(1);
+                output.permits.set(1);
+                let mut future = Box::pin(write_toon_from_async_lines(source, writer));
+                if phase != 0 {
+                    let mut context = Context::from_waker(Waker::noop());
+                    assert!(future.as_mut().poll(&mut context).is_pending());
+                }
+                let polls = (input.polls.get(), output.polls.get());
+                assert_eq!(input.reads.get(), usize::from(phase == 2));
+                assert_eq!(
+                    output.bytes.borrow().as_slice(),
+                    if phase == 2 { &b"f"[..] } else { b"" }
+                );
+                drop(future);
+                assert_eq!((input.polls.get(), output.polls.get()), polls);
+                assert!(input.dropped.get());
+                assert!(output.dropped.get());
+            }
+        }
+
+        #[test]
+        fn async_line_writer_drains_encoder_validation_and_late_errors() {
+            for late_error in [false, true] {
+                let mut events = vec![
+                    Ok(JsonStreamEvent::StartArray {
+                        length: if late_error { 1 } else { 2 },
+                    }),
+                    Ok(JsonStreamEvent::Primitive {
+                        value: JsonPrimitive::Bool(true),
+                    }),
+                    Ok(JsonStreamEvent::EndArray),
+                ];
+                if late_error {
+                    events.push(Err(ToonError::validation(99, "late source failure")));
+                }
+                let lines = AsyncEncodeFromEventsStream::try_new(iter(events), None).unwrap();
+                let mut output = Vec::new();
+                let error = complete_future(write_toon_from_async_lines(lines, &mut output))
+                    .0
+                    .unwrap_err();
+                if late_error {
+                    assert!(matches!(error, ToonError::Validation { line: 99, .. }));
+                    assert_eq!(output, b"[1]:\n  - true");
+                } else {
+                    assert_eq!(output, b"[2]:\n  - true");
+                }
+            }
+        }
+
+        #[test]
+        fn async_byte_transport_roundtrips_through_a_one_byte_duplex_pipe() {
+            let input = "\u{feff}meta: 雪😀\r\nrows[2]{id,name}:\r\n  7,α\r\n  9,β\r\ndone: true";
+            let expected =
+                "meta: 雪😀\nrows[2]:\n  - id: 7\n    name: α\n  - id: 9\n    name: β\ndone: true";
+            let (sender, receiver) = asupersync::io::duplex(1);
+            let source = iter(input.split('\n').map(|line| Ok(line.to_string())));
+            let mut producer = Box::pin(write_toon_from_async_lines(source, sender));
+            let events = crate::decode::decode_stream_from_async_reader(receiver, None);
+            let lines = AsyncEncodeFromEventsStream::try_new(events, None).unwrap();
+            let mut output = Vec::new();
+            let mut consumer = Box::pin(write_toon_from_async_lines(lines, &mut output));
+            let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut context = Context::from_waker(&waker);
+            let mut sent = false;
+            let mut received = false;
+            let mut sender_waits = 0;
+            let mut receiver_waits = 0;
+            for _ in 0..(input.len() + 1) * 8 {
+                if !sent {
+                    match producer.as_mut().poll(&mut context) {
+                        Poll::Ready(result) => {
+                            result.unwrap();
+                            sent = true;
+                        }
+                        Poll::Pending => sender_waits += 1,
+                    }
+                }
+                if !received {
+                    match consumer.as_mut().poll(&mut context) {
+                        Poll::Ready(result) => {
+                            result.unwrap();
+                            received = true;
+                        }
+                        Poll::Pending => receiver_waits += 1,
+                    }
+                }
+                if sent && received {
+                    break;
+                }
+            }
+            assert!(
+                sent && received,
+                "both pipeline ends must reach validated EOF"
+            );
+            assert!(sender_waits > 0 && receiver_waits > 0);
+            assert!(counter.0.load(Ordering::Relaxed) > 0);
+            drop(consumer);
+            assert_eq!(output, expected.as_bytes());
+        }
     }
 
     mod row_tests {
