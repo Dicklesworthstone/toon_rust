@@ -1034,8 +1034,7 @@ mod async_tests {
             assert_eq!(observed.reads.get(), index);
             observed.allow();
             assert_eq!(counter.0.load(Ordering::Relaxed), index + 1);
-            let Poll::Ready(Some(Ok(value))) = Pin::new(&mut values).poll_next(&mut context)
-            else {
+            let Poll::Ready(Some(Ok(value))) = Pin::new(&mut values).poll_next(&mut context) else {
                 panic!("source wakeup did not deliver the requested record");
             };
             assert_eq!(value, JsonValue::from(expected));
@@ -1081,8 +1080,7 @@ mod async_tests {
         fn assert_send<T: Send>(_: &T) {}
 
         // The output is neither Send nor Unpin, but is not retained between polls.
-        let mut records =
-            deserialize_records_async::<Local>(iter([Ok(JsonValue::from("Ada"))]));
+        let mut records = deserialize_records_async::<Local>(iter([Ok(JsonValue::from("Ada"))]));
         assert_send(&records);
         assert_eq!(next(&mut records).unwrap().unwrap().text.as_str(), "Ada");
         assert!(next(&mut records).is_none());
@@ -1096,7 +1094,10 @@ mod async_tests {
         }));
         let mut values = serialize_records_async(source);
         assert_send(&values);
-        assert_eq!(next(&mut values).unwrap().unwrap(), JsonValue::from("Grace"));
+        assert_eq!(
+            next(&mut values).unwrap().unwrap(),
+            JsonValue::from("Grace")
+        );
         assert!(next(&mut values).is_none());
     }
 

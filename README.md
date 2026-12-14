@@ -688,12 +688,14 @@ arrays follow the ordinary encoder's expanded-object convention. Surrounding mem
 empty containers, scalar values, and numeric normalization are preserved. `--indent`, `--delimiter`, `--stats`,
 stdin, file output, and same-path conversion work normally.
 
-Parsing retains open-container metadata, the names of members in open objects, candidate
-table schemas, and the largest scalar or key. Replay retains one primitive-object row and
-its schema, with fixed I/O buffers; it never collects a complete array or document. Temporary
-disk space grows with the input's structural representation. This mode
-requires unique member names within every JSON object: repeated names are rejected before
-publication because JSON replacement and TOON object merging would otherwise differ.
+Parsing retains open-container metadata, the names and offsets of members in open objects,
+candidate table schemas, and the largest scalar or key. Replay retains one primitive-object
+row and its schema, with fixed I/O buffers; it never collects a complete array or document.
+Temporary disk space grows with the input's structural representation. Repeated JSON member
+names use the last value while retaining the key's first position, matching ordinary JSON
+input. Objects and arrays replace earlier values completely; object fields are not merged.
+Equivalent escaped spellings identify the same key, and overwritten values are still fully
+parsed and validated before publication. Compact layouts reflect the final member values.
 Key folding and replacers require the ordinary encoder or an appropriate record pipeline.
 `--stream-document` cannot be combined with record selection, explicit array counts, schemas,
 or JSON Lines. Input and staging failures before replay leave stdout empty; destination or
@@ -1224,11 +1226,15 @@ assert_eq!(output,
 This API requires the `serde` feature. Staging starts at its current position and must
 support overwrites after seeking; existing prefix and tail bytes are excluded from replay.
 Use a file to keep document storage off the heap. Parsing retains the current scalar/key,
-open-container state, distinct member names for open objects, and candidate schemas.
-Replay holds at most one primitive-object row plus its schema and fixed I/O buffers.
-Duplicate JSON member names, replacers, and key folding are rejected. Input and staging
-failures before replay leave the destination untouched; replay read or output errors can
-leave partial output. Flushing and a final newline remain under the caller's control.
+open-container state, distinct member names and offsets for open objects, and candidate
+schemas. Replay holds at most one primitive-object row plus its schema and fixed I/O buffers.
+Duplicate JSON names follow last-value semantics with first-insertion key order, including
+complete replacement of earlier object or array values. Superseded values remain on the
+staging tape but are skipped during publication; they must still be valid JSON. Table and
+inline-array inference uses the surviving values. Replacers and key folding are rejected.
+Input and staging failures before replay leave the destination untouched; replay read or
+output errors can leave partial output. Flushing and a final newline remain under the
+caller's control.
 
 For a large JSON root array, `json_array_items_from_reader(reader)` yields one
 `Result<JsonValue>` at a time. It shares the JSON number normalization and duplicate-key

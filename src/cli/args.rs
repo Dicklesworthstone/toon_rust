@@ -72,8 +72,9 @@ pub struct Args {
          and uniform primitive-object rows use compact tables where the ordinary encoder does. \
          Mixed or changing shapes use expanded lists without dropping fields. \
          The complete input is validated before any output is published. Duplicate object \
-         members and --key-folding safe are rejected. Supports --delimiter, --indent and \
-         --stats. Regular output files are replaced only after conversion succeeds; a \
+         members use their last value and retain their first position without collecting objects. \
+         --key-folding safe is rejected. Supports --delimiter, --indent and --stats. \
+         Regular output files are replaced only after conversion succeeds; a \
          staging read or destination write failure during replay can leave partial stdout."
     )]
     pub stream_document: bool,

@@ -4008,7 +4008,7 @@ mod streaming_document {
     }
 
     #[test]
-    fn duplicate_members_and_late_errors_preserve_stdout_and_destinations() {
+    fn overwritten_value_errors_and_late_errors_preserve_stdout_and_destinations() {
         let tmp = TempDir::new().unwrap();
         let input_path = tmp.path().join("document.json");
         let output_path = tmp.path().join("output.toon");
@@ -4016,8 +4016,10 @@ mod streaming_document {
         for tail in [
             r#""rows":[{"id":1}],"broken":]}"#,
             r#""rows":[{"id":1}],"done":true} trailing"#,
-            r#""rows":[{"id":1}],"done":1,"do\u006ee":2}"#,
-            r#""rows":[{"id":1},{"id":2,"\u0069d":3}]}"#,
+            r#""rows":[{"id":1}],"done":{"broken":]},"do\u006ee":2}"#,
+            r#""rows":[{"id":1},{"id":2,"\u0069d":[3,]}],"rows":[]}"#,
+            r#""rows":[{"id":1}],"done":1,"do\u006ee":2} trailing"#,
+            r#""rows":[{"id":1},{"id":2,"\u0069d":3}],"tail":[true,]}"#,
         ] {
             let input = format!("{{\"prefix\":\"{}\",{tail}", "x".repeat(20_000));
             for stats in [false, true] {
@@ -4041,6 +4043,139 @@ mod streaming_document {
                     assert_eq!(fs::read(&output_path).unwrap(), sentinel);
                     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_members_replace_values_in_first_key_order_across_cli_paths() {
+        let input = concat!(
+            r#"{"meta":{"old":1},"rows":[0],"tail":false,"meta":{"discard":2},"#,
+            r#""rows":[{"id":1,"id":7},{}],"ta\u0069l":{"ok":true},"m\u0065ta":{"final":3}}"#,
+        );
+        let normalized: serde_json::Value = serde_json::from_str(input).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let input_path = tmp.path().join("duplicates.json");
+        let output_path = tmp.path().join("resolved.toon");
+        let estimate = |text: &str| {
+            (text.chars().filter(|c| !c.is_whitespace()).count() / 4)
+                .max(text.split_whitespace().count())
+                .max(1)
+        };
+        for (delimiter, suffix) in [("comma", ""), ("pipe", "|"), ("tab", "\t")] {
+            for (indent, spaces) in [("1", 1), ("4", 4)] {
+                let pad = " ".repeat(spaces);
+                let expected = format!(
+                    "meta:\n{pad}final: 3\nrows[2{suffix}]:\n{pad}- id: 7\n{pad}-\ntail:\n{pad}ok: true\n"
+                );
+                for stats in [false, true] {
+                    for destination in 0..3 {
+                        fs::write(&input_path, input).unwrap();
+                        fs::write(&output_path, "previous destination").unwrap();
+                        let mut command = toon_with_stats(stats);
+                        command.args([
+                            "--stream-document",
+                            "--delimiter",
+                            delimiter,
+                            "--indent",
+                            indent,
+                        ]);
+                        if destination == 0 {
+                            command.write_stdin(input);
+                        } else {
+                            command.arg(&input_path).arg("-o").arg(if destination == 1 {
+                                &output_path
+                            } else {
+                                &input_path
+                            });
+                        }
+                        let result = command.assert().success().get_output().clone();
+                        let encoded = match destination {
+                            0 => {
+                                assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
+                                assert_eq!(
+                                    fs::read_to_string(&output_path).unwrap(),
+                                    "previous destination"
+                                );
+                                String::from_utf8(result.stdout).unwrap()
+                            }
+                            1 => {
+                                assert!(result.stdout.is_empty());
+                                assert_eq!(fs::read_to_string(&input_path).unwrap(), input);
+                                fs::read_to_string(&output_path).unwrap()
+                            }
+                            _ => {
+                                assert!(result.stdout.is_empty());
+                                assert_eq!(
+                                    fs::read_to_string(&output_path).unwrap(),
+                                    "previous destination"
+                                );
+                                fs::read_to_string(&input_path).unwrap()
+                            }
+                        };
+                        assert_eq!(encoded, expected);
+                        if stats {
+                            assert!(String::from_utf8(result.stderr).unwrap().contains(&format!(
+                                "Token estimates: ~{} (JSON) → ~{} (TOON)",
+                                estimate(input),
+                                estimate(&expected),
+                            )));
+                        }
+                        let decoded = toon::try_decode(
+                            &encoded,
+                            Some(toon::DecodeOptions {
+                                indent: Some(spaces),
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap();
+                        assert_eq!(decoded, toon::JsonValue::from(normalized.clone()));
+                        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_members_preserve_inferred_tables_and_inline_arrays() {
+        let input = concat!(
+            r#"{"rows":[{"id":{"old":true},"name":"old","id":7,"na\u006de":"Ada"},"#,
+            r#"{"name":"Grace","id":0,"id":9}],"ids":[{"old":1}],"i\u0064s":[3,4]}"#,
+        );
+        for (delimiter, separator, suffix) in
+            [("comma", ",", ""), ("pipe", "|", "|"), ("tab", "\t", "\t")]
+        {
+            for (indent, spaces) in [("1", 1), ("4", 4)] {
+                let pad = " ".repeat(spaces);
+                let expected = format!(
+                    "rows[2{suffix}]{{id{separator}name}}:\n{pad}7{separator}Ada\n\
+                     {pad}9{separator}Grace\nids[2{suffix}]: 3{separator}4\n"
+                );
+                let ordinary = toon()
+                    .args(["--encode", "--delimiter", delimiter, "--indent", indent])
+                    .write_stdin(input)
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone();
+                let streamed = toon()
+                    .args([
+                        "--stream-document",
+                        "--delimiter",
+                        delimiter,
+                        "--indent",
+                        indent,
+                    ])
+                    .write_stdin(input)
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone();
+                assert_eq!(ordinary, expected.as_bytes());
+                assert_eq!(streamed, ordinary);
             }
         }
     }

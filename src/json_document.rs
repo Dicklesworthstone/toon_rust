@@ -23,6 +23,8 @@ const FALSE: u8 = 6;
 const TRUE: u8 = 7;
 const NUMBER: u8 = 8;
 const STRING: u8 = 9;
+const VALUE_SLOT: u8 = 10;
+const SKIP_VALUE: u8 = 11;
 
 const EXPANDED_ARRAY: u8 = 0;
 const PRIMITIVE_ARRAY: u8 = 1;
@@ -46,10 +48,11 @@ const TABULAR_ARRAY: u8 = 2;
 /// written in header order without retaining the table. Use a seekable file for `staging`
 /// to keep the tape off the heap. Temporary storage grows with the input, and publication
 /// waits for EOF.
-/// Duplicate member names are rejected, including equivalent escaped spellings: applying
-/// JSON's last-value semantics would require buffering complete objects. Replacers and
-/// key folding are also rejected. Use the ordinary value-building JSON adapters when
-/// those semantics are required.
+/// Repeated object members keep their first position and use their last value, including
+/// equivalent escaped names and complete replacement of earlier objects. Forward references
+/// in the tape resolve replacements without retaining their values. Compact layouts use
+/// the surviving members and their final value shapes. Replacers and key folding require
+/// the ordinary value-building JSON adapters.
 ///
 /// Numbers follow binary64 semantics: overflowing numbers become null and negative zero
 /// becomes zero. Member order, delimiters, and indentation follow the ordinary encoder.
@@ -60,7 +63,7 @@ const TABULAR_ARRAY: u8 = 2;
 /// Staging begins at its current position and must honor overwrites after seeking.
 /// Existing prefix/tail bytes are excluded from replay, including buffered read-ahead.
 /// Append-only storage is rejected whenever a write misses its required position.
-/// Invalid options, syntax/source errors, duplicate names, depth/count errors, and staging
+/// Invalid options, syntax/source errors, depth/count errors, and staging
 /// write/flush/seek errors before replay leave `writer` untouched. Replay read errors,
 /// damaged tape, and destination errors can leave a partial destination. Original I/O
 /// payloads are preserved.
@@ -137,14 +140,25 @@ pub fn write_toon_from_json_document(
         .flush()
         .map_err(|error| staging_error("flush", error))?;
     tape.check_position(tape.position)?;
-    let length = tape.position - start;
+    let end = tape.position;
     tape.seek_to(start)?;
-    // Buffering individual tags/numbers avoids tiny file reads. Limit the underlying
-    // reader as well as event lengths so read-ahead never consumes an existing tail.
-    let mut replay = BufReader::with_capacity(WRITE_CHUNK_BYTES, tape.storage.take(length));
+    // Buffer individual tags/numbers, including after replacement jumps. Restrict the
+    // underlying reader too, so read-ahead never consumes an existing prefix or tail.
+    let mut replay = BufReader::with_capacity(
+        WRITE_CHUNK_BYTES,
+        TapeRange {
+            storage: tape.storage,
+            start,
+            end,
+            position: start,
+        },
+    );
     let mut events = EventTape {
         storage: &mut replay,
-        remaining: length,
+        position: start,
+        limit: end,
+        budget: end - start,
+        returns: Vec::new(),
         finished: false,
     };
     let mut encoder = crate::encode::EventEncoder::new(options)?;
@@ -263,17 +277,21 @@ impl<S: Write + Seek + ?Sized> TapeWriter<'_, S> {
         self.write(value.as_bytes())
     }
 
-    fn patch_array(&mut self, position: u64, length: usize, layout: u8) -> Result<()> {
+    fn patch(&mut self, position: u64, bytes: &[u8]) -> Result<()> {
         let end = self.position;
         self.check_position(end)?;
         self.seek_to(position)?;
-        let mut header = [layout; 9];
-        header[..8].copy_from_slice(&(length as u64).to_le_bytes());
-        self.write(&header)?;
-        // Append-mode files honor seeks but put the patched count at EOF. Inspect
-        // this position before another seek can conceal the misplaced write.
+        self.write(bytes)?;
+        // Append-mode files honor seeks but put patches at EOF. Inspect this
+        // position before another seek can conceal the misplaced write.
         self.check_position(self.position)?;
         self.seek_to(end)
+    }
+
+    fn patch_array(&mut self, position: u64, length: usize, layout: u8) -> Result<()> {
+        let mut header = [layout; 9];
+        header[..8].copy_from_slice(&(length as u64).to_le_bytes());
+        self.patch(position, &header)
     }
 
     fn de_error<E: de::Error>(&mut self, error: ToonError) -> E {
@@ -448,30 +466,73 @@ impl<'de, S: Write + Seek + ?Sized> Visitor<'de> for ValueSeed<'_, '_, S> {
     ) -> std::result::Result<Self::Value, A::Error> {
         let depth = self.child_depth::<A::Error>()?;
         self.tape.tag::<A::Error>(START_OBJECT)?;
-        let mut names = HashSet::new();
-        let mut primitive = self.inspect_object;
+        let mut members: HashMap<String, ObjectMember> = HashMap::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !names.insert(key.clone()) {
-                return Err(de::Error::custom(format!(
-                    "Duplicate JSON object member {key:?} is not supported by streaming document encoding"
-                )));
+            if let Some(member) = members.get_mut(&key) {
+                // The first key owns its output position. Later occurrences are stored
+                // without a key and skipped when encountered in physical tape order.
+                let skip = self.tape.position;
+                let mut header = [0; 9];
+                header[0] = SKIP_VALUE;
+                self.tape
+                    .write(&header)
+                    .map_err(|error| self.tape.de_error::<A::Error>(error))?;
+                let start = self.tape.position;
+                let shape = map.next_value_seed(ValueSeed {
+                    tape: self.tape,
+                    depth,
+                    inspect_object: false,
+                    allow_tabular: true,
+                })?;
+                let end = self.tape.position;
+                self.tape
+                    .patch(skip + 1, &end.to_le_bytes())
+                    .map_err(|error| self.tape.de_error::<A::Error>(error))?;
+                let mut replacement = [0; 24];
+                replacement[..8].copy_from_slice(&member.original_end.to_le_bytes());
+                replacement[8..16].copy_from_slice(&start.to_le_bytes());
+                replacement[16..].copy_from_slice(&end.to_le_bytes());
+                self.tape
+                    .patch(member.slot + 1, &replacement)
+                    .map_err(|error| self.tape.de_error::<A::Error>(error))?;
+                member.primitive = matches!(shape, ValueShape::Primitive);
+            } else {
+                self.tape.text::<A::Error>(KEY, &key)?;
+                let slot = self.tape.position;
+                let mut header = [0; 25];
+                header[0] = VALUE_SLOT;
+                self.tape
+                    .write(&header)
+                    .map_err(|error| self.tape.de_error::<A::Error>(error))?;
+                let shape = map.next_value_seed(ValueSeed {
+                    tape: self.tape,
+                    depth,
+                    inspect_object: false,
+                    allow_tabular: true,
+                })?;
+                members.insert(
+                    key,
+                    ObjectMember {
+                        slot,
+                        original_end: self.tape.position,
+                        primitive: matches!(shape, ValueShape::Primitive),
+                    },
+                );
             }
-            self.tape.text::<A::Error>(KEY, &key)?;
-            let shape = map.next_value_seed(ValueSeed {
-                tape: self.tape,
-                depth,
-                inspect_object: false,
-                allow_tabular: true,
-            })?;
-            primitive &= matches!(shape, ValueShape::Primitive);
         }
         self.tape.tag::<A::Error>(END_OBJECT)?;
-        Ok(if primitive && !names.is_empty() {
-            // Reuse the duplicate-member set as the schema; no values are retained.
-            ValueShape::PrimitiveObject(names)
-        } else {
-            ValueShape::Other
-        })
+        Ok(
+            if self.inspect_object
+                && !members.is_empty()
+                && members.values().all(|member| member.primitive)
+            {
+                // Only surviving values determine the row shape: replacing an object with
+                // a scalar can restore table eligibility. Move the names into the schema.
+                ValueShape::PrimitiveObject(members.into_keys().collect())
+            } else {
+                ValueShape::Other
+            },
+        )
     }
 }
 
@@ -480,17 +541,87 @@ enum TapeEvent {
     Array { length: usize, layout: u8 },
 }
 
+/// One entry per distinct key in an open object; values themselves stay on the tape.
+struct ObjectMember {
+    slot: u64,
+    original_end: u64,
+    primitive: bool,
+}
+
+/// Bound buffered reads and absolute seeks to this conversion's staged range.
+struct TapeRange<'a, S: ?Sized> {
+    storage: &'a mut S,
+    start: u64,
+    end: u64,
+    position: u64,
+}
+
+impl<S: Read + ?Sized> Read for TapeRange<'_, S> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = bytes
+            .len()
+            .min(usize::try_from(self.end - self.position).unwrap_or(usize::MAX));
+        if count == 0 {
+            return Ok(0);
+        }
+        let read = self.storage.read(&mut bytes[..count])?;
+        if read > count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TOON staging reader exceeded its requested range",
+            ));
+        }
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl<S: Seek + ?Sized> Seek for TapeRange<'_, S> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let target = match position {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.end.checked_add_signed(offset),
+        }
+        .filter(|&position| (self.start..=self.end).contains(&position))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TOON staging seek exceeds the recorded range",
+            )
+        })?;
+        let actual = self.storage.seek(SeekFrom::Start(target))?;
+        if actual != target {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TOON staging seek changed position",
+            ));
+        }
+        self.position = actual;
+        Ok(actual)
+    }
+}
+
+struct ReturnPosition {
+    position: u64,
+    limit: u64,
+}
+
 struct EventTape<'a, S: ?Sized> {
     storage: &'a mut S,
-    remaining: u64,
+    position: u64,
+    limit: u64,
+    budget: u64,
+    returns: Vec<ReturnPosition>,
     finished: bool,
 }
 
-impl<S: Read + ?Sized> EventTape<'_, S> {
+impl<S: Read + Seek + ?Sized> EventTape<'_, S> {
     fn read(&mut self, bytes: &mut [u8]) -> Result<()> {
-        if bytes.len() as u64 > self.remaining {
+        let count = bytes.len() as u64;
+        if count > self.limit.saturating_sub(self.position) || count > self.budget {
             return Err(invalid_tape(
-                "TOON event exceeds the recorded staging range",
+                "TOON event exceeds the recorded staging range or replay budget",
             ));
         }
         for chunk in bytes.chunks_mut(WRITE_CHUNK_BYTES) {
@@ -498,7 +629,22 @@ impl<S: Read + ?Sized> EventTape<'_, S> {
                 .read_exact(chunk)
                 .map_err(|error| staging_error("read", error))?;
         }
-        self.remaining -= bytes.len() as u64;
+        self.position += count;
+        // Valid tapes visit each live payload and control byte at most once, even when
+        // replacements change traversal order. Bound corrupt alias amplification too.
+        self.budget -= count;
+        Ok(())
+    }
+
+    fn seek_to(&mut self, position: u64) -> Result<()> {
+        let actual = self
+            .storage
+            .seek(SeekFrom::Start(position))
+            .map_err(|error| staging_error("seek", error))?;
+        if actual != position {
+            return Err(invalid_tape("TOON staging seek changed position"));
+        }
+        self.position = position;
         Ok(())
     }
 
@@ -510,9 +656,9 @@ impl<S: Read + ?Sized> EventTape<'_, S> {
 
     fn string(&mut self) -> Result<String> {
         let length = self.u64()?;
-        if length > self.remaining {
+        if length > self.limit.saturating_sub(self.position) || length > self.budget {
             return Err(invalid_tape(
-                "TOON scalar exceeds the recorded staging range",
+                "TOON scalar exceeds the recorded staging range or replay budget",
             ));
         }
         let length = usize::try_from(length)
@@ -528,50 +674,102 @@ impl<S: Read + ?Sized> EventTape<'_, S> {
         })
     }
 
-    fn event(&mut self) -> Result<TapeEvent> {
-        let mut tag = [0];
-        self.read(&mut tag)?;
-        Ok(TapeEvent::Event(match tag[0] {
-            START_OBJECT => JsonStreamEvent::StartObject,
-            END_OBJECT => JsonStreamEvent::EndObject,
-            START_ARRAY => {
-                let length = self.u64()?;
-                if length > MAX_DECLARED_ARRAY_LENGTH as u64 {
-                    return Err(invalid_tape(
-                        "TOON staged array count exceeds the supported limit",
-                    ));
-                }
-                let mut layout = [0];
-                self.read(&mut layout)?;
-                if !matches!(layout[0], EXPANDED_ARRAY | PRIMITIVE_ARRAY | TABULAR_ARRAY) {
-                    return Err(invalid_tape("Unknown array layout in TOON staging storage"));
-                }
-                return Ok(TapeEvent::Array {
-                    length: usize::try_from(length).map_err(|_| {
-                        invalid_tape("TOON array count exceeds the addressable range")
-                    })?,
-                    layout: layout[0],
-                });
+    fn value_slot(&mut self) -> Result<()> {
+        let resume = self.u64()?;
+        let start = self.u64()?;
+        let end = self.u64()?;
+        if resume == 0 && start == 0 && end == 0 {
+            return Ok(());
+        }
+        // Returning must advance beyond this slot and its original nonempty value.
+        // Otherwise a corrupt reference can revisit the same slot indefinitely.
+        if resume <= self.position || start <= resume || end <= start || end > self.limit {
+            return Err(invalid_tape("Invalid TOON replacement value range"));
+        }
+        if self.returns.len() >= MAX_NESTING_DEPTH {
+            return Err(invalid_tape(
+                "TOON replacement nesting exceeds the supported limit",
+            ));
+        }
+        self.returns.push(ReturnPosition {
+            position: resume,
+            limit: self.limit,
+        });
+        self.seek_to(start)?;
+        self.limit = end;
+        Ok(())
+    }
+
+    fn skip_value(&mut self) -> Result<()> {
+        let end = self.u64()?;
+        if end <= self.position || end > self.limit {
+            return Err(invalid_tape("Invalid TOON skipped value range"));
+        }
+        self.seek_to(end)
+    }
+
+    fn event(&mut self) -> Result<Option<TapeEvent>> {
+        loop {
+            while self.position == self.limit {
+                let Some(resume) = self.returns.pop() else {
+                    return Ok(None);
+                };
+                self.limit = resume.limit;
+                self.seek_to(resume.position)?;
             }
-            END_ARRAY => JsonStreamEvent::EndArray,
-            KEY => JsonStreamEvent::Key {
-                key: self.string()?,
-                was_quoted: false,
-            },
-            NULL => JsonStreamEvent::Primitive {
-                value: JsonPrimitive::Null,
-            },
-            FALSE | TRUE => JsonStreamEvent::Primitive {
-                value: JsonPrimitive::Bool(tag[0] == TRUE),
-            },
-            NUMBER => JsonStreamEvent::Primitive {
-                value: JsonPrimitive::from_f64(f64::from_bits(self.u64()?)),
-            },
-            STRING => JsonStreamEvent::Primitive {
-                value: JsonPrimitive::String(self.string()?),
-            },
-            _ => return Err(invalid_tape("Unknown event in TOON staging storage")),
-        }))
+            let mut tag = [0];
+            self.read(&mut tag)?;
+            let event = match tag[0] {
+                START_OBJECT => JsonStreamEvent::StartObject,
+                END_OBJECT => JsonStreamEvent::EndObject,
+                START_ARRAY => {
+                    let length = self.u64()?;
+                    if length > MAX_DECLARED_ARRAY_LENGTH as u64 {
+                        return Err(invalid_tape(
+                            "TOON staged array count exceeds the supported limit",
+                        ));
+                    }
+                    let mut layout = [0];
+                    self.read(&mut layout)?;
+                    if !matches!(layout[0], EXPANDED_ARRAY | PRIMITIVE_ARRAY | TABULAR_ARRAY) {
+                        return Err(invalid_tape("Unknown array layout in TOON staging storage"));
+                    }
+                    return Ok(Some(TapeEvent::Array {
+                        length: usize::try_from(length).map_err(|_| {
+                            invalid_tape("TOON array count exceeds the addressable range")
+                        })?,
+                        layout: layout[0],
+                    }));
+                }
+                END_ARRAY => JsonStreamEvent::EndArray,
+                KEY => JsonStreamEvent::Key {
+                    key: self.string()?,
+                    was_quoted: false,
+                },
+                NULL => JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::Null,
+                },
+                FALSE | TRUE => JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::Bool(tag[0] == TRUE),
+                },
+                NUMBER => JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::from_f64(f64::from_bits(self.u64()?)),
+                },
+                STRING => JsonStreamEvent::Primitive {
+                    value: JsonPrimitive::String(self.string()?),
+                },
+                VALUE_SLOT => {
+                    self.value_slot()?;
+                    continue;
+                }
+                SKIP_VALUE => {
+                    self.skip_value()?;
+                    continue;
+                }
+                _ => return Err(invalid_tape("Unknown event in TOON staging storage")),
+            };
+            return Ok(Some(TapeEvent::Event(event)));
+        }
     }
 
     fn required(&mut self) -> Result<TapeEvent> {
@@ -646,21 +844,28 @@ impl<S: Read + ?Sized> EventTape<'_, S> {
     }
 }
 
-impl<S: Read + ?Sized> Iterator for EventTape<'_, S> {
+impl<S: Read + Seek + ?Sized> Iterator for EventTape<'_, S> {
     type Item = Result<TapeEvent>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.finished || self.remaining == 0 {
-            self.finished = true;
+        if self.finished {
             return None;
         }
-        let event = self.event();
-        self.finished = event.is_err();
-        Some(event)
+        match self.event() {
+            Ok(Some(event)) => Some(Ok(event)),
+            Ok(None) => {
+                self.finished = true;
+                None
+            }
+            Err(error) => {
+                self.finished = true;
+                Some(Err(error))
+            }
+        }
     }
 }
 
-impl<S: Read + ?Sized> FusedIterator for EventTape<'_, S> {}
+impl<S: Read + Seek + ?Sized> FusedIterator for EventTape<'_, S> {}
 
 struct TableSchema {
     names: Vec<String>,
@@ -694,7 +899,7 @@ impl<'a, 'b, S: ?Sized> CompactRows<'a, 'b, S> {
     }
 }
 
-impl<S: Read + ?Sized> Iterator for CompactRows<'_, '_, S> {
+impl<S: Read + Seek + ?Sized> Iterator for CompactRows<'_, '_, S> {
     type Item = Result<Vec<JsonPrimitive>>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -724,7 +929,7 @@ impl<S: Read + ?Sized> Iterator for CompactRows<'_, '_, S> {
     }
 }
 
-impl<S: Read + ?Sized> FusedIterator for CompactRows<'_, '_, S> {}
+impl<S: Read + Seek + ?Sized> FusedIterator for CompactRows<'_, '_, S> {}
 
 #[cfg(test)]
 mod tests {
@@ -920,11 +1125,11 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_late_syntax_and_invalid_utf8_never_publish() {
+    fn invalid_json_and_overwritten_values_never_publish() {
         let cases: &[&[u8]] = &[
-            br#"{"a":1,"a":2}"#,
-            br#"{"wrap":{"a":1,"\u0061":2}}"#,
-            br#"{"rows":[{"a":1},{"a":2,"a":3}]}"#,
+            br#"{"a":[1,],"a":2}"#,
+            br#"{"wrap":{"a":1,"\u0061":[}}"#,
+            br#"{"rows":[{"a":1},{"a":"\uD800","a":3}]}"#,
             br#"{"rows":[1,2,3],"tail":[true,]}"#,
             br#"{"rows":[1,2,3],"tail":"unterminated"#,
             b"{\"rows\":[1,2,3],\"tail\":\"\xff\"}",
@@ -945,18 +1150,119 @@ mod tests {
             assert!(matches!(error, ToonError::Json { .. }), "{error}");
             assert_eq!(output, b"previous output", "{input:?}");
         }
-        assert!(
-            convert(br#"{"a":1,"\u0061":2}"#, None)
-                .unwrap_err()
-                .to_string()
-                .contains("Duplicate JSON object member")
-        );
         // Compare decoded names exactly, without introducing Unicode normalization.
         assert_eq!(
             convert("{\"é\":true,\"e\\u0301\":false}".as_bytes(), None).unwrap(),
             "\"é\": true\n\"e\u{301}\": false"
         );
         assert!(convert(br#"[{"a":1},{"a":2}]"#, None).is_ok());
+    }
+
+    #[test]
+    fn duplicate_members_keep_first_position_and_replace_complete_values() {
+        assert_eq!(
+            convert(br#"{"a":{"old":1},"b":true,"\u0061":{"new":2}}"#, None).unwrap(),
+            "a:\n  new: 2\nb: true"
+        );
+        let cases = [
+            r#"{"a":1,"a":2}"#,
+            r#"{"before":true,"a":{"old":1},"after":false,"a":{"new":2}}"#,
+            r#"{"x":[1,2],"x":{"drop":true},"x":[],"tail":null}"#,
+            r#"{"x":{"old":1},"x":{},"after":false}"#,
+            r#"{"":{"a":1,"a":2},"sibling":true,"":{"b":3,"b":4}}"#,
+            r#"{"a":{"b":[0],"b":[{"c":1,"c":[2,3]}]},"z":true}"#,
+            r#"{"rows":[{"a":1},{"a":2,"a":3}],"rows":[{"b":1,"b":2}]}"#,
+            r#"{"wrap":{"a":1,"\u0061":2},"a":1e999,"a":-0}"#,
+            r#"{"a":{"x":0,"x":1},"b":true,"a":{"x":{"y":2},"x":{"z":[3]}}}"#,
+            r#"{"a":false,"b":true,"c":null,"b":[1],"a":{"x":2},"c":"last"}"#,
+        ];
+        for input in cases {
+            let value = JsonValue::from(crate::json_input::parse_json_str(input).unwrap());
+            for delimiter in [',', '|', '\t'] {
+                for indent in [1, 2, 4] {
+                    let options = Some(EncodeOptions {
+                        delimiter: Some(delimiter),
+                        indent: Some(indent),
+                        ..Default::default()
+                    });
+                    let actual = convert(input.as_bytes(), options.clone()).unwrap();
+                    let expected = crate::try_encode(value.clone(), options).unwrap();
+                    assert_eq!(actual, expected, "{input}");
+                    let decoded = crate::try_decode(
+                        &actual,
+                        Some(DecodeOptions {
+                            indent: Some(indent),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        serde_json::Value::from(decoded),
+                        serde_json::Value::from(value.clone()),
+                        "{input}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_value_shapes_preserve_compact_layouts_and_first_schema_order() {
+        let input = br#"{"rows":[{"b":{"old":1},"a":2,"b":1},{"a":3,"b":4,"a":5}]}"#;
+        assert_eq!(convert(input, None).unwrap(), "rows[2]{b,a}:\n  1,2\n  4,5");
+        let arrays = [
+            r#"[{"b":{"old":1},"a":2,"b":1},{"a":3,"b":4,"a":5}]"#,
+            r#"[{"b":1,"a":2},{"a":[],"b":4,"a":3}]"#,
+            r#"[{"b":1,"a":2},{"a":3,"b":4,"a":{"keep":[5,6]}}]"#,
+            r#"[{"id":0,"id":[]},{"id":3}]"#,
+            r#"[{"id":[],"id":{},"id":7},{"id":{"discard":true},"id":9}]"#,
+            r#"[{"a.b":1,"\u0061.b":2},{"a.b":3}]"#,
+            "[true,false]",
+            "[]",
+        ];
+        for array in arrays {
+            let documents = [
+                array.to_owned(),
+                format!(
+                    "{{\"rows\":[{{\"obsolete\":{{\"deep\":[null]}}}}],\"rows\":{array},\"tail\":true}}"
+                ),
+                format!("[{array}]"),
+                format!("[{{\"before\":true,\"rows\":null,\"rows\":{array}}}]"),
+            ];
+            for input in documents {
+                let value = JsonValue::from(crate::json_input::parse_json_str(&input).unwrap());
+                for delimiter in [',', '|', '\t'] {
+                    for indent in [1, 2, 4] {
+                        let options = Some(EncodeOptions {
+                            delimiter: Some(delimiter),
+                            indent: Some(indent),
+                            ..Default::default()
+                        });
+                        let output = convert(input.as_bytes(), options.clone()).unwrap();
+                        assert_eq!(
+                            output,
+                            crate::try_encode(value.clone(), options).unwrap(),
+                            "input {input}, delimiter {delimiter:?}, indent {indent}"
+                        );
+                        let decoded = crate::try_decode(
+                            &output,
+                            Some(DecodeOptions {
+                                indent: Some(indent),
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap();
+                        // Canonical table headers reorder later rows; JSON equality
+                        // checks values while the independent byte check covers order.
+                        assert_eq!(
+                            serde_json::Value::from(decoded),
+                            serde_json::Value::from(value.clone()),
+                            "round trip {input}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1406,6 +1712,149 @@ mod tests {
     }
 
     #[test]
+    fn replacement_replay_preserves_storage_bounds_and_short_interrupted_io() {
+        let text = serde_json::to_string(&"λ\n\"\\".repeat(5_000)).unwrap();
+        let input = format!(
+            r#"{{"first":{{"old":[1,2]}},"middle":true,"first":{{"name":{text},"again":false,"again":true}}}}"#
+        );
+        let value = JsonValue::from(crate::json_input::parse_json_str(&input).unwrap());
+        let expected = crate::try_encode(value, None).unwrap();
+        let mut staging = Stage::new(Fault::None);
+        staging.data = Cursor::new(vec![b'X'; 1_000_000]);
+        staging.data.set_position(17);
+        staging.short_limit = Some(3);
+        staging.interrupt_write = true;
+        staging.interrupt_read = true;
+        let mut output = Vec::new();
+        write_toon_from_json_document(input.as_bytes(), None, &mut staging, &mut output).unwrap();
+        assert_eq!(output, expected.as_bytes());
+        assert_eq!(&staging.data.get_ref()[..17], &[b'X'; 17]);
+        let end = usize::try_from(staging.written_end).unwrap();
+        assert!(
+            staging.data.get_ref()[end..]
+                .iter()
+                .all(|byte| *byte == b'X')
+        );
+        assert_eq!(staging.data.position(), staging.written_end);
+        assert!(staging.largest_write <= WRITE_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn replacement_patch_and_replay_seek_failures_keep_original_payloads() {
+        let input = br#"{"a":{"x":1,"x":2},"b":true,"a":{"y":[3],"y":[4,5]}}"#;
+        let mut baseline = Stage::new(Fault::None);
+        write_toon_from_json_document(input.as_slice(), None, &mut baseline, &mut io::sink())
+            .unwrap();
+        for seek in 1..=baseline.seeks {
+            let mut staging = Stage::new(Fault::Seek(seek));
+            let mut output = b"previous".to_vec();
+            let error =
+                write_toon_from_json_document(input.as_slice(), None, &mut staging, &mut output)
+                    .unwrap_err();
+            assert_io(error, "Failed to seek TOON staging storage");
+            assert!(output.starts_with(b"previous"));
+            if staging.reads == 0 {
+                assert_eq!(output, b"previous");
+            }
+        }
+        for start in [0, 7, 12] {
+            let mut staging = Stage::new(Fault::None);
+            staging.data = Cursor::new(b"previous".to_vec());
+            staging.data.set_position(start);
+            staging.append = true;
+            let mut output = b"destination".to_vec();
+            let error = write_toon_from_json_document(
+                &br#"{"a":true,"a":false}"#[..],
+                None,
+                &mut staging,
+                &mut output,
+            )
+            .unwrap_err();
+            assert!(matches!(error, ToonError::Io { source, .. }
+                if source.kind() == io::ErrorKind::InvalidData));
+            assert_eq!(output, b"destination");
+            assert_eq!(staging.reads, 0);
+        }
+    }
+
+    fn corrupt_replay(bytes: Vec<u8>) -> ToonError {
+        let length = bytes.len() as u64;
+        let mut storage = Cursor::new(bytes);
+        let mut events = EventTape {
+            storage: &mut storage,
+            position: 0,
+            limit: length,
+            budget: length,
+            returns: Vec::new(),
+            finished: false,
+        };
+        // Bound the harness too: corrupt tapes cannot emit more events than tape bytes.
+        for _ in 0..=length {
+            match events.next() {
+                Some(Err(error)) => {
+                    assert!(events.next().is_none());
+                    assert!(events.next().is_none());
+                    return error;
+                }
+                Some(Ok(_)) => {}
+                None => panic!("corrupt tape was accepted"),
+            }
+        }
+        panic!("corrupt replay exceeded its byte budget")
+    }
+
+    fn replacement_slot(resume: u64, start: u64, end: u64) -> Vec<u8> {
+        let mut bytes = vec![VALUE_SLOT];
+        for position in [resume, start, end] {
+            bytes.extend_from_slice(&position.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn corrupt_replacement_ranges_cannot_reenter_controls_or_escape_subtrees() {
+        for (resume, start, end) in [
+            (0, 40, 50),
+            (24, 40, 50),
+            (25, 40, 50),
+            (30, 30, 40),
+            (30, 31, 31),
+            (30, 31, 101),
+            (30, 0, 40),
+        ] {
+            let mut bytes = replacement_slot(resume, start, end);
+            bytes.resize(100, NULL);
+            let error = corrupt_replay(bytes);
+            assert!(matches!(error, ToonError::Io { source, .. }
+                if source.kind() == io::ErrorKind::InvalidData));
+        }
+        let mut bytes = replacement_slot(26, 40, 70);
+        bytes.resize(100, NULL);
+        // This second reference fits the whole tape, but escapes the active replacement.
+        bytes[40..65].copy_from_slice(&replacement_slot(66, 75, 80));
+        let error = corrupt_replay(bytes);
+        assert!(error.to_string().contains("replacement value range"));
+
+        for end in [0_u64, 8, 9, 101] {
+            let mut bytes = vec![SKIP_VALUE];
+            bytes.extend_from_slice(&end.to_le_bytes());
+            bytes.resize(100, NULL);
+            let error = corrupt_replay(bytes);
+            assert!(error.to_string().contains("skipped value range"));
+        }
+    }
+
+    #[test]
+    fn corrupt_overlapping_references_cannot_amplify_replay() {
+        let mut bytes = replacement_slot(26, 40, 100);
+        bytes.resize(100, NULL);
+        // Without a physical SKIP record, returning to offset 26 revisits the same
+        // suffix. Strictly forward offsets alone do not bound that repeated work.
+        let error = corrupt_replay(bytes);
+        assert!(error.to_string().contains("replay budget"));
+    }
+
+    #[test]
     fn flat_objects_do_not_seek_per_event() {
         let mut input = String::from("{");
         for index in 0..10_000 {
@@ -1603,6 +2052,74 @@ mod tests {
         }
         expected.push_str("\ntail[2]: true,false");
         assert_eq!(output.bytes, expected.as_bytes());
+    }
+
+    #[test]
+    fn generated_replacements_stage_incrementally_and_publish_only_after_source_release() {
+        const COUNT: usize = 1_024;
+        let chunks = std::iter::once("{\"rows\":[".to_owned())
+            .chain((0..COUNT).map(|index| {
+                format!(
+                    "{}{{\"id\":{index},\"live\":false,\"live\":true}}",
+                    if index == 0 { "" } else { "],\"rows\":[" }
+                )
+            }))
+            .chain(std::iter::once("]}".to_owned()));
+        let eof = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let mut staging = Stage::new(Fault::None);
+        let input = GeneratedSource {
+            chunks: Box::new(chunks),
+            current: Cursor::new(Vec::new()),
+            writes: Rc::clone(&staging.writes),
+            previous: None,
+            eof: Rc::clone(&eof),
+            dropped: Rc::clone(&dropped),
+        };
+        let mut output = OutputAfterEof {
+            bytes: Vec::new(),
+            eof,
+            dropped,
+        };
+        write_toon_from_json_document(input, None, &mut staging, &mut output).unwrap();
+        assert_eq!(
+            output.bytes,
+            format!("rows[1]{{id,live}}:\n  {},true", COUNT - 1).as_bytes()
+        );
+    }
+
+    #[test]
+    fn replaced_members_still_validate_depth_and_late_source_failures() {
+        let deep = format!(
+            "{{\"a\":{}false{},\"a\":null}}",
+            "[".repeat(127),
+            "]".repeat(127)
+        );
+        let mut output = b"previous".to_vec();
+        assert!(
+            write_toon_from_json_document(
+                deep.as_bytes(),
+                None,
+                &mut Cursor::new(Vec::new()),
+                &mut output,
+            )
+            .is_err()
+        );
+        assert_eq!(output, b"previous");
+
+        let dropped = Rc::new(Cell::new(false));
+        let input = Source {
+            data: Cursor::new(br#"{"a":1,"a":{"b":2,"b":3}}"#.to_vec()),
+            ended: false,
+            fail_at_end: true,
+            dropped: Rc::clone(&dropped),
+        };
+        let error =
+            write_toon_from_json_document(input, None, &mut Cursor::new(Vec::new()), &mut output)
+                .unwrap_err();
+        assert_io(error, "Failed to read JSON input");
+        assert!(dropped.get());
+        assert_eq!(output, b"previous");
     }
 
     #[test]
