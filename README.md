@@ -891,6 +891,55 @@ already returned or bytes already written; use a staged encoder when output must
 successful input completion. Selected input retains its original nesting ancestry, and
 output encoders independently validate the additional root-array container.
 
+With both `serde` and `async-stream`, `deserialize_records_async::<T>(values)` and
+`serialize_records_async(records)` provide the same typed conversion for asynchronous
+sources. They accept sources that are not `Unpin`, forward readiness waits, convert one
+record per request, and release the source on an error, first EOF, or when the adapter is dropped.
+Borrowed serialization inputs are supported; deserialization returns owned records.
+Neither adapter reads ahead or retains a record across a readiness wait. Conversion
+errors gain a relative record index; source errors retain their original details.
+
+This connects byte input, selected TOON records, application transformations, schema
+encoding, and byte output without collecting the document:
+
+```rust
+use asupersync::io::{AsyncRead, AsyncWrite};
+use asupersync::stream::StreamExt;
+use serde::{Deserialize, Serialize};
+use toon::decode::{AsyncDecodeArrayStream, AsyncReaderLines};
+use toon::encode::{AsyncEncodeObjectRowStream, write_toon_from_async_lines};
+use toon::{deserialize_records_async, serialize_records_async};
+
+#[derive(Deserialize, Serialize)]
+struct Record { id: u64, name: String }
+
+async fn transform_records(
+    reader: impl AsyncRead,
+    writer: impl AsyncWrite,
+    count: usize,
+) -> toon::error::Result<()> {
+    let values = AsyncDecodeArrayStream::try_at_path(
+        AsyncReaderLines::new(reader), "/payload/rows", None,
+    )?;
+    let records = deserialize_records_async::<Record>(values).map(|record| {
+        record.map(|mut record| {
+            record.name.make_ascii_uppercase();
+            record
+        })
+    });
+    let output = AsyncEncodeObjectRowStream::try_new(
+        &["id", "name"], count, serialize_records_async(records), None,
+    )?;
+    write_toon_from_async_lines(output, writer).await
+}
+```
+
+The adapters yield between batches of immediately ready records. Each individual Serde
+conversion, user callback, and record destruction remains synchronous; the current record
+must fit in memory. Drain the complete pipeline to check the declared output count and
+input suffix. Earlier output can precede a late source or conversion error. The byte writer
+leaves flushing and shutdown to its caller.
+
 To avoid building individual records, use `decode_array_stream_at_path_from_reader` or
 `decode_array_stream_at_path_from_lines` with `DecodeStreamOptions`. These checked constructors
 yield the selected array's raw `JsonStreamEvent`s, including its opening and closing events.

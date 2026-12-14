@@ -68,6 +68,8 @@ pub use options::{
 pub use ser::{to_string, to_value, to_writer};
 #[cfg(feature = "serde")]
 pub use typed_stream::{deserialize_records, serialize_records};
+#[cfg(all(feature = "serde", feature = "async-stream"))]
+pub use typed_stream::{deserialize_records_async, serialize_records_async};
 
 /// Convenience wrapper: parse JSON text and encode to TOON.
 ///
