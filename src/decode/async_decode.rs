@@ -78,6 +78,8 @@ const STEPS_PER_YIELD: usize = 64;
 /// ```
 pub struct AsyncReaderLines<R: AsyncRead> {
     reader: Option<Pin<Box<R>>>,
+    error_context: &'static str,
+    retain_lf: bool,
     buffer: Box<[u8; crate::encode::primitives::WRITE_CHUNK_BYTES]>,
     position: usize,
     filled: usize,
@@ -89,8 +91,18 @@ impl<R: AsyncRead> AsyncReaderLines<R> {
     /// Pin the reader without reading or validating any input.
     #[must_use]
     pub fn new(reader: R) -> Self {
+        Self::with_line_framing(reader, "Failed to read TOON input", false)
+    }
+
+    pub(crate) fn with_line_framing(
+        reader: R,
+        error_context: &'static str,
+        retain_lf: bool,
+    ) -> Self {
         Self {
             reader: Some(Box::pin(reader)),
+            error_context,
+            retain_lf,
             buffer: Box::new([0; crate::encode::primitives::WRITE_CHUNK_BYTES]),
             position: 0,
             filled: 0,
@@ -104,11 +116,7 @@ impl<R: AsyncRead> AsyncReaderLines<R> {
         self.line = Vec::new();
         self.position = 0;
         self.filled = 0;
-        Poll::Ready(Some(Err(ToonError::io(
-            "Failed to read TOON input",
-            None,
-            source,
-        ))))
+        Poll::Ready(Some(Err(ToonError::io(self.error_context, None, source))))
     }
 
     fn finish_line(&mut self) -> Poll<Option<Result<String>>> {
@@ -137,7 +145,10 @@ impl<R: AsyncRead> Stream for AsyncReaderLines<R> {
             if this.position < this.filled {
                 let available = &this.buffer[this.position..this.filled];
                 if let Some(end) = available.iter().position(|&byte| byte == b'\n') {
-                    this.line.extend_from_slice(&available[..end]);
+                    // JSON Lines parsing retains its physical LF for exact error locations;
+                    // the public TOON line adapter continues returning text without LF.
+                    let length = if this.retain_lf { end + 1 } else { end };
+                    this.line.extend_from_slice(&available[..length]);
                     this.position += end + 1;
                     return this.finish_line();
                 }

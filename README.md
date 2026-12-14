@@ -1304,6 +1304,41 @@ assert_eq!(output, b"[2]:\n  - id: 1\n  - id: 2");
 # Ok::<(), toon::error::ToonError>(())
 ```
 
+With both `serde` and `async-stream` enabled, `json_lines_from_async_reader(reader)`
+accepts an asynchronous byte source and yields the same native values as the synchronous
+JSON Lines reader. `json_lines_from_async_lines(lines)` accepts a fallible stream of physical
+lines, with an optional line terminator on each item. Blank records and embedded additional
+lines are errors; BOM handling, duplicate resolution, number normalization, depth checks,
+and numbered parse diagnostics follow the synchronous reader.
+
+These adapters pin their sources internally, forward readiness and original source errors,
+release the source on the first EOF or error, and stop when dropped. They parse one requested
+record at a time and cooperate between batches of ready records. Parsing each individual
+record remains synchronous; memory depends on the largest record and fixed framing buffers.
+They compose with the async counted-item and explicit-schema encoders and with
+`deserialize_records_async` for application structs.
+
+```rust
+use asupersync::io::{AsyncRead, AsyncWrite};
+use toon::encode::{AsyncEncodeObjectRowStream, write_toon_from_async_lines};
+use toon::{error::Result, json_lines_from_async_reader};
+
+async fn convert_json_lines<R: AsyncRead, W: AsyncWrite>(
+    reader: R,
+    writer: W,
+    count: usize,
+) -> Result<()> {
+    let records = json_lines_from_async_reader(reader);
+    let lines =
+        AsyncEncodeObjectRowStream::try_new(&["id", "name"], count, records, None)?;
+    write_toon_from_async_lines(lines, writer).await
+}
+```
+
+The destination encoder checks the supplied count and schema. A late input or output
+failure can leave a partial TOON prefix, so drain the pipeline and use atomic publication
+when that is required.
+
 JSON text inputs use JavaScript's binary64 number model across library, reader, CLI, and
 WebAssembly encoding. Valid numbers that overflow, such as `1e400` and `-1e400`, normalize to
 `null`; underflow and negative zero normalize to `0`. Finite number text retains the existing

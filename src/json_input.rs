@@ -9,6 +9,9 @@ use crate::shared::array_path::ArrayPath;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::iter::FusedIterator;
 
+#[cfg(feature = "async-stream")]
+pub use asynchronous::{json_lines_from_async_lines, json_lines_from_async_reader};
+
 /// Preserve the ordinary string parser's fast path and diagnostics. Only rejected input
 /// needs a second pass to handle JSON numbers outside binary64's finite range.
 pub fn parse_json_str(input: &str) -> serde_json::Result<serde_json::Value> {
@@ -689,33 +692,180 @@ impl<R: BufRead> JsonLinesReader<R> {
         if self.text.is_empty() {
             return Ok(None);
         }
-        let bytes = if self.record == 0 {
-            self.text
-                .strip_prefix(&[0xef, 0xbb, 0xbf])
-                .unwrap_or(&self.text)
-        } else {
-            &self.text
-        };
         self.record = self.record.saturating_add(1);
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            json_lines_read_error(io::Error::new(io::ErrorKind::InvalidData, error))
-        })?;
-        let syntax = |message: &dyn std::fmt::Display| {
-            ToonError::json(format!(
-                "Failed to parse JSON Lines record {}: {message}",
-                self.record
-            ))
-        };
-        if bytes.iter().all(|&byte| json_whitespace(byte)) {
-            return Err(syntax(&"blank records are not allowed"));
-        }
-        let value = parse_json_str(text).map_err(|error| syntax(&error))?;
-        Ok(Some(JsonValue::from(value)))
+        parse_json_line(&self.text, self.record).map(Some)
     }
+}
+
+fn parse_json_line(bytes: &[u8], record: usize) -> Result<JsonValue> {
+    let bytes = if record == 1 {
+        bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)
+    } else {
+        bytes
+    };
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        json_lines_read_error(io::Error::new(io::ErrorKind::InvalidData, error))
+    })?;
+    let syntax = |message: &dyn std::fmt::Display| {
+        ToonError::json(format!(
+            "Failed to parse JSON Lines record {record}: {message}"
+        ))
+    };
+    if text.strip_suffix('\n').unwrap_or(text).contains('\n') {
+        return Err(syntax(&"each source item must contain one physical line"));
+    }
+    if bytes.iter().all(|&byte| json_whitespace(byte)) {
+        return Err(syntax(&"blank records are not allowed"));
+    }
+    parse_json_str(text)
+        .map(JsonValue::from)
+        .map_err(|error| syntax(&error))
 }
 
 fn json_lines_read_error(error: io::Error) -> ToonError {
     ToonError::io("Failed to read JSON Lines input", None, error)
+}
+
+#[cfg(feature = "async-stream")]
+mod asynchronous {
+    use super::{JsonValue, Result, parse_json_line};
+    use crate::decode::AsyncReaderLines;
+    use asupersync::io::AsyncRead;
+    use asupersync::stream::Stream;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    const RECORDS_PER_YIELD: usize = 64;
+
+    /// Parse asynchronous JSON Lines without collecting the source.
+    ///
+    /// Each source item must contain one physical line; its final LF or CRLF is optional.
+    /// Blank records and embedded physical newlines are errors. Empty input has no records.
+    /// One initial UTF-8 BOM is accepted only in the first record. Number normalization,
+    /// duplicate members, nesting limits, and numbered diagnostics share the synchronous
+    /// [`super::json_lines_from_reader`] parser. JSON locations refer to the supplied line,
+    /// including its terminator when present.
+    ///
+    /// Construction performs no polling. The source is pinned internally and need not be
+    /// [`Unpin`]. One requested line is parsed before another is polled, with a cooperative
+    /// handoff after 64 immediately ready records. The first EOF or error releases the source
+    /// and permanently exhausts the stream; source errors pass through unchanged. Dropping
+    /// the stream cancels further reads. Drain it to validate all records.
+    ///
+    /// Memory retains the current record's text and value. Parsing each individual record
+    /// runs synchronously, so that record must fit in memory. Counted array encoders also
+    /// include their enclosing root array when checking the record's nesting depth.
+    ///
+    /// ```
+    /// use asupersync::stream::{Stream, StreamExt};
+    /// use toon::{JsonValue, json_lines_from_async_lines};
+    /// use toon::error::Result;
+    ///
+    /// async fn receive(lines: impl Stream<Item = Result<String>>) -> Result<Vec<JsonValue>> {
+    ///     let mut records = json_lines_from_async_lines(lines);
+    ///     let mut values = Vec::new();
+    ///     while let Some(record) = records.next().await {
+    ///         values.push(record?);
+    ///     }
+    ///     Ok(values)
+    /// }
+    /// ```
+    pub fn json_lines_from_async_lines(
+        lines: impl Stream<Item = Result<String>>,
+    ) -> impl Stream<Item = Result<JsonValue>> + Unpin {
+        JsonLineStream {
+            source: Some(Box::pin(lines)),
+            record: 0,
+            since_yield: 0,
+        }
+    }
+
+    /// Read JSON Lines records from an asynchronous byte source.
+    ///
+    /// Shares [`json_lines_from_async_lines`] parsing and terminal behavior with the bounded
+    /// [`AsyncReaderLines`] byte framer. Record terminators are retained for the synchronous
+    /// reader's exact JSON error locations. LF, CRLF, an unterminated last record, split UTF-8,
+    /// and one initial BOM are accepted. A final LF does not create an extra blank record.
+    /// I/O and UTF-8 errors retain their original payload with JSON Lines input context.
+    /// An I/O failure during an unfinished line takes precedence over parsing that line.
+    ///
+    /// The reader is pinned without polling and need not be [`Unpin`]. Memory consists of
+    /// the current record plus an 8 KiB input buffer. Read-ahead is bounded by that buffer;
+    /// dropping the stream discards its buffered bytes. Parsing a complete record remains
+    /// synchronous. Drain the stream to validate the complete input.
+    ///
+    /// ```
+    /// use asupersync::io::{AsyncRead, AsyncWrite};
+    /// use toon::encode::{AsyncEncodeObjectRowStream, write_toon_from_async_lines};
+    /// use toon::{json_lines_from_async_reader, error::Result};
+    ///
+    /// async fn table(reader: impl AsyncRead, writer: impl AsyncWrite, count: usize) -> Result<()> {
+    ///     let records = json_lines_from_async_reader(reader);
+    ///     let lines = AsyncEncodeObjectRowStream::try_new(&["id", "name"], count, records, None)?;
+    ///     write_toon_from_async_lines(lines, writer).await
+    /// }
+    /// ```
+    pub fn json_lines_from_async_reader(
+        reader: impl AsyncRead,
+    ) -> impl Stream<Item = Result<JsonValue>> + Unpin {
+        json_lines_from_async_lines(AsyncReaderLines::with_line_framing(
+            reader,
+            "Failed to read JSON Lines input",
+            true,
+        ))
+    }
+
+    struct JsonLineStream<S> {
+        source: Option<Pin<Box<S>>>,
+        record: usize,
+        since_yield: usize,
+    }
+
+    impl<S: Stream<Item = Result<String>>> Stream for JsonLineStream<S> {
+        type Item = Result<JsonValue>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            let Some(source) = this.source.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if this.since_yield == RECORDS_PER_YIELD {
+                this.since_yield = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let result = match source.as_mut().poll_next(cx) {
+                Poll::Pending => {
+                    this.since_yield = 0;
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => {
+                    this.source = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Err(error))) => Err(error),
+                Poll::Ready(Some(Ok(line))) => {
+                    this.record = this.record.saturating_add(1);
+                    parse_json_line(line.as_bytes(), this.record)
+                }
+            };
+            if result.is_err() {
+                this.source = None;
+            } else {
+                this.since_yield += 1;
+            }
+            Poll::Ready(Some(result))
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (
+                0,
+                self.source
+                    .as_ref()
+                    .map_or(Some(0), |source| source.size_hint().1),
+            )
+        }
+    }
 }
 
 struct JsonArrayReader<R> {
@@ -3211,5 +3361,638 @@ mod array_reader_tests {
                 .map(|id| format!("\n  - id: {id}").len())
                 .sum::<usize>();
         assert_eq!(written.get(), expected);
+    }
+}
+
+#[cfg(all(test, feature = "async-stream"))]
+mod async_json_lines_tests {
+    use super::{
+        json_lines_from_async_lines, json_lines_from_async_reader, json_lines_from_reader,
+    };
+    use crate::encode::async_encode::AsyncEncodeArrayItemStream;
+    use crate::encode::{AsyncEncodeObjectRowStream, write_toon_from_async_lines};
+    use crate::error::{Result, ToonError};
+    use crate::{EncodeOptions, JsonValue};
+    use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use asupersync::stream::{Stream, iter};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::io;
+    use std::marker::PhantomPinned;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[derive(Default)]
+    struct Probe {
+        polls: Cell<usize>,
+        eof: Cell<bool>,
+        dropped: Cell<bool>,
+    }
+
+    type LineStep = Poll<Option<Result<String>>>;
+
+    struct Lines {
+        steps: RefCell<VecDeque<LineStep>>,
+        probe: Rc<Probe>,
+        _pinned: PhantomPinned,
+    }
+
+    impl Lines {
+        fn new(steps: impl IntoIterator<Item = LineStep>) -> (Self, Rc<Probe>) {
+            let probe = Rc::new(Probe::default());
+            (
+                Self {
+                    steps: RefCell::new(steps.into_iter().collect()),
+                    probe: Rc::clone(&probe),
+                    _pinned: PhantomPinned,
+                },
+                probe,
+            )
+        }
+    }
+
+    impl Stream for Lines {
+        type Item = Result<String>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.as_ref().get_ref();
+            this.probe.polls.set(this.probe.polls.get() + 1);
+            let result = this
+                .steps
+                .borrow_mut()
+                .pop_front()
+                .expect("polled past the scripted source");
+            if result.is_pending() {
+                cx.waker().wake_by_ref();
+            }
+            result
+        }
+    }
+
+    impl Drop for Lines {
+        fn drop(&mut self) {
+            self.probe.dropped.set(true);
+        }
+    }
+
+    fn line(text: &str) -> LineStep {
+        Poll::Ready(Some(Ok(text.to_string())))
+    }
+
+    struct Bytes<'a> {
+        input: &'a [u8],
+        offset: Cell<usize>,
+        pending: Cell<bool>,
+        chunk: usize,
+        fail_after: Option<usize>,
+        probe: Rc<Probe>,
+        _pinned: PhantomPinned,
+    }
+
+    impl<'a> Bytes<'a> {
+        fn new(input: &'a [u8], chunk: usize) -> (Self, Rc<Probe>) {
+            let probe = Rc::new(Probe::default());
+            (
+                Self {
+                    input,
+                    offset: Cell::new(0),
+                    pending: Cell::new(true),
+                    chunk,
+                    fail_after: None,
+                    probe: Rc::clone(&probe),
+                    _pinned: PhantomPinned,
+                },
+                probe,
+            )
+        }
+    }
+
+    impl AsyncRead for Bytes<'_> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.as_ref().get_ref();
+            assert!(!this.probe.eof.get(), "polled after the first byte-source EOF");
+            this.probe.polls.set(this.probe.polls.get() + 1);
+            if this.pending.replace(!this.pending.get()) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let offset = this.offset.get();
+            if this.fail_after == Some(offset) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    InputFailure("byte source"),
+                )));
+            }
+            if offset == this.input.len() {
+                this.probe.eof.set(true);
+                return Poll::Ready(Ok(()));
+            }
+            let end = this.fail_after.unwrap_or(this.input.len());
+            let count = this.chunk.min(end - offset).min(output.remaining());
+            output.put_slice(&this.input[offset..offset + count]);
+            this.offset.set(offset + count);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for Bytes<'_> {
+        fn drop(&mut self) {
+            self.probe.dropped.set(true);
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..100_000 {
+            if let Poll::Ready(item) = Pin::new(&mut *stream).poll_next(&mut context) {
+                return item;
+            }
+        }
+        panic!("JSON Lines stream failed to make progress");
+    }
+
+    fn collect<S: Stream<Item = Result<JsonValue>> + Unpin>(
+        mut stream: S,
+    ) -> Result<Vec<JsonValue>> {
+        let mut records = Vec::new();
+        while let Some(record) = next(&mut stream) {
+            records.push(record?);
+        }
+        Ok(records)
+    }
+
+    fn run<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..100_000 {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+        panic!("JSON Lines pipeline failed to make progress");
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct InputFailure(&'static str);
+
+    impl std::fmt::Display for InputFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for InputFailure {}
+
+    fn require_send<T: Send>(_: T) {}
+
+    #[test]
+    fn async_json_lines_match_sync_bom_numbers_duplicates_and_unicode() {
+        let input = concat!(
+            "\u{feff}",
+            r#"{"same":1,"tail":false,"same":2,"text":"雪😀\n"}"#,
+            "\r\n1e400\n-1e400\r\n0.3333333333333333333333\n",
+            "[true,null,{\"empty\":[]}]\nfalse",
+        );
+        let expected = json_lines_from_reader(input.as_bytes())
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            crate::json_stringify(&expected[0], 0),
+            r#"{"same":2,"tail":false,"text":"雪😀\n"}"#,
+        );
+        assert_eq!(expected[1], JsonValue::from(crate::JsonPrimitive::Null));
+        assert_eq!(expected[2], JsonValue::from(crate::JsonPrimitive::Null));
+        assert_eq!(expected[3], JsonValue::from(1.0 / 3.0));
+        let lines = iter(input.split_inclusive('\n').map(|text| Ok(text.to_string())));
+        assert_eq!(
+            collect(json_lines_from_async_lines(lines)).unwrap(),
+            expected
+        );
+        for chunk in [1, 3, 64] {
+            let (reader, probe) = Bytes::new(input.as_bytes(), chunk);
+            assert_eq!(
+                collect(json_lines_from_async_reader(reader)).unwrap(),
+                expected,
+                "chunk {chunk}",
+            );
+            assert!(probe.eof.get() && probe.dropped.get());
+        }
+        let number = format!("1{}e-5000", "0".repeat(5000));
+        assert_eq!(
+            collect(json_lines_from_async_reader(io::Cursor::new(number))).unwrap(),
+            [JsonValue::from(1.0)],
+        );
+        require_send(json_lines_from_async_lines(iter([Ok("true".to_string())])));
+        require_send(json_lines_from_async_reader(io::Cursor::new(b"true")));
+    }
+
+    #[test]
+    fn async_json_lines_pin_sources_forward_pending_and_fuse_first_eof() {
+        let (source, probe) = Lines::new([
+            Poll::Pending,
+            line("true"),
+            Poll::Pending,
+            line("false"),
+            Poll::Ready(None),
+            line("must not resurrect"),
+        ]);
+        let mut records = json_lines_from_async_lines(source);
+        assert_eq!(probe.polls.get(), 0);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut records).poll_next(&mut context).is_pending());
+        assert_eq!(probe.polls.get(), 1);
+        assert_eq!(next(&mut records).unwrap().unwrap(), JsonValue::from(true));
+        assert_eq!(probe.polls.get(), 2, "must not prefetch another line");
+        assert!(Pin::new(&mut records).poll_next(&mut context).is_pending());
+        assert_eq!(next(&mut records).unwrap().unwrap(), JsonValue::from(false));
+        assert_eq!(probe.polls.get(), 4);
+        assert!(next(&mut records).is_none());
+        assert!(probe.dropped.get());
+        assert_eq!(records.size_hint(), (0, Some(0)));
+        assert!(next(&mut records).is_none());
+        assert_eq!(probe.polls.get(), 5);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+
+        let (source, probe) = Lines::new([line("true"), line("false")]);
+        let mut records = json_lines_from_async_lines(source);
+        assert!(next(&mut records).unwrap().is_ok());
+        drop(records);
+        assert!(probe.dropped.get());
+        assert_eq!(probe.polls.get(), 1);
+        for input in [b"".as_slice(), b"false", b"false\n"] {
+            let (reader, probe) = Bytes::new(input, 1);
+            let mut records = json_lines_from_async_reader(reader);
+            assert_eq!(probe.polls.get(), 0);
+            if !input.is_empty() {
+                assert_eq!(next(&mut records).unwrap().unwrap(), JsonValue::from(false));
+                assert_eq!(probe.dropped.get(), !input.ends_with(b"\n"));
+            }
+            assert!(next(&mut records).is_none());
+            assert!(probe.eof.get() && probe.dropped.get());
+            let polls = probe.polls.get();
+            assert!(next(&mut records).is_none());
+            assert_eq!(probe.polls.get(), polls);
+        }
+    }
+
+    #[test]
+    fn async_json_lines_reject_bad_records_with_shared_diagnostics_and_drop() {
+        for bad in [
+            "\n",
+            " \t\r\n",
+            "{} []\n",
+            "{\n",
+            "[1e400,]\n",
+            "\"bad\\x\"\n",
+            "\u{feff}1\n",
+        ] {
+            let input = format!("true\n{bad}false\n");
+            let expected = json_lines_from_reader(input.as_bytes())
+                .nth(1)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            let (source, probe) = Lines::new([line("true\n"), line(bad), line("false")]);
+            let mut records = json_lines_from_async_lines(source);
+            assert!(next(&mut records).unwrap().is_ok());
+            assert_eq!(
+                next(&mut records).unwrap().unwrap_err().to_string(),
+                expected
+            );
+            assert!(probe.dropped.get());
+            assert!(next(&mut records).is_none());
+            assert_eq!(probe.polls.get(), 2);
+        }
+        for bad in ["", "\u{feff}", "\u{feff}\u{feff}1", "[\n0\n]", "1\n2"] {
+            let (source, probe) = Lines::new([line(bad), line("false")]);
+            let mut records = json_lines_from_async_lines(source);
+            let error = next(&mut records).unwrap().unwrap_err();
+            assert!(error.to_string().contains("JSON Lines record 1"));
+            assert!(probe.dropped.get());
+            assert!(next(&mut records).is_none());
+            assert_eq!(probe.polls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn async_json_lines_byte_and_line_errors_retain_physical_terminator_locations() {
+        for record in [
+            "{",
+            "{\n",
+            "{\r\n",
+            "[true,",
+            "[true,\n",
+            "[true,\r\n",
+            "\"unterminated",
+            "\"unterminated\n",
+            "\"unterminated\r\n",
+            "1e400 trailing\n",
+        ] {
+            for prefix in ["", "true\r\n"] {
+                let input = format!("{prefix}{record}");
+                let expected = json_lines_from_reader(input.as_bytes())
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap_err()
+                    .to_string();
+                let lines = iter(input.split_inclusive('\n').map(|text| Ok(text.to_string())));
+                let error = collect(json_lines_from_async_lines(lines)).unwrap_err();
+                assert_eq!(error.to_string(), expected, "line source {input:?}");
+                for chunk in [1, 64] {
+                    let (reader, probe) = Bytes::new(input.as_bytes(), chunk);
+                    let error = collect(json_lines_from_async_reader(reader)).unwrap_err();
+                    assert_eq!(error.to_string(), expected, "byte source {input:?}");
+                    assert!(probe.dropped.get());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn async_json_lines_preserve_typed_source_and_unfinished_byte_errors() {
+        let original = ToonError::io(
+            "upstream operation",
+            Some(PathBuf::from("original.jsonl")),
+            io::Error::new(io::ErrorKind::ConnectionReset, InputFailure("line source")),
+        );
+        let (source, probe) = Lines::new([
+            line("true"),
+            Poll::Ready(Some(Err(original))),
+            line("false"),
+        ]);
+        let mut records = json_lines_from_async_lines(source);
+        assert!(next(&mut records).unwrap().is_ok());
+        let ToonError::Io {
+            operation,
+            path,
+            source,
+        } = next(&mut records).unwrap().unwrap_err()
+        else {
+            panic!("original line error lost");
+        };
+        assert_eq!(operation, "upstream operation");
+        assert_eq!(path, Some(PathBuf::from("original.jsonl")));
+        assert_eq!(source.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            source.get_ref().unwrap().downcast_ref::<InputFailure>(),
+            Some(&InputFailure("line source")),
+        );
+        assert!(probe.dropped.get());
+        assert!(next(&mut records).is_none());
+        assert_eq!(probe.polls.get(), 2);
+
+        let input = b"true\n\xff[1,";
+        for fail_after in [0, 5, 6, input.len()] {
+            let (mut reader, probe) = Bytes::new(input, 1);
+            reader.fail_after = Some(fail_after);
+            let error = collect(json_lines_from_async_reader(reader)).unwrap_err();
+            let ToonError::Io {
+                operation, source, ..
+            } = error
+            else {
+                panic!("unfinished JSON must preserve the byte-source error");
+            };
+            assert_eq!(operation, "Failed to read JSON Lines input");
+            assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                source.get_ref().unwrap().downcast_ref::<InputFailure>(),
+                Some(&InputFailure("byte source")),
+            );
+            assert!(probe.dropped.get());
+        }
+        for input in [b"\xff\n".as_slice(), b"\xef", b"\xef\xbb", b"true\n\xff\n"] {
+            let (reader, probe) = Bytes::new(input, 1);
+            let error = collect(json_lines_from_async_reader(reader)).unwrap_err();
+            let ToonError::Io {
+                operation, source, ..
+            } = error
+            else {
+                panic!("UTF-8 failure lost its I/O context");
+            };
+            assert_eq!(operation, "Failed to read JSON Lines input");
+            assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+            assert!(probe.dropped.get());
+        }
+    }
+
+    #[test]
+    fn async_json_lines_budget_ready_records_without_prefetching() {
+        let steps =
+            (0..64)
+                .map(|_| line("true"))
+                .chain([Poll::Pending, line("false"), Poll::Ready(None)]);
+        let (source, probe) = Lines::new(steps);
+        let mut records = json_lines_from_async_lines(source);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        for count in 1..=64 {
+            assert!(matches!(
+                Pin::new(&mut records).poll_next(&mut context),
+                Poll::Ready(Some(Ok(_)))
+            ));
+            assert_eq!(probe.polls.get(), count);
+        }
+        assert!(Pin::new(&mut records).poll_next(&mut context).is_pending());
+        assert_eq!(probe.polls.get(), 64);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(Pin::new(&mut records).poll_next(&mut context).is_pending());
+        assert_eq!(probe.polls.get(), 65);
+        assert_eq!(next(&mut records).unwrap().unwrap(), JsonValue::from(false));
+        assert!(next(&mut records).is_none());
+        assert!(probe.dropped.get());
+    }
+
+    #[test]
+    fn async_json_lines_counted_encoding_checks_depth_counts_and_late_records() {
+        for depth in [126, 127, 128] {
+            let input = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            let records = json_lines_from_async_reader(io::Cursor::new(input));
+            let lines = AsyncEncodeArrayItemStream::try_new(1, records, None).unwrap();
+            let mut output = Vec::new();
+            let result = run(write_toon_from_async_lines(lines, &mut output));
+            if depth == 126 {
+                result.unwrap();
+                assert!(crate::try_decode_from_reader(output.as_slice(), None).is_ok());
+            } else {
+                let error = result.unwrap_err();
+                let expected = if depth == 127 {
+                    "Nesting depth"
+                } else {
+                    "JSON Lines record 1"
+                };
+                assert!(error.to_string().contains(expected), "{error}");
+                assert_eq!(output, b"[1]:");
+            }
+        }
+        for (count, input, prefix) in [
+            (1, "", "[1]:"),
+            (0, "true\n", "[0]:"),
+            (1, "true\nfalse\n", "[1]:\n  - true"),
+            (1, "true\n{", "[1]:\n  - true"),
+            (1, "true\n\n", "[1]:\n  - true"),
+        ] {
+            let records = json_lines_from_async_reader(io::Cursor::new(input));
+            let lines = AsyncEncodeArrayItemStream::try_new(count, records, None).unwrap();
+            let mut output = Vec::new();
+            let error = run(write_toon_from_async_lines(lines, &mut output)).unwrap_err();
+            assert_eq!(output, prefix.as_bytes());
+            if input.ends_with('{') || input.ends_with("\n\n") {
+                assert!(error.to_string().contains("JSON Lines record 2"));
+            }
+        }
+        for options in [
+            EncodeOptions {
+                indent: Some(0),
+                ..Default::default()
+            },
+            EncodeOptions {
+                delimiter: Some(';'),
+                ..Default::default()
+            },
+        ] {
+            let (reader, probe) = Bytes::new(b"true\n", 1);
+            let records = json_lines_from_async_reader(reader);
+            assert!(AsyncEncodeArrayItemStream::try_new(1, records, Some(options)).is_err());
+            assert_eq!(probe.polls.get(), 0);
+            assert!(probe.dropped.get());
+        }
+        let (source, probe) = Lines::new([line("{\"id\":7}")]);
+        let records = json_lines_from_async_lines(source);
+        assert!(AsyncEncodeObjectRowStream::try_new(&["id", "id"], 1, records, None).is_err());
+        assert_eq!(probe.polls.get(), 0);
+        assert!(probe.dropped.get());
+    }
+
+    struct ShortWriter {
+        output: Rc<RefCell<Vec<u8>>>,
+        remaining: usize,
+        pending: bool,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.pending {
+                this.pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.pending = true;
+            if this.remaining == 0 {
+                return Poll::Ready(Err(io::Error::from_raw_os_error(28)));
+            }
+            let count = bytes.len().min(1);
+            this.output.borrow_mut().extend_from_slice(&bytes[..count]);
+            this.remaining -= count;
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            panic!("the caller owns flushing");
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            panic!("the caller owns shutdown");
+        }
+    }
+
+    #[test]
+    fn async_json_lines_respect_sink_backpressure_and_release_on_failure() {
+        for (allowance, expected_polls) in [(0, 0), (b"[2]{id}:\n  ".len(), 1)] {
+            let (source, probe) =
+                Lines::new([line("{\"id\":7}"), line("{\"id\":9}"), Poll::Ready(None)]);
+            let records = json_lines_from_async_lines(source);
+            let lines = AsyncEncodeObjectRowStream::try_new(&["id"], 2, records, None).unwrap();
+            let output = Rc::new(RefCell::new(Vec::new()));
+            let writer = ShortWriter {
+                output: Rc::clone(&output),
+                remaining: allowance,
+                pending: true,
+            };
+            let error = run(write_toon_from_async_lines(lines, writer)).unwrap_err();
+            let ToonError::Io { source, .. } = error else {
+                panic!("original sink failure lost");
+            };
+            assert_eq!(source.raw_os_error(), Some(28));
+            assert_eq!(output.borrow().len(), allowance);
+            assert_eq!(probe.polls.get(), expected_polls);
+            assert!(probe.dropped.get());
+        }
+    }
+
+    #[test]
+    fn async_json_lines_byte_source_composes_through_a_real_duplex_table_pipeline() {
+        let input = concat!(
+            "\u{feff}",
+            r#"{"name":"old","id":7,"name":"雪😀"}"#,
+            "\r\n",
+            r#"{"id":9,"name":"Ada"}"#,
+        );
+        let (sender, receiver) = asupersync::io::duplex(1);
+        let source = iter(input.split('\n').map(|text| Ok(text.to_string())));
+        let mut producer = Box::pin(write_toon_from_async_lines(source, sender));
+        let records = json_lines_from_async_reader(receiver);
+        let lines = AsyncEncodeObjectRowStream::try_new(&["id", "name"], 2, records, None).unwrap();
+        let mut output = Vec::new();
+        let mut consumer = Box::pin(write_toon_from_async_lines(lines, &mut output));
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        let mut sent = false;
+        let mut received = false;
+        let mut send_waits = 0;
+        let mut receive_waits = 0;
+        for _ in 0..(input.len() + 1) * 8 {
+            if !sent {
+                match producer.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => {
+                        result.unwrap();
+                        sent = true;
+                    }
+                    Poll::Pending => send_waits += 1,
+                }
+            }
+            if !received {
+                match consumer.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => {
+                        result.unwrap();
+                        received = true;
+                    }
+                    Poll::Pending => receive_waits += 1,
+                }
+            }
+            if sent && received {
+                break;
+            }
+        }
+        assert!(sent && received, "pipeline must validate final source EOF");
+        assert!(send_waits > 0 && receive_waits > 0);
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        drop(consumer);
+        assert_eq!(output, "[2]{id,name}:\n  7,雪😀\n  9,Ada".as_bytes());
     }
 }

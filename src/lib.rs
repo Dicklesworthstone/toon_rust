@@ -59,6 +59,8 @@ pub use json_input::{
     json_lines_from_reader, write_toon_from_json, write_toon_from_json_array,
     write_toon_from_json_array_rows, write_toon_from_json_lines, write_toon_from_json_lines_rows,
 };
+#[cfg(all(feature = "serde", feature = "async-stream"))]
+pub use json_input::{json_lines_from_async_lines, json_lines_from_async_reader};
 pub use json_stream::{json_stream_from_events, write_json_from_events, write_json_from_toon};
 pub use options::{
     DecodeOptions, DecodeStreamOptions, EncodeOptions, EncodeReplacer, ResolvedDecodeOptions,
