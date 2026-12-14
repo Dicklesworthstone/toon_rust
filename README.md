@@ -679,14 +679,19 @@ toon records.toon --jsonl --expand-paths safe |
 
 `--stream-document` encodes an entire JSON document, including several independently sized
 arrays inside nested objects or other arrays. It stages structural events in a temporary file,
-records each array's length when its closing bracket arrives, and publishes TOON after the
-complete JSON input succeeds. Arrays use expanded list form; object order, empty containers,
-scalar values, and numeric normalization are preserved. `--indent`, `--delimiter`, `--stats`,
+records each array's length and layout when its closing bracket arrives, and publishes TOON
+after the complete JSON input succeeds. Primitive arrays use inline form; uniform nonempty
+objects with primitive fields use tables in the first row's column order. Later rows may
+reorder those fields. Sparse, heterogeneous, or nested rows select expanded lists for the
+whole array, preserving the original field order and every value. Arrays directly inside
+arrays follow the ordinary encoder's expanded-object convention. Surrounding member order,
+empty containers, scalar values, and numeric normalization are preserved. `--indent`, `--delimiter`, `--stats`,
 stdin, file output, and same-path conversion work normally.
 
-Memory is bounded by open-container metadata, the names of members in open objects, the
-largest scalar or key, and fixed I/O buffers. No array or complete semantic document is
-collected. Temporary disk space grows with the input's structural representation. This mode
+Parsing retains open-container metadata, the names of members in open objects, candidate
+table schemas, and the largest scalar or key. Replay retains one primitive-object row and
+its schema, with fixed I/O buffers; it never collects a complete array or document. Temporary
+disk space grows with the input's structural representation. This mode
 requires unique member names within every JSON object: repeated names are rejected before
 publication because JSON replacement and TOON object merging would otherwise differ.
 Key folding and replacers require the ordinary encoder or an appropriate record pipeline.
@@ -1151,7 +1156,8 @@ flushing and any final newline to the caller.
 For a complete JSON document with unknown nested array lengths,
 `write_toon_from_json_document(reader, options, staging, writer)` uses a seekable event tape
 instead of retaining the value tree. It preserves every surrounding object and array,
-validates the complete input before publication, and emits arrays in expanded list form:
+validates the complete input before publication, and selects the same inline, tabular, or
+expanded array layouts as ordinary encoding:
 
 ```rust
 use std::io::Cursor;
@@ -1162,14 +1168,15 @@ let mut staging = Cursor::new(Vec::new()); // Use a read/write file for large in
 let mut output = Vec::new();
 write_toon_from_json_document(&input[..], None, &mut staging, &mut output)?;
 assert_eq!(output,
-    b"meta:\n  page: 1\nids[2]:\n  - 7\n  - 9\nflags[2]:\n  - true\n  - false");
+    b"meta:\n  page: 1\nids[2]: 7,9\nflags[2]: true,false");
 # Ok::<(), toon::error::ToonError>(())
 ```
 
 This API requires the `serde` feature. Staging starts at its current position and must
 support overwrites after seeking; existing prefix and tail bytes are excluded from replay.
-Use a file to keep document storage off the heap. Memory holds the current scalar/key,
-open-container state, distinct member names for open objects, and fixed I/O buffers.
+Use a file to keep document storage off the heap. Parsing retains the current scalar/key,
+open-container state, distinct member names for open objects, and candidate schemas.
+Replay holds at most one primitive-object row plus its schema and fixed I/O buffers.
 Duplicate JSON member names, replacers, and key folding are rejected. Input and staging
 failures before replay leave the destination untouched; replay read or output errors can
 leave partial output. Flushing and a final newline remain under the caller's control.

@@ -11,7 +11,7 @@ use crate::options::{
     EncodeOptions, KeyFoldingMode, ResolvedEncodeOptions, try_resolve_encode_options,
 };
 
-use super::primitives::{ToonWriter, format_header};
+use super::primitives::ToonWriter;
 
 /// Write fallible structural events as TOON without collecting a value or an array.
 ///
@@ -139,7 +139,7 @@ impl<I: Iterator<Item = Result<JsonStreamEvent>>> Iterator for EncodeEventLines<
 
 impl<I: Iterator<Item = Result<JsonStreamEvent>>> FusedIterator for EncodeEventLines<I> {}
 
-struct EventEncoder {
+pub struct EventEncoder {
     validator: EventValidator,
     output: EventOutput,
 }
@@ -160,7 +160,7 @@ pub fn prepare_event_encoding(options: Option<EncodeOptions>) -> Result<Resolved
 }
 
 impl EventEncoder {
-    fn new(options: Option<EncodeOptions>) -> Result<Self> {
+    pub(crate) fn new(options: Option<EncodeOptions>) -> Result<Self> {
         let options = prepare_event_encoding(options)?;
         Ok(Self {
             validator: EventValidator::default(),
@@ -173,7 +173,7 @@ impl EventEncoder {
         })
     }
 
-    fn write_event(
+    pub(crate) fn write_event(
         &mut self,
         event: &JsonStreamEvent,
         writer: &mut (impl Write + ?Sized),
@@ -182,8 +182,110 @@ impl EventEncoder {
         self.output.write_event(event, writer)
     }
 
-    fn finish(&self) -> Result<()> {
+    pub(crate) fn finish(&self) -> Result<()> {
         self.validator.finish()
+    }
+
+    /// Publish a staged compact array in the current structural position. The caller
+    /// supplies one primitive cell per inline item, or a schema-ordered row for a table.
+    /// Reading the source's final item also checks its recorded closing array event.
+    #[cfg(feature = "serde")]
+    pub(crate) fn write_compact_array(
+        &mut self,
+        length: usize,
+        fields: Option<&[String]>,
+        mut rows: impl Iterator<Item = Result<Vec<crate::JsonPrimitive>>>,
+        writer: &mut (impl Write + ?Sized),
+    ) -> Result<()> {
+        if let Some(fields) = fields {
+            let unique: std::collections::HashSet<_> = fields.iter().collect();
+            if fields.is_empty() || unique.len() != fields.len() {
+                return Err(ToonError::event_stream(
+                    "A compact table requires nonempty, unique column names",
+                ));
+            }
+        }
+        self.validator
+            .accept(&JsonStreamEvent::StartArray { length })?;
+        let mut output = ToonWriter::new(writer);
+        self.output.start_array(length, fields, &mut output)?;
+        output.finish().map_err(write_error)?;
+
+        for index in 0..length {
+            let row = rows.next().transpose()?.ok_or_else(|| {
+                ToonError::event_stream(format!(
+                    "Array declares {length} items but received {index}"
+                ))
+            })?;
+            self.write_compact_row(row, fields, index, writer)?;
+        }
+        if let Some(row) = rows.next() {
+            row?;
+            return Err(ToonError::event_stream(format!(
+                "Array declares {length} items but received an additional item"
+            )));
+        }
+        self.write_event(&JsonStreamEvent::EndArray, writer)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    fn write_compact_row(
+        &mut self,
+        row: Vec<crate::JsonPrimitive>,
+        fields: Option<&[String]>,
+        index: usize,
+        writer: &mut (impl Write + ?Sized),
+    ) -> Result<()> {
+        let width = fields.map_or(1, <[String]>::len);
+        if row.len() != width {
+            return Err(ToonError::event_stream(format!(
+                "Compact array item has {} cells but expected {width}",
+                row.len()
+            )));
+        }
+        if fields.is_some() {
+            self.validator.accept(&JsonStreamEvent::StartObject)?;
+        }
+        let Position::Item(depth) = self.output.start_value()? else {
+            return Err(ToonError::event_stream(
+                "Compact array item outside of array context",
+            ));
+        };
+        let mut output = ToonWriter::new(writer);
+        if fields.is_some() {
+            self.output.line(depth, &mut output)?;
+        } else if index == 0 {
+            output.text(" ").map_err(write_error)?;
+        } else {
+            output
+                .character(self.output.delimiter)
+                .map_err(write_error)?;
+        }
+        for (column, value) in row.into_iter().enumerate() {
+            if let Some(fields) = fields {
+                self.validator.accept(&JsonStreamEvent::Key {
+                    key: fields[column].clone(),
+                    was_quoted: false,
+                })?;
+                if column > 0 {
+                    output
+                        .character(self.output.delimiter)
+                        .map_err(write_error)?;
+                }
+            }
+            let event = JsonStreamEvent::Primitive { value };
+            self.validator.accept(&event)?;
+            if let JsonStreamEvent::Primitive { value } = event {
+                output
+                    .primitive(&value, self.output.delimiter)
+                    .map_err(write_error)?;
+            }
+        }
+        if fields.is_some() {
+            self.validator.accept(&JsonStreamEvent::EndObject)?;
+        }
+        output.finish().map_err(write_error)
     }
 }
 
@@ -330,6 +432,54 @@ impl EventOutput {
         }
     }
 
+    fn start_array(
+        &mut self,
+        length: usize,
+        fields: Option<&[String]>,
+        output: &mut ToonWriter<'_, impl Write + ?Sized>,
+    ) -> Result<()> {
+        if length > MAX_DECLARED_ARRAY_LENGTH {
+            return Err(ToonError::event_stream(format!(
+                "Declared array length {length} exceeds maximum allowed ({MAX_DECLARED_ARRAY_LENGTH})"
+            )));
+        }
+        let item_depth = match self.start_value()? {
+            Position::Root => {
+                self.line(0, output)?;
+                1
+            }
+            Position::Member(depth) => depth + 1,
+            Position::Item(depth) => {
+                self.line(depth, output)?;
+                output.text("- ").map_err(write_error)?;
+                depth + 1
+            }
+        };
+        output.text("[").map_err(write_error)?;
+        output.text(&length.to_string()).map_err(write_error)?;
+        if self.delimiter != ',' {
+            output.character(self.delimiter).map_err(write_error)?;
+        }
+        output.text("]").map_err(write_error)?;
+        if let Some(fields) = fields {
+            output.text("{").map_err(write_error)?;
+            for (index, field) in fields.iter().enumerate() {
+                if index > 0 {
+                    output.character(self.delimiter).map_err(write_error)?;
+                }
+                output.key(field).map_err(write_error)?;
+            }
+            output.text("}").map_err(write_error)?;
+        }
+        output.text(":").map_err(write_error)?;
+        self.frames.push(Frame::Array {
+            item_depth,
+            length,
+            seen: 0,
+        });
+        Ok(())
+    }
+
     fn write_event(
         &mut self,
         event: &JsonStreamEvent,
@@ -362,31 +512,7 @@ impl EventOutput {
                 });
             }
             JsonStreamEvent::StartArray { length } => {
-                if *length > MAX_DECLARED_ARRAY_LENGTH {
-                    return Err(ToonError::event_stream(format!(
-                        "Declared array length {length} exceeds maximum allowed ({MAX_DECLARED_ARRAY_LENGTH})"
-                    )));
-                }
-                let item_depth = match self.start_value()? {
-                    Position::Root => {
-                        self.line(0, &mut output)?;
-                        1
-                    }
-                    Position::Member(depth) => depth + 1,
-                    Position::Item(depth) => {
-                        self.line(depth, &mut output)?;
-                        output.text("- ").map_err(write_error)?;
-                        depth + 1
-                    }
-                };
-                output
-                    .text(&format_header(*length, None, None, self.delimiter))
-                    .map_err(write_error)?;
-                self.frames.push(Frame::Array {
-                    item_depth,
-                    length: *length,
-                    seen: 0,
-                });
+                self.start_array(*length, None, &mut output)?;
                 complete = true;
             }
             JsonStreamEvent::EndObject => {
@@ -1385,5 +1511,132 @@ mod tests {
         let error = write_toon_from_events(events, None, &mut output).unwrap_err();
         assert!(error.to_string().contains("received an additional item"));
         assert_eq!(output, b"[1]:\n  - 1");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn compact_rows_reach_the_writer_before_reading_another_row_or_the_tail() {
+        let bytes = Rc::new(RefCell::new(Vec::new()));
+        let mut writer = SharedWriter(Rc::clone(&bytes));
+        let mut encoder = EventEncoder::new(None).unwrap();
+        let mut calls = 0;
+        let rows = std::iter::from_fn(|| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(*bytes.borrow(), b"[2]{id,name}:");
+                    Some(Ok(vec![
+                        JsonPrimitive::Number(7.0),
+                        JsonPrimitive::String("Ada".into()),
+                    ]))
+                }
+                2 => {
+                    assert_eq!(*bytes.borrow(), b"[2]{id,name}:\n  7,Ada");
+                    Some(Ok(vec![
+                        JsonPrimitive::Number(9.0),
+                        JsonPrimitive::String("Lin, Jr.".into()),
+                    ]))
+                }
+                3 => {
+                    assert_eq!(*bytes.borrow(), b"[2]{id,name}:\n  7,Ada\n  9,\"Lin, Jr.\"");
+                    None
+                }
+                _ => panic!("read beyond the first EOF"),
+            }
+        });
+        encoder
+            .write_compact_array(2, Some(&["id".into(), "name".into()]), rows, &mut writer)
+            .unwrap();
+        encoder.finish().unwrap();
+        assert_eq!(calls, 3);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn compact_arrays_reject_width_count_and_tail_failures() {
+        for (length, fields, rows, message) in [
+            (2, None, vec![vec![JsonPrimitive::Null]], "received 1"),
+            (0, None, vec![vec![JsonPrimitive::Null]], "additional item"),
+            (1, None, vec![Vec::new()], "expected 1"),
+            (
+                1,
+                Some(vec!["a".into(), "b".into()]),
+                vec![vec![JsonPrimitive::Null]],
+                "expected 2",
+            ),
+        ] {
+            let error = EventEncoder::new(None)
+                .unwrap()
+                .write_compact_array(
+                    length,
+                    fields.as_deref(),
+                    rows.into_iter().map(Ok),
+                    &mut Vec::new(),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        let mut output = Vec::new();
+        let error = EventEncoder::new(None)
+            .unwrap()
+            .write_compact_array(
+                1,
+                None,
+                [
+                    Ok(vec![JsonPrimitive::Number(1.0)]),
+                    Err(ToonError::io(
+                        "staged tail",
+                        None,
+                        io::Error::other(IoPayload),
+                    )),
+                ]
+                .into_iter(),
+                &mut output,
+            )
+            .unwrap_err();
+        let ToonError::Io {
+            operation, source, ..
+        } = error
+        else {
+            panic!("expected the original source error");
+        };
+        assert_eq!(operation, "staged tail");
+        assert!(source.get_ref().unwrap().is::<IoPayload>());
+        assert_eq!(output, b"[1]: 1");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn compact_output_failures_stop_before_the_next_row() {
+        struct FailAfterHeader(bool);
+        impl Write for FailAfterHeader {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Err(io::Error::other(IoPayload));
+                }
+                self.0 = true;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("caller controls flushing");
+            }
+        }
+        for fields in [None, Some(vec!["value".into()])] {
+            let calls = Cell::new(0);
+            let rows = std::iter::from_fn(|| {
+                calls.set(calls.get() + 1);
+                Some(Ok(vec![JsonPrimitive::String("λ\\\"".repeat(20_000))]))
+            });
+            let error = EventEncoder::new(None)
+                .unwrap()
+                .write_compact_array(2, fields.as_deref(), rows, &mut FailAfterHeader(false))
+                .unwrap_err();
+            let ToonError::Io { source, .. } = error else {
+                panic!("expected output error");
+            };
+            assert!(source.get_ref().unwrap().is::<IoPayload>());
+            assert_eq!(calls.get(), 1);
+        }
     }
 }

@@ -3858,25 +3858,19 @@ mod streaming_document {
     fn expected(indent: usize, suffix: &str) -> String {
         let one = " ".repeat(indent);
         let two = " ".repeat(indent * 2);
-        let three = " ".repeat(indent * 3);
+        let delimiter = if suffix.is_empty() { "," } else { suffix };
         format!(
             "meta:\n\
              {one}kind: demo\n\
              first[2{suffix}]:\n\
              {one}- id: 7\n\
-             {two}values[3{suffix}]:\n\
-             {three}- 1\n\
-             {three}- true\n\
-             {three}- null\n\
+             {two}values[3{suffix}]: 1{delimiter}true{delimiter}null\n\
              {one}- [0{suffix}]:\n\
              second[2{suffix}]:\n\
              {one}- [0{suffix}]:\n\
              {one}-\n\
              empty:\n\
-             last[3{suffix}]:\n\
-             {one}- null\n\
-             {one}- 0\n\
-             {one}- \"a,b|c\\t é\"\n"
+             last[3{suffix}]: null{delimiter}0{delimiter}\"a,b|c\\t é\"\n"
         )
     }
 
@@ -3952,6 +3946,64 @@ mod streaming_document {
                 .assert()
                 .success()
                 .stdout(expected);
+        }
+    }
+
+    #[test]
+    fn inferred_tables_preserve_the_envelope_and_fall_back_on_late_schema_changes() {
+        let input = r#"{"data":{"rows":[{"id":7,"name":"Ada"},{"name":"Lin","id":9}],"flags":[true,false,null]},"sparse":[{"id":1,"name":"A"},{"name":"B","id":2},{"id":3,"other":null}],"done":true}"#;
+        let expected = concat!(
+            "data:\n",
+            "  rows[2]{id,name}:\n    7,Ada\n    9,Lin\n",
+            "  flags[3]: true,false,null\n",
+            "sparse[3]:\n  - id: 1\n    name: A\n",
+            "  - name: B\n    id: 2\n  - id: 3\n    other: null\n",
+            "done: true\n",
+        );
+        toon()
+            .arg("--stream-document")
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+        for delimiter in ["comma", "pipe", "tab"] {
+            for indent in ["1", "4"] {
+                let ordinary = toon()
+                    .args(["--delimiter", delimiter, "--indent", indent])
+                    .write_stdin(input)
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone();
+                let streamed = toon()
+                    .args([
+                        "--stream-document",
+                        "--delimiter",
+                        delimiter,
+                        "--indent",
+                        indent,
+                    ])
+                    .write_stdin(input)
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone();
+                assert_eq!(streamed, ordinary);
+                let decoded = toon()
+                    .args(["--decode", "--indent", indent, "--json-indent", "0"])
+                    .write_stdin(streamed)
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&decoded).unwrap(),
+                    serde_json::from_str::<serde_json::Value>(input).unwrap()
+                );
+            }
         }
     }
 
@@ -4231,8 +4283,7 @@ mod streaming_document {
                     assert!(status.success(), "{stderr}");
                     assert_eq!(
                         bytes,
-                        format!("rows[1]:\n  - text: {value}\ntail[2]:\n  - true\n  - false\n")
-                            .as_bytes()
+                        format!("rows[1]{{text}}:\n  {value}\ntail[2]: true,false\n").as_bytes()
                     );
                     assert_eq!(stderr.contains("Token estimates:"), stats);
                 } else {

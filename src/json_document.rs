@@ -1,6 +1,6 @@
 //! Staged structural conversion of a complete JSON document without a value tree.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::iter::FusedIterator;
 
@@ -24,17 +24,28 @@ const TRUE: u8 = 7;
 const NUMBER: u8 = 8;
 const STRING: u8 = 9;
 
+const EXPANDED_ARRAY: u8 = 0;
+const PRIMITIVE_ARRAY: u8 = 1;
+const TABULAR_ARRAY: u8 = 2;
+
 /// Convert a complete JSON document to TOON without retaining its value tree.
 ///
-/// Objects, arrays, and primitive roots are accepted. Arrays use expanded list form;
-/// nested arrays need neither a known count nor an in-memory collection. Parsed scalars,
-/// keys, and structural events are staged once, and array counts are patched into the
-/// staging tape when their closing brackets arrive. After validating the entire input,
-/// events are replayed through [`crate::write_toon_from_events`].
+/// Objects, arrays, and primitive roots are accepted. Every array uses the ordinary
+/// encoder's compact layout: primitives are inline, and nonempty primitive objects with
+/// matching unique fields form a table in the first row's field order. As in ordinary
+/// encoding, an array directly inside another array uses expanded object rows. Other
+/// arrays use expanded lists, preserving member order even after a late schema mismatch.
+/// Nested arrays need neither a known count nor an in-memory collection. Parsed scalars,
+/// keys, and structural events are staged once; array counts and inferred layouts are
+/// patched into the staging tape when their closing brackets arrive. Publication uses the
+/// shared structural-event formatter after validating the entire input.
 ///
-/// Memory retains the largest scalar/key, open-container bookkeeping, and the distinct
-/// member names of each open object. Use a seekable file for `staging` to keep the tape
-/// off the heap. Temporary storage grows with the input, and publication waits for EOF.
+/// During parsing, memory retains the largest scalar/key, open-container bookkeeping,
+/// distinct member names of each open object, and candidate table schemas. Replay retains
+/// at most one primitive-object row plus its schema, so differently ordered fields can be
+/// written in header order without retaining the table. Use a seekable file for `staging`
+/// to keep the tape off the heap. Temporary storage grows with the input, and publication
+/// waits for EOF.
 /// Duplicate member names are rejected, including equivalent escaped spellings: applying
 /// JSON's last-value semantics would require buffering complete objects. Replacers and
 /// key folding are also rejected. Use the ordinary value-building JSON adapters when
@@ -66,7 +77,7 @@ const STRING: u8 = 9;
 /// let mut staging = Cursor::new(Vec::new()); // Use a file for large documents.
 /// let mut output = Vec::new();
 /// write_toon_from_json_document(&input[..], None, &mut staging, &mut output)?;
-/// assert_eq!(output, b"rows[2]:\n  - id: 7\n  - id: 9\ndone: true");
+/// assert_eq!(output, b"rows[2]{id}:\n  7\n  9\ndone: true");
 /// # Ok::<(), toon::error::ToonError>(())
 /// ```
 pub fn write_toon_from_json_document(
@@ -105,9 +116,11 @@ pub fn write_toon_from_json_document(
     let parsed = ValueSeed {
         tape: &mut tape,
         depth: 0,
+        inspect_object: false,
+        allow_tabular: true,
     }
     .deserialize(&mut parser)
-    .and_then(|()| parser.end());
+    .and_then(|_| parser.end());
     if let Some(error) = tape.failure.take() {
         return Err(error);
     }
@@ -129,12 +142,44 @@ pub fn write_toon_from_json_document(
     // Buffering individual tags/numbers avoids tiny file reads. Limit the underlying
     // reader as well as event lengths so read-ahead never consumes an existing tail.
     let mut replay = BufReader::with_capacity(WRITE_CHUNK_BYTES, tape.storage.take(length));
-    let events = EventTape {
+    let mut events = EventTape {
         storage: &mut replay,
         remaining: length,
         finished: false,
     };
-    crate::write_toon_from_events(events, options, writer)
+    let mut encoder = crate::encode::EventEncoder::new(options)?;
+    while let Some(event) = events.next() {
+        match event? {
+            TapeEvent::Event(event) => {
+                encoder.write_event(&event, writer)?;
+            }
+            TapeEvent::Array { length, layout } => match layout {
+                EXPANDED_ARRAY => {
+                    encoder.write_event(&JsonStreamEvent::StartArray { length }, writer)?;
+                }
+                PRIMITIVE_ARRAY => encoder.write_compact_array(
+                    length,
+                    None,
+                    CompactRows::new(&mut events, length, None, None),
+                    writer,
+                )?,
+                TABULAR_ARRAY => {
+                    if length == 0 {
+                        return Err(invalid_tape("An inferred TOON table has no rows"));
+                    }
+                    let (schema, first) = events.first_table_row()?;
+                    encoder.write_compact_array(
+                        length,
+                        Some(&schema.names),
+                        CompactRows::new(&mut events, length, Some(&schema), Some(first)),
+                        writer,
+                    )?;
+                }
+                _ => unreachable!("tape arrays have checked layout tags"),
+            },
+        }
+    }
+    encoder.finish()
 }
 
 fn input_error(source: io::Error) -> ToonError {
@@ -218,11 +263,13 @@ impl<S: Write + Seek + ?Sized> TapeWriter<'_, S> {
         self.write(value.as_bytes())
     }
 
-    fn patch_length(&mut self, position: u64, length: usize) -> Result<()> {
+    fn patch_array(&mut self, position: u64, length: usize, layout: u8) -> Result<()> {
         let end = self.position;
         self.check_position(end)?;
         self.seek_to(position)?;
-        self.write(&(length as u64).to_le_bytes())?;
+        let mut header = [layout; 9];
+        header[..8].copy_from_slice(&(length as u64).to_le_bytes());
+        self.write(&header)?;
         // Append-mode files honor seeks but put the patched count at EOF. Inspect
         // this position before another seek can conceal the misplaced write.
         self.check_position(self.position)?;
@@ -246,9 +293,48 @@ impl<S: Write + Seek + ?Sized> TapeWriter<'_, S> {
     }
 }
 
+enum ValueShape {
+    Primitive,
+    PrimitiveObject(HashSet<String>),
+    Other,
+}
+
+enum ArrayLayout {
+    Empty,
+    Primitives,
+    Table(HashSet<String>),
+    Expanded,
+}
+
+impl ArrayLayout {
+    const fn inspect_object(&self) -> bool {
+        matches!(self, Self::Empty | Self::Table(_))
+    }
+
+    fn observe(&mut self, shape: ValueShape) {
+        match (&mut *self, shape) {
+            (Self::Empty, ValueShape::Primitive) => *self = Self::Primitives,
+            (Self::Empty, ValueShape::PrimitiveObject(names)) => *self = Self::Table(names),
+            (Self::Primitives, ValueShape::Primitive) | (Self::Expanded, _) => {}
+            (Self::Table(expected), ValueShape::PrimitiveObject(names)) if *expected == names => {}
+            _ => *self = Self::Expanded,
+        }
+    }
+
+    const fn tag(&self) -> u8 {
+        match self {
+            Self::Empty | Self::Primitives => PRIMITIVE_ARRAY,
+            Self::Table(_) => TABULAR_ARRAY,
+            Self::Expanded => EXPANDED_ARRAY,
+        }
+    }
+}
+
 struct ValueSeed<'a, 'b, S: ?Sized> {
     tape: &'a mut TapeWriter<'b, S>,
     depth: usize,
+    inspect_object: bool,
+    allow_tabular: bool,
 }
 
 impl<S: ?Sized> ValueSeed<'_, '_, S> {
@@ -263,94 +349,107 @@ impl<S: ?Sized> ValueSeed<'_, '_, S> {
 }
 
 impl<'de, S: Write + Seek + ?Sized> DeserializeSeed<'de> for ValueSeed<'_, '_, S> {
-    type Value = ();
+    type Value = ValueShape;
 
     fn deserialize<D: de::Deserializer<'de>>(
         self,
         deserializer: D,
-    ) -> std::result::Result<(), D::Error> {
+    ) -> std::result::Result<Self::Value, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
 impl<'de, S: Write + Seek + ?Sized> Visitor<'de> for ValueSeed<'_, '_, S> {
-    type Value = ();
+    type Value = ValueShape;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a JSON value")
     }
 
-    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
-        self.tape.tag(NULL)
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        self.tape.tag::<E>(NULL)?;
+        Ok(ValueShape::Primitive)
     }
 
-    fn visit_bool<E: de::Error>(self, value: bool) -> std::result::Result<(), E> {
-        self.tape.tag(if value { TRUE } else { FALSE })
+    fn visit_bool<E: de::Error>(self, value: bool) -> std::result::Result<Self::Value, E> {
+        self.tape.tag::<E>(if value { TRUE } else { FALSE })?;
+        Ok(ValueShape::Primitive)
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<(), E> {
+    fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
         self.visit_f64(value as f64)
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<(), E> {
+    fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
         self.visit_f64(value as f64)
     }
 
-    fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<(), E> {
+    fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<Self::Value, E> {
         if !value.is_finite() {
-            return self.tape.tag(NULL);
+            return self.visit_unit();
         }
         let normalized = if value == 0.0 { 0.0 } else { value };
         let mut bytes = [NUMBER; 9];
         bytes[1..].copy_from_slice(&normalized.to_le_bytes());
         self.tape
             .write(&bytes)
-            .map_err(|error| self.tape.de_error(error))
+            .map_err(|error| self.tape.de_error::<E>(error))?;
+        Ok(ValueShape::Primitive)
     }
 
-    fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<(), E> {
-        self.tape.text(STRING, value)
+    fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+        self.tape.text::<E>(STRING, value)?;
+        Ok(ValueShape::Primitive)
     }
 
-    fn visit_string<E: de::Error>(self, value: String) -> std::result::Result<(), E> {
+    fn visit_string<E: de::Error>(self, value: String) -> std::result::Result<Self::Value, E> {
         self.visit_str(&value)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<(), A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut sequence: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
         let depth = self.child_depth::<A::Error>()?;
-        let mut header = [0; 9];
+        let mut header = [0; 10];
         header[0] = START_ARRAY;
         self.tape
             .write(&header)
             .map_err(|error| self.tape.de_error::<A::Error>(error))?;
-        let length_position = self.tape.position - 8;
+        let length_position = self.tape.position - 9;
         let mut length = 0;
-        while sequence
-            .next_element_seed(ValueSeed {
-                tape: self.tape,
-                depth,
-            })?
-            .is_some()
-        {
+        let mut layout = ArrayLayout::Empty;
+        while let Some(shape) = sequence.next_element_seed(ValueSeed {
+            tape: self.tape,
+            depth,
+            inspect_object: self.allow_tabular && layout.inspect_object(),
+            allow_tabular: false,
+        })? {
             if length == MAX_DECLARED_ARRAY_LENGTH {
                 return Err(de::Error::custom(format!(
                     "JSON array exceeds maximum allowed length ({MAX_DECLARED_ARRAY_LENGTH})"
                 )));
             }
             length += 1;
+            layout.observe(shape);
         }
         self.tape.tag::<A::Error>(END_ARRAY)?;
         self.tape
-            .patch_length(length_position, length)
-            .map_err(|error| self.tape.de_error(error))
+            .patch_array(length_position, length, layout.tag())
+            .map_err(|error| self.tape.de_error::<A::Error>(error))?;
+        Ok(ValueShape::Other)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
         let depth = self.child_depth::<A::Error>()?;
         self.tape.tag::<A::Error>(START_OBJECT)?;
         let mut names = HashSet::new();
+        let mut primitive = self.inspect_object;
         while let Some(key) = map.next_key::<String>()? {
             if !names.insert(key.clone()) {
                 return Err(de::Error::custom(format!(
@@ -358,13 +457,27 @@ impl<'de, S: Write + Seek + ?Sized> Visitor<'de> for ValueSeed<'_, '_, S> {
                 )));
             }
             self.tape.text::<A::Error>(KEY, &key)?;
-            map.next_value_seed(ValueSeed {
+            let shape = map.next_value_seed(ValueSeed {
                 tape: self.tape,
                 depth,
+                inspect_object: false,
+                allow_tabular: true,
             })?;
+            primitive &= matches!(shape, ValueShape::Primitive);
         }
-        self.tape.tag(END_OBJECT)
+        self.tape.tag::<A::Error>(END_OBJECT)?;
+        Ok(if primitive && !names.is_empty() {
+            // Reuse the duplicate-member set as the schema; no values are retained.
+            ValueShape::PrimitiveObject(names)
+        } else {
+            ValueShape::Other
+        })
     }
+}
+
+enum TapeEvent {
+    Event(JsonStreamEvent),
+    Array { length: usize, layout: u8 },
 }
 
 struct EventTape<'a, S: ?Sized> {
@@ -415,10 +528,10 @@ impl<S: Read + ?Sized> EventTape<'_, S> {
         })
     }
 
-    fn event(&mut self) -> Result<JsonStreamEvent> {
+    fn event(&mut self) -> Result<TapeEvent> {
         let mut tag = [0];
         self.read(&mut tag)?;
-        Ok(match tag[0] {
+        Ok(TapeEvent::Event(match tag[0] {
             START_OBJECT => JsonStreamEvent::StartObject,
             END_OBJECT => JsonStreamEvent::EndObject,
             START_ARRAY => {
@@ -428,11 +541,17 @@ impl<S: Read + ?Sized> EventTape<'_, S> {
                         "TOON staged array count exceeds the supported limit",
                     ));
                 }
-                JsonStreamEvent::StartArray {
+                let mut layout = [0];
+                self.read(&mut layout)?;
+                if !matches!(layout[0], EXPANDED_ARRAY | PRIMITIVE_ARRAY | TABULAR_ARRAY) {
+                    return Err(invalid_tape("Unknown array layout in TOON staging storage"));
+                }
+                return Ok(TapeEvent::Array {
                     length: usize::try_from(length).map_err(|_| {
                         invalid_tape("TOON array count exceeds the addressable range")
                     })?,
-                }
+                    layout: layout[0],
+                });
             }
             END_ARRAY => JsonStreamEvent::EndArray,
             KEY => JsonStreamEvent::Key {
@@ -452,12 +571,83 @@ impl<S: Read + ?Sized> EventTape<'_, S> {
                 value: JsonPrimitive::String(self.string()?),
             },
             _ => return Err(invalid_tape("Unknown event in TOON staging storage")),
-        })
+        }))
+    }
+
+    fn required(&mut self) -> Result<TapeEvent> {
+        self.next()
+            .transpose()?
+            .ok_or_else(|| invalid_tape("Incomplete compact array in TOON staging storage"))
+    }
+
+    fn primitive(&mut self) -> Result<JsonPrimitive> {
+        match self.required()? {
+            TapeEvent::Event(JsonStreamEvent::Primitive { value }) => Ok(value),
+            _ => Err(invalid_tape(
+                "Expected a primitive in a compact TOON staging array",
+            )),
+        }
+    }
+
+    fn start_table_row(&mut self) -> Result<()> {
+        match self.required()? {
+            TapeEvent::Event(JsonStreamEvent::StartObject) => Ok(()),
+            _ => Err(invalid_tape(
+                "Expected an object row in a compact TOON staging table",
+            )),
+        }
+    }
+
+    fn table_key(&mut self) -> Result<Option<String>> {
+        match self.required()? {
+            TapeEvent::Event(JsonStreamEvent::Key { key, .. }) => Ok(Some(key)),
+            TapeEvent::Event(JsonStreamEvent::EndObject) => Ok(None),
+            _ => Err(invalid_tape(
+                "Expected a member name in a compact TOON staging table",
+            )),
+        }
+    }
+
+    fn first_table_row(&mut self) -> Result<(TableSchema, Vec<JsonPrimitive>)> {
+        self.start_table_row()?;
+        let mut schema = TableSchema {
+            names: Vec::new(),
+            indices: HashMap::new(),
+        };
+        let mut row = Vec::new();
+        while let Some(key) = self.table_key()? {
+            if schema.indices.insert(key.clone(), row.len()).is_some() {
+                return Err(invalid_tape("Duplicate member in a staged TOON table row"));
+            }
+            row.push(self.primitive()?);
+            schema.names.push(key);
+        }
+        if row.is_empty() {
+            return Err(invalid_tape("An inferred TOON table has no fields"));
+        }
+        Ok((schema, row))
+    }
+
+    fn table_row(&mut self, schema: &TableSchema) -> Result<Vec<JsonPrimitive>> {
+        self.start_table_row()?;
+        let mut row = vec![None; schema.names.len()];
+        while let Some(key) = self.table_key()? {
+            let Some(&index) = schema.indices.get(&key) else {
+                return Err(invalid_tape("Unexpected field in a staged TOON table row"));
+            };
+            if row[index].is_some() {
+                return Err(invalid_tape("Duplicate member in a staged TOON table row"));
+            }
+            row[index] = Some(self.primitive()?);
+        }
+        row.into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| invalid_tape("Missing field in a staged TOON table row"))
     }
 }
 
 impl<S: Read + ?Sized> Iterator for EventTape<'_, S> {
-    type Item = Result<JsonStreamEvent>;
+    type Item = Result<TapeEvent>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.finished || self.remaining == 0 {
@@ -471,6 +661,70 @@ impl<S: Read + ?Sized> Iterator for EventTape<'_, S> {
 }
 
 impl<S: Read + ?Sized> FusedIterator for EventTape<'_, S> {}
+
+struct TableSchema {
+    names: Vec<String>,
+    indices: HashMap<String, usize>,
+}
+
+/// Borrow the shared tape only for this array, consuming its closing event on the final
+/// probe. Table rows retain their primitives until the schema can reorder the columns.
+struct CompactRows<'a, 'b, S: ?Sized> {
+    tape: &'a mut EventTape<'b, S>,
+    remaining: usize,
+    schema: Option<&'a TableSchema>,
+    first: Option<Vec<JsonPrimitive>>,
+    finished: bool,
+}
+
+impl<'a, 'b, S: ?Sized> CompactRows<'a, 'b, S> {
+    const fn new(
+        tape: &'a mut EventTape<'b, S>,
+        length: usize,
+        schema: Option<&'a TableSchema>,
+        first: Option<Vec<JsonPrimitive>>,
+    ) -> Self {
+        Self {
+            tape,
+            remaining: length,
+            schema,
+            first,
+            finished: false,
+        }
+    }
+}
+
+impl<S: Read + ?Sized> Iterator for CompactRows<'_, '_, S> {
+    type Item = Result<Vec<JsonPrimitive>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        if self.remaining == 0 {
+            self.finished = true;
+            return match self.tape.required() {
+                Ok(TapeEvent::Event(JsonStreamEvent::EndArray)) => None,
+                Ok(_) => Some(Err(invalid_tape(
+                    "Compact TOON staging array exceeds its recorded count",
+                ))),
+                Err(error) => Some(Err(error)),
+            };
+        }
+        self.remaining -= 1;
+        let row = if let Some(first) = self.first.take() {
+            Ok(first)
+        } else if let Some(schema) = self.schema {
+            self.tape.table_row(schema)
+        } else {
+            self.tape.primitive().map(|value| vec![value])
+        };
+        self.finished = row.is_err();
+        Some(row)
+    }
+}
+
+impl<S: Read + ?Sized> FusedIterator for CompactRows<'_, '_, S> {}
 
 #[cfg(test)]
 mod tests {
@@ -490,10 +744,10 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_roots_and_nested_arrays_preserve_semantics_and_event_layout() {
+    fn arbitrary_roots_and_nested_arrays_match_canonical_layouts() {
         assert_eq!(
             convert(br#"{"rows":[{"id":7},{"id":9}],"done":true}"#, None).unwrap(),
-            "rows[2]:\n  - id: 7\n  - id: 9\ndone: true"
+            "rows[2]{id}:\n  7\n  9\ndone: true"
         );
         let cases = [
             "null",
@@ -518,14 +772,8 @@ mod tests {
                         ..Default::default()
                     });
                     let output = convert(input.as_bytes(), options.clone()).unwrap();
-                    let mut expected = Vec::new();
-                    crate::write_toon_from_events(
-                        crate::encode_stream_events_iter(value.clone(), None).map(Ok),
-                        options,
-                        &mut expected,
-                    )
-                    .unwrap();
-                    assert_eq!(output.as_bytes(), expected);
+                    let expected = crate::try_encode(value.clone(), options).unwrap();
+                    assert_eq!(output, expected, "{input}");
                     assert_eq!(
                         crate::try_decode(
                             &output,
@@ -540,6 +788,134 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn compact_arrays_work_at_every_structural_position_and_delimiter() {
+        let arrays = [
+            "[]",
+            "[null]",
+            r#"[true,false,null,-0,1e999,"comma,pipe|tab\t","λ🦀"]"#,
+            r#"[{"id":1,"name":"Ada"},{"name":"Grace","id":2}]"#,
+            r#"[{"":1,"a,b":2,"a|b":3,"a\tb":4,"brace}":5,"quote\"":6,"λ":7,"a.b":8},{"a.b":80,"λ":70,"quote\"":60,"brace}":50,"a\tb":40,"a|b":30,"a,b":20,"":10}]"#,
+            "[{},{}]",
+            "[[1,2],[],[true,false]]",
+            r#"[[{"id":1},{"id":2}],[{"name":"other"}]]"#,
+        ];
+        for array in arrays {
+            let documents = [
+                array.to_owned(),
+                format!("{{\"items\":{array},\"tail\":true}}"),
+                format!("[{{\"items\":{array},\"tail\":true}}]"),
+                format!("[{{\"before\":false,\"items\":{array}}}]"),
+                format!("{{\"wrapper\":[{array},{{\"inner\":{array}}}]}}"),
+            ];
+            for input in documents {
+                let value = JsonValue::from(crate::json_input::parse_json_str(&input).unwrap());
+                for delimiter in [',', '|', '\t'] {
+                    for indent in [1, 2, 4] {
+                        let options = Some(EncodeOptions {
+                            delimiter: Some(delimiter),
+                            indent: Some(indent),
+                            ..Default::default()
+                        });
+                        let output = convert(input.as_bytes(), options.clone()).unwrap();
+                        assert_eq!(
+                            output,
+                            crate::try_encode(value.clone(), options).unwrap(),
+                            "input {input}, delimiter {delimiter:?}, indent {indent}"
+                        );
+                        let decoded = crate::try_decode(
+                            &output,
+                            Some(DecodeOptions {
+                                indent: Some(indent),
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap();
+                        // Tables decode in header order. Exact canonical bytes are
+                        // checked above; compare JSON member/value semantics here.
+                        assert_eq!(
+                            serde_json::Value::from(decoded),
+                            serde_json::Value::from(value.clone()),
+                            "round trip {input}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_schema_changes_preserve_original_member_order_and_nested_layouts() {
+        let prefix = r#"{"items":[{"b":1,"a":2},{"a":3,"b":4},"#;
+        for last in [
+            r#"{"b":5,"c":[6,7]}"#,
+            r#"{"b":5}"#,
+            r#"{"b":5,"a":6,"c":7}"#,
+            r#"{"a":[],"b":5}"#,
+            "{}",
+            "true",
+            "[6,7]",
+        ] {
+            let input = format!("{prefix}{last}],\"tail\":true}}");
+            let output = convert(input.as_bytes(), None).unwrap();
+            assert!(output.starts_with("items[3]:\n  - b: 1\n    a: 2\n  - a: 3\n    b: 4\n"));
+            assert_eq!(output, crate::json_to_toon(&input).unwrap(), "{last}");
+        }
+        let input = format!("{prefix}{{\"b\":5,\"c\":[6,7]}}],\"tail\":true}}");
+        assert_eq!(
+            convert(input.as_bytes(), None).unwrap(),
+            "items[3]:\n  - b: 1\n    a: 2\n  - a: 3\n    b: 4\n  - b: 5\n    c[2]: 6,7\ntail: true"
+        );
+        for input in ["[1,2,3,{}]", "[1,2,3,[4,5]]", r#"[{"id":1},{"id":2},null]"#] {
+            assert_eq!(
+                convert(input.as_bytes(), None).unwrap(),
+                crate::json_to_toon(input).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn wide_reordered_table_rows_keep_the_first_schema_order() {
+        let first = JsonValue::Object(
+            (0..256)
+                .map(|index| (format!("key{index}"), JsonValue::from(f64::from(index))))
+                .collect(),
+        );
+        let second = JsonValue::Object(
+            (0..256)
+                .rev()
+                .map(|index| {
+                    (
+                        format!("key{index}"),
+                        JsonValue::from(format!("value {index},|\tλ")),
+                    )
+                })
+                .collect(),
+        );
+        let value = JsonValue::Object(vec![(
+            "wrapper".into(),
+            JsonValue::Array(vec![first, second]),
+        )]);
+        let input = crate::json_stringify(&value, 0);
+        for delimiter in [',', '|', '\t'] {
+            let options = Some(EncodeOptions {
+                delimiter: Some(delimiter),
+                ..Default::default()
+            });
+            let output = convert(input.as_bytes(), options.clone()).unwrap();
+            assert_eq!(output, crate::try_encode(value.clone(), options).unwrap());
+            assert_eq!(output.lines().count(), 3);
+            let suffix = if delimiter == ',' {
+                String::new()
+            } else {
+                delimiter.to_string()
+            };
+            assert!(output.starts_with(&format!(
+                "wrapper[2{suffix}]{{key0{delimiter}key1{delimiter}key2"
+            )));
         }
     }
 
@@ -739,7 +1115,7 @@ mod tests {
                 assert_eq!(output, [] as [u8; 0]);
             } else {
                 result.unwrap();
-                assert_eq!(output, b"items[2]:\n  - 1\n  - true");
+                assert_eq!(output, b"items[2]: 1,true");
             }
         }
     }
@@ -752,6 +1128,9 @@ mod tests {
         Read,
         Seek(usize),
         CorruptLength,
+        CorruptLayout(u8),
+        CorruptArrayEnd,
+        CorruptTableField,
     }
 
     struct Stage {
@@ -816,8 +1195,20 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             self.operation("flush", Fault::Flush)?;
-            if self.fault == Fault::CorruptLength {
-                self.data.get_mut()[1..9].fill(u8::MAX);
+            match self.fault {
+                Fault::CorruptLength => self.data.get_mut()[1..9].fill(u8::MAX),
+                Fault::CorruptLayout(layout) => self.data.get_mut()[9] = layout,
+                Fault::CorruptArrayEnd => *self.data.get_mut().last_mut().unwrap() = TRUE,
+                Fault::CorruptTableField => {
+                    let offset = self
+                        .data
+                        .get_ref()
+                        .windows(2)
+                        .rposition(|bytes| bytes == b"id")
+                        .unwrap();
+                    self.data.get_mut()[offset + 1] = b'x';
+                }
+                _ => {}
             }
             Ok(())
         }
@@ -884,7 +1275,7 @@ mod tests {
         write_toon_from_json_document(input.as_bytes(), None, &mut staging, &mut output).unwrap();
         assert_eq!(
             output,
-            format!("[1]:\n  - {}", crate::try_encode(value, None).unwrap()).as_bytes()
+            format!("[1]: {}", crate::try_encode(value, None).unwrap()).as_bytes()
         );
         assert_eq!(&staging.data.get_ref()[..17], &[b'X'; 17]);
         let end = usize::try_from(staging.written_end).unwrap();
@@ -975,6 +1366,42 @@ mod tests {
             assert!(matches!(error, ToonError::Io { source, .. }
                 if source.kind() == io::ErrorKind::InvalidData));
             assert_eq!(output, b"original");
+        }
+    }
+
+    #[test]
+    fn corrupt_inferred_layouts_and_table_shapes_cannot_publish_successfully() {
+        for (input, fault, untouched) in [
+            ("[1]", Fault::CorruptLayout(u8::MAX), true),
+            ("[]", Fault::CorruptLayout(TABULAR_ARRAY), true),
+            ("[{}]", Fault::CorruptLayout(TABULAR_ARRAY), true),
+            ("[[1]]", Fault::CorruptLayout(PRIMITIVE_ARRAY), false),
+            (
+                r#"[{"id":1},false]"#,
+                Fault::CorruptLayout(TABULAR_ARRAY),
+                false,
+            ),
+            ("[1,2]", Fault::CorruptArrayEnd, false),
+            (r#"[{"id":1},{"id":2}]"#, Fault::CorruptArrayEnd, false),
+            (r#"[{"id":1},{"id":2}]"#, Fault::CorruptTableField, false),
+        ] {
+            let mut output = b"original".to_vec();
+            let error = write_toon_from_json_document(
+                input.as_bytes(),
+                None,
+                &mut Stage::new(fault),
+                &mut output,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, ToonError::Io { operation, source, .. }
+                if operation == "Failed to read TOON staging storage"
+                    && source.kind() == io::ErrorKind::InvalidData),
+                "{input}"
+            );
+            if untouched {
+                assert_eq!(output, b"original", "{input}");
+            }
         }
     }
 
@@ -1131,16 +1558,50 @@ mod tests {
         write_toon_from_json_document(input, None, &mut staging, &mut output).unwrap();
         let mut expected = format!("left[{COUNT}]:");
         for index in 0..COUNT {
-            write!(
-                expected,
-                "\n  - id: {index}\n    nested[2]:\n      - true\n      - null"
-            )
-            .unwrap();
+            write!(expected, "\n  - id: {index}\n    nested[2]: true,null").unwrap();
         }
         write!(expected, "\nright[{COUNT}]:").unwrap();
         for index in 0..COUNT {
-            write!(expected, "\n  - [2]:\n    - {index}\n    - false").unwrap();
+            write!(expected, "\n  - [2]: {index},false").unwrap();
         }
+        assert_eq!(output.bytes, expected.as_bytes());
+    }
+
+    #[test]
+    fn generated_reordered_tables_stage_incrementally_and_publish_after_eof() {
+        const COUNT: usize = 10_000;
+        let chunks = std::iter::once("{\"payload\":{\"rows\":[".to_owned())
+            .chain((0..COUNT).map(|index| {
+                let separator = if index == 0 { "" } else { "," };
+                if index % 2 == 0 {
+                    format!("{separator}{{\"id\":{index},\"name\":\"record {index}\"}}")
+                } else {
+                    format!("{separator}{{\"name\":\"record {index}\",\"id\":{index}}}")
+                }
+            }))
+            .chain(std::iter::once(" ]},\"tail\":[true,false]}".to_owned()));
+        let eof = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let mut staging = Stage::new(Fault::None);
+        let input = GeneratedSource {
+            chunks: Box::new(chunks),
+            current: Cursor::new(Vec::new()),
+            writes: Rc::clone(&staging.writes),
+            previous: None,
+            eof: Rc::clone(&eof),
+            dropped: Rc::clone(&dropped),
+        };
+        let mut output = OutputAfterEof {
+            bytes: Vec::new(),
+            eof,
+            dropped,
+        };
+        write_toon_from_json_document(input, None, &mut staging, &mut output).unwrap();
+        let mut expected = format!("payload:\n  rows[{COUNT}]{{id,name}}:");
+        for index in 0..COUNT {
+            write!(expected, "\n    {index},record {index}").unwrap();
+        }
+        expected.push_str("\ntail[2]: true,false");
         assert_eq!(output.bytes, expected.as_bytes());
     }
 

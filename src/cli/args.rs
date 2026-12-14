@@ -68,7 +68,9 @@ pub struct Args {
         ],
         long_help = "Encode an entire JSON document without retaining its value tree. \
          Temporary storage records the structure and discovers every nested array's length, \
-         preserving the surrounding objects and all arrays. Arrays use expanded list form. \
+         preserving the surrounding objects and all arrays. Primitive arrays use inline form, \
+         and uniform primitive-object rows use compact tables where the ordinary encoder does. \
+         Mixed or changing shapes use expanded lists without dropping fields. \
          The complete input is validated before any output is published. Duplicate object \
          members and --key-folding safe are rejected. Supports --delimiter, --indent and \
          --stats. Regular output files are replaced only after conversion succeeds; a \
