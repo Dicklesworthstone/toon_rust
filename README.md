@@ -66,23 +66,24 @@ The official TOON implementation is TypeScript/JavaScript. If you want a small, 
 | Spec-first parity | Matches the reference behavior, not a re-interpretation |
 | Streaming decode | Process large TOON inputs without full buffering |
 | Deterministic output | Stable diffs, reproducible pipelines |
-| Token efficiency | Delimiters + key folding to minimize tokens |
+| Shape-aware compactness | Large byte/token savings on uniform tables and paged responses; explicit benchmarks show where compact JSON remains smaller |
 | Native binary | No runtime dependency on Node |
 
 ---
 
 ## What is TOON?
 
-**TOON** (Token-Optimized Object Notation) is a human-readable data serialization format designed specifically for LLM token efficiency. Where JSON uses braces, brackets, quotes, and colons liberally, TOON uses indentation and contextual structure to convey the same information with significantly fewer tokens.
+**TOON** (Token-Optimized Object Notation) is a human-readable, indentation-structured data serialization format with explicit array counts (`[N]`) and tabular headers (`[N]{fields}:`). Compared to JSON, TOON eliminates repeated field names and punctuation on uniform tabular arrays, though compactness depends strongly on payload shape—deeply nested objects and heterogeneous rows can be larger in unfolded TOON than in compact JSON.
 
-### The Token Problem
+### Choosing TOON vs Compact JSON by Shape
 
-When working with LLMs, every token counts:
-- **Cost**: API pricing is per-token
-- **Context window**: More data = less room for conversation
-- **Latency**: Fewer tokens = faster responses
+Compactness, human readability, deterministic parsing, and live LLM task comprehension are distinct properties and should not be conflated:
+- **Byte & token compactness**: TOON delivers large reductions on uniform tables and paged tabular tool results, even against **compact** (minified) JSON. On deeply nested trees or sparse heterogeneous objects, indentation overhead can make unfolded TOON larger than compact JSON.
+- **Human readability**: Indented TOON and indented JSON are both easier to scan than minified JSON, at the cost of whitespace bytes.
+- **Completeness & truncation**: TOON arrays declare explicit `[N]` lengths so strict decoding rejects truncated rows, strings, and nested-array headers, distinguishing damaged streams from intentionally paged responses that include explicit pagination metadata (`page`, `page_size`, `total_count`, `has_more`, `next_cursor`). Note that unlike JSON's closing `}`, a top-level non-array TOON object truncated cleanly between top-level keys has no closing delimiter unless wrapped in a length-checked envelope.
+- **Model comprehension**: Offline verification measures deterministic parser extraction accuracy (`18/18` tasks across all 6 shapes); live LLM comprehension is not claimed without running a model-specific evaluation harness.
 
-JSON is notoriously token-inefficient. A simple object like `{"name": "Alice", "age": 30}` requires quotes around every key, colons, commas, and braces. TOON represents the same data as:
+A simple object like `{"name": "Alice", "age": 30}` in TOON is:
 
 ```
 name: Alice
@@ -119,16 +120,29 @@ config.database:
   port: 5432
 ```
 
-### Token Savings in Practice
+### Measured Compactness by Result Shape
 
-| Data Type | JSON Tokens | TOON Tokens | Savings |
-|-----------|-------------|-------------|---------|
-| Simple object (5 fields) | ~25 | ~15 | 40% |
-| Array of 10 strings | ~35 | ~15 | 57% |
-| Tabular data (100 rows, 5 cols) | ~1500 | ~600 | 60% |
-| Nested config (3 levels) | ~80 | ~40 | 50% |
+The table below comes directly from the executable paired corpus in [`evidence/shape_audit_v1.json`](evidence/shape_audit_v1.json) comparing real TOON output against **both compact JSON (`indent=0`) and formatted JSON (`indent=2`)** across UTF-8 bytes and pinned offline tokenizers (`bpe_pretok_cl100k_v1` explicitly counts newline/indentation runs; positive `%` = TOON is smaller, negative `%` = TOON is larger):
 
-The savings compound with data size. A 100KB JSON API response might compress to 40KB in TOON, saving thousands of tokens per request.
+| Result Shape | Compact JSON (bytes / `bpe_pretok`) | Indented JSON (bytes / `bpe_pretok`) | TOON Default (bytes / `bpe_pretok`) | TOON vs Compact JSON (bytes / `bpe_pretok`) | TOON vs Indented JSON (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `regular_table` (24 rows x 6 cols) | 2,666 / 991 | 4,070 / 1,551 | 1,150 / 498 | **+56.86%** / **+49.75%** | +71.74% |
+| `paged_agent_response` (8 of 142 items) | 1,063 / 451 | 1,563 / 659 | 627 / 296 | **+41.02%** / **+34.37%** | +59.88% |
+| `sparse_heterogeneous_rows` (8 mixed events) | 750 / 275 | 1,233 / 461 | 815 / 245 | **-8.67%** / +10.91% | +33.90% |
+| `nested_graph` (5-6 levels, unfolded) | 348 / 125 | 829 / 289 | 514 / 147 | **-47.70%** / **-17.60%** | +38.00% |
+| `nested_graph` (`--key-folding safe`*) | 348 / 125 | 829 / 289 | 400 / 118 | **-14.94%** / +5.60% | +51.75% |
+| `error_response` (single RPC error) | 265 / 83 | 317 / 110 | 253 / 81 | +4.53% / +2.41% | +20.19% |
+| `long_strings` (3 prose documents) | 1,138 / 338 | 1,252 / 383 | 1,080 / 308 | +5.10% / +8.88% | +13.74% |
+
+\* `--key-folding safe` requires decoding with `--expand-paths safe` to restore the original nested structure; decoding folded output with `expand_paths=off` causes `0/3` nested-path task accuracy on `nested_graph` vs `3/3` with `expand_paths=safe`.
+
+Reproduce the full report (including `lexical_punct_v1`, `cli_stats_heuristic_v1`, deterministic extraction tasks, and explicit unrun-evaluation boundaries) and run the round-trip / truncation / corpus acceptance suite:
+
+```bash
+cargo run --locked --example shape_audit_report
+cargo run --locked --example shape_audit_report -- --check evidence/shape_audit_v1.json
+cargo test --locked --test shape_truncation_audit
+```
 
 ---
 

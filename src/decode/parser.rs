@@ -6,6 +6,7 @@ use crate::shared::literal_utils::{is_boolean_or_null_literal, parse_numeric_lit
 use crate::shared::string_utils::{
     find_closing_quote, find_unquoted_char, unescape_string, visit_unescaped,
 };
+use crate::shared::validation::is_valid_unquoted_key;
 use std::iter::FusedIterator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,6 +486,51 @@ pub fn is_array_header_content(content: &str) -> bool {
 #[must_use]
 pub const fn is_key_value_content(content: &str) -> bool {
     find_unquoted_char(content, COLON, 0).is_some()
+}
+
+/// Detect an unquoted array header prefix that was truncated before its terminating `:`.
+///
+/// Examples: `[`, `[2`, `[2]`, `[2]{id,na`, `users[3`, `users[3]{id,name}`, or
+/// `rows[2]{"order:id",name}`. Quoted string literals (starting with `"`) and lines that
+/// already contain an unquoted `:` are never classified as truncated headers.
+#[must_use]
+pub(crate) fn is_truncated_array_header(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(DOUBLE_QUOTE)
+        || find_unquoted_char(trimmed, COLON, 0).is_some()
+    {
+        return false;
+    }
+
+    let Some(bracket_idx) = trimmed.find(OPEN_BRACKET) else {
+        return false;
+    };
+
+    let prefix = &trimmed[..bracket_idx];
+    if !prefix.is_empty() && !is_valid_unquoted_key(prefix) {
+        return false;
+    }
+
+    let after_open = &trimmed[bracket_idx + 1..];
+    if let Some(close_idx) = after_open.find(CLOSE_BRACKET) {
+        if parse_bracket_segment(
+            &after_open[..close_idx],
+            crate::shared::constants::DEFAULT_DELIMITER,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let after_close = after_open[close_idx + 1..].trim_start();
+        after_close.is_empty() || after_close.starts_with(OPEN_BRACE)
+    } else {
+        if after_open.is_empty() {
+            return true;
+        }
+        let digits = after_open.strip_suffix([TAB, PIPE]).unwrap_or(after_open);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    }
 }
 
 #[cfg(test)]

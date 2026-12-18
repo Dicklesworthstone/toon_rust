@@ -1,7 +1,8 @@
 use crate::JsonStreamEvent;
 use crate::decode::parser::{
-    DelimitedValuesCursor, is_array_header_content, is_key_value_content, parse_array_header_line,
-    parse_key_token, parse_primitive_token, validate_primitive_token,
+    DelimitedValuesCursor, is_array_header_content, is_key_value_content,
+    is_truncated_array_header, parse_array_header_line, parse_key_token, parse_primitive_token,
+    validate_primitive_token,
 };
 use crate::decode::scanner::{Depth, ParsedLine, create_scan_state};
 use crate::decode::validation::{
@@ -375,6 +376,11 @@ impl IncrementalDecoder {
         } else if is_key_value_content(&line.content) {
             self.start_object(ObjectKind::Root, 0, line.line_number)?;
             self.key_value(&line.content, 0, line.line_number)?;
+        } else if self.strict && is_truncated_array_header(&line.content) {
+            return Err(ToonError::parse(
+                line.line_number,
+                "Truncated or malformed array header: missing ':'",
+            ));
         } else {
             self.root = RootState::Primitive(line);
         }
@@ -472,6 +478,12 @@ impl IncrementalDecoder {
                     "An array header in an object must have a field name",
                 ));
             }
+        }
+        if self.strict && is_truncated_array_header(content) {
+            return Err(ToonError::parse(
+                line_number,
+                "Truncated or malformed array header: missing ':'",
+            ));
         }
         let (key, end, was_quoted) = parse_key_token(content, 0)?;
         self.events
@@ -608,6 +620,11 @@ impl IncrementalDecoder {
         } else if is_key_value_content(content) {
             self.start_object(ObjectKind::ListItem, line.depth + 1, line.line_number)?;
             self.key_value(content, line.depth + 1, line.line_number)?;
+        } else if self.strict && is_truncated_array_header(content) {
+            return Err(ToonError::parse(
+                line.line_number,
+                "Truncated or malformed array header: missing ':'",
+            ));
         } else {
             self.events.push_back(JsonStreamEvent::Primitive {
                 value: parse_primitive_token(content)?,
@@ -2105,5 +2122,58 @@ mod tests {
             let error = crate::try_decode(input, None).unwrap_err().to_string();
             assert!(error.contains(message), "input={input:?}, error={error}");
         }
+    }
+
+    #[test]
+    fn strict_mode_rejects_truncated_array_headers_without_colon() {
+        for input in [
+            "[",
+            "[2",
+            "[2|",
+            "[2]",
+            "[2|]",
+            "[2\t]",
+            "[2]{",
+            "[2]{id,na",
+            "[2]{id,name}",
+            "users[",
+            "users[3",
+            "users[3]",
+            "users[3]{id,na",
+            "users[3]{id,name}",
+            "rows[2]{\"order:id\",name}",
+            "page: 1\nrows[2]{\"order:id\",na",
+            "page: 1\nrows[2]{\"order:id\",name}",
+            "matrix[2]:\n  - [2]: 1,2\n  - [",
+            "matrix[2]:\n  - [2]: 1,2\n  - [2",
+            "matrix[2]:\n  - [2]: 1,2\n  - [2]",
+            "matrix[2]:\n  - [2]: 1,2\n  - [2]{id,na",
+            "batches[2]:\n  - rows[1]{id}:\n      1\n  - rows[2]{id,na",
+            "batches[2]:\n  - rows[1]{id}:\n      1\n  - rows[2]{\"order:id\",name}",
+        ] {
+            let error = crate::try_decode(input, None)
+                .expect_err(&format!("expected truncated header error for {input:?}"))
+                .to_string();
+            assert!(
+                error.contains("Truncated or malformed array header"),
+                "input={input:?}, error={error}"
+            );
+        }
+
+        // Quoted strings that look like headers remain valid literal strings.
+        assert_eq!(
+            crate::try_decode("\"[2]\"", None).unwrap(),
+            crate::JsonValue::from("[2]")
+        );
+        assert_eq!(
+            crate::try_decode("items[2]:\n  - \"[2]\"\n  - \"users[3]{id,name}\"", None).unwrap(),
+            crate::JsonValue::Object(vec![(
+                "items".into(),
+                crate::JsonValue::Array(vec![
+                    crate::JsonValue::from("[2]"),
+                    crate::JsonValue::from("users[3]{id,name}"),
+                ]),
+            )])
+        );
     }
 }

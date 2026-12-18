@@ -1,0 +1,1237 @@
+{
+  "schema_version": "toon-shape-audit-v1",
+  "pinned_tokenizers": [
+    {
+      "id": "bpe_pretok_cl100k_v1",
+      "kind": "offline_deterministic_pretokenizer",
+      "description": "Pinned cl100k/o200k-style structural pre-tokenizer: attaches single leading space to words, chunks digits by 3, counts newline+indent runs explicitly, and merges up to 2 adjacent punctuation chars."
+    },
+    {
+      "id": "lexical_punct_v1",
+      "kind": "offline_deterministic_lexical",
+      "description": "Unmerged structural atom tokenizer counting each word, number, newline+indent run, and single punctuation symbol separately."
+    },
+    {
+      "id": "cli_stats_heuristic_v1",
+      "kind": "offline_cli_heuristic",
+      "description": "Exact formula used by `toon --stats` CLI (`max(non_whitespace_chars / 4, whitespace_words, 1)`). Included for transparency; ignores leading indentation whitespace."
+    }
+  ],
+  "replay_commands": [
+    "cargo run --locked --example shape_audit_report",
+    "cargo test --locked --test shape_truncation_audit"
+  ],
+  "shapes": [
+    {
+      "shape_id": "regular_table",
+      "title": "Regular Uniform Table (24 rows x 6 columns)",
+      "description": "Homogeneous array of scalar records where TOON emits a single tabular header and CSV-like rows.",
+      "human_readability_note": "High scannability for column alignment; header declares schema once at top.",
+      "toon_default_beats_compact_json_bytes": true,
+      "toon_default_beats_compact_json_bpe_pretok": true,
+      "completeness_observation": {
+        "has_explicit_array_count": true,
+        "top_level_object_line_drop_detectable_in_toon": false,
+        "top_level_object_line_drop_detectable_in_json": true,
+        "note": "Embedded array declares explicit [N] length so truncated rows/items fail in strict TOON; however, dropping an entire trailing top-level object key cleanly on a line boundary cannot be detected by TOON indentation syntax alone (unlike JSON's closing '}')."
+      },
+      "tasks": [
+        {
+          "id": "regular_table.row_count",
+          "prompt": "Return the exact number of records.",
+          "expected_answer": "24"
+        },
+        {
+          "id": "regular_table.degraded_count",
+          "prompt": "Count rows with status == 'degraded'.",
+          "expected_answer": "5"
+        },
+        {
+          "id": "regular_table.lookup_1015_service",
+          "prompt": "Return the service name for record id == 1015.",
+          "expected_answer": "search-edge"
+        }
+      ],
+      "formats": [
+        {
+          "format": "json_compact",
+          "utf8_bytes": 2666,
+          "line_count": 1,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 991,
+            "lexical_punct_v1": 1225,
+            "cli_stats_heuristic_v1": 666
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 1404,
+            "bytes_savings_pct": 34.5,
+            "bpe_pretok_delta": 560,
+            "bpe_pretok_savings_pct": 36.11,
+            "lexical_punct_delta": 196,
+            "lexical_punct_savings_pct": 13.79,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "json_formatted",
+          "utf8_bytes": 4070,
+          "line_count": 197,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 1551,
+            "lexical_punct_v1": 1421,
+            "cli_stats_heuristic_v1": 666
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -1404,
+            "bytes_savings_pct": -52.66,
+            "bpe_pretok_delta": -560,
+            "bpe_pretok_savings_pct": -56.51,
+            "lexical_punct_delta": -196,
+            "lexical_punct_savings_pct": -16.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_default",
+          "utf8_bytes": 1150,
+          "line_count": 26,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 498,
+            "lexical_punct_v1": 464,
+            "cli_stats_heuristic_v1": 269
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 1516,
+            "bytes_savings_pct": 56.86,
+            "bpe_pretok_delta": 493,
+            "bpe_pretok_savings_pct": 49.75,
+            "lexical_punct_delta": 761,
+            "lexical_punct_savings_pct": 62.12,
+            "cli_heuristic_delta": 397,
+            "cli_heuristic_savings_pct": 59.61
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 2920,
+            "bytes_savings_pct": 71.74,
+            "bpe_pretok_delta": 1053,
+            "bpe_pretok_savings_pct": 67.89,
+            "lexical_punct_delta": 957,
+            "lexical_punct_savings_pct": 67.35,
+            "cli_heuristic_delta": 397,
+            "cli_heuristic_savings_pct": 59.61
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_key_folding_safe",
+          "utf8_bytes": 1150,
+          "line_count": 26,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 498,
+            "lexical_punct_v1": 464,
+            "cli_stats_heuristic_v1": 269
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 1516,
+            "bytes_savings_pct": 56.86,
+            "bpe_pretok_delta": 493,
+            "bpe_pretok_savings_pct": 49.75,
+            "lexical_punct_delta": 761,
+            "lexical_punct_savings_pct": 62.12,
+            "cli_heuristic_delta": 397,
+            "cli_heuristic_savings_pct": 59.61
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 2920,
+            "bytes_savings_pct": 71.74,
+            "bpe_pretok_delta": 1053,
+            "bpe_pretok_savings_pct": 67.89,
+            "lexical_punct_delta": 957,
+            "lexical_punct_savings_pct": 67.35,
+            "cli_heuristic_delta": 397,
+            "cli_heuristic_savings_pct": 59.61
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=off)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          },
+          "deterministic_extraction_safe_expand": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=safe)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "shape_id": "sparse_heterogeneous_rows",
+      "title": "Sparse & Heterogeneous Rows (8 mixed events)",
+      "description": "Non-uniform array of objects with optional fields and nested sub-objects; TOON cannot use tabular encoding and falls back to indented list items.",
+      "human_readability_note": "Readable YAML-like bullet list, but lacks tabular column compression because schemas differ per row.",
+      "toon_default_beats_compact_json_bytes": false,
+      "toon_default_beats_compact_json_bpe_pretok": true,
+      "completeness_observation": {
+        "has_explicit_array_count": true,
+        "top_level_object_line_drop_detectable_in_toon": false,
+        "top_level_object_line_drop_detectable_in_json": true,
+        "note": "Embedded array declares explicit [N] length so truncated rows/items fail in strict TOON; however, dropping an entire trailing top-level object key cleanly on a line boundary cannot be detected by TOON indentation syntax alone (unlike JSON's closing '}')."
+      },
+      "tasks": [
+        {
+          "id": "sparse.event_count",
+          "prompt": "Return total number of events.",
+          "expected_answer": "8"
+        },
+        {
+          "id": "sparse.event_2_cpu_pct",
+          "prompt": "Return metrics.cpu_pct for event id == 2.",
+          "expected_answer": "94.5"
+        },
+        {
+          "id": "sparse.event_5_vault",
+          "prompt": "Return target.vault for event id == 5.",
+          "expected_answer": "kv-main"
+        }
+      ],
+      "formats": [
+        {
+          "format": "json_compact",
+          "utf8_bytes": 750,
+          "line_count": 1,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 275,
+            "lexical_punct_v1": 363,
+            "cli_stats_heuristic_v1": 185
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 483,
+            "bytes_savings_pct": 39.17,
+            "bpe_pretok_delta": 186,
+            "bpe_pretok_savings_pct": 40.35,
+            "lexical_punct_delta": 68,
+            "lexical_punct_savings_pct": 15.78,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "json_formatted",
+          "utf8_bytes": 1233,
+          "line_count": 69,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 461,
+            "lexical_punct_v1": 431,
+            "cli_stats_heuristic_v1": 185
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -483,
+            "bytes_savings_pct": -64.4,
+            "bpe_pretok_delta": -186,
+            "bpe_pretok_savings_pct": -67.64,
+            "lexical_punct_delta": -68,
+            "lexical_punct_savings_pct": -18.73,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_default",
+          "utf8_bytes": 815,
+          "line_count": 45,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 245,
+            "lexical_punct_v1": 214,
+            "cli_stats_heuristic_v1": 137
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -65,
+            "bytes_savings_pct": -8.67,
+            "bpe_pretok_delta": 30,
+            "bpe_pretok_savings_pct": 10.91,
+            "lexical_punct_delta": 149,
+            "lexical_punct_savings_pct": 41.05,
+            "cli_heuristic_delta": 48,
+            "cli_heuristic_savings_pct": 25.95
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 418,
+            "bytes_savings_pct": 33.9,
+            "bpe_pretok_delta": 216,
+            "bpe_pretok_savings_pct": 46.85,
+            "lexical_punct_delta": 217,
+            "lexical_punct_savings_pct": 50.35,
+            "cli_heuristic_delta": 48,
+            "cli_heuristic_savings_pct": 25.95
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_key_folding_safe",
+          "utf8_bytes": 815,
+          "line_count": 45,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 245,
+            "lexical_punct_v1": 214,
+            "cli_stats_heuristic_v1": 137
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -65,
+            "bytes_savings_pct": -8.67,
+            "bpe_pretok_delta": 30,
+            "bpe_pretok_savings_pct": 10.91,
+            "lexical_punct_delta": 149,
+            "lexical_punct_savings_pct": 41.05,
+            "cli_heuristic_delta": 48,
+            "cli_heuristic_savings_pct": 25.95
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 418,
+            "bytes_savings_pct": 33.9,
+            "bpe_pretok_delta": 216,
+            "bpe_pretok_savings_pct": 46.85,
+            "lexical_punct_delta": 217,
+            "lexical_punct_savings_pct": 50.35,
+            "cli_heuristic_delta": 48,
+            "cli_heuristic_savings_pct": 25.95
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=off)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          },
+          "deterministic_extraction_safe_expand": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=safe)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "shape_id": "nested_graph",
+      "title": "Deeply Nested Graph / Config Tree (5-6 levels)",
+      "description": "Deep hierarchical object tree with single-key chains and nested maps; exercises indentation overhead in unfolded TOON vs compact JSON and key-folding trade-offs.",
+      "human_readability_note": "Clear visual hierarchy when indented, but deep indentation expands line prefixes unless key folding is enabled.",
+      "toon_default_beats_compact_json_bytes": false,
+      "toon_default_beats_compact_json_bpe_pretok": false,
+      "completeness_observation": {
+        "has_explicit_array_count": false,
+        "top_level_object_line_drop_detectable_in_toon": false,
+        "top_level_object_line_drop_detectable_in_json": true,
+        "note": "Object-only payload has no [N] array count; mid-string or mid-header truncation fails in strict TOON, but dropping an entire trailing top-level key cleanly on a line boundary is not detectable without an enclosing delimiter or completeness checksum (unlike JSON's closing '}')."
+      },
+      "tasks": [
+        {
+          "id": "nested_graph.provenance_source",
+          "prompt": "Return graph.metadata.provenance.pipeline.source.",
+          "expected_answer": "planner-v3"
+        },
+        {
+          "id": "nested_graph.auth_rpm",
+          "prompt": "Return graph.topology.root.children.auth.policy.limits.rpm.",
+          "expected_answer": "1200"
+        },
+        {
+          "id": "nested_graph.primary_fallback",
+          "prompt": "Return graph.topology.root.children.router.downstream.primary.shard.fallback.",
+          "expected_answer": "shard-b"
+        }
+      ],
+      "formats": [
+        {
+          "format": "json_compact",
+          "utf8_bytes": 348,
+          "line_count": 1,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 125,
+            "lexical_punct_v1": 177,
+            "cli_stats_heuristic_v1": 87
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 481,
+            "bytes_savings_pct": 58.02,
+            "bpe_pretok_delta": 164,
+            "bpe_pretok_savings_pct": 56.75,
+            "lexical_punct_delta": 41,
+            "lexical_punct_savings_pct": 18.81,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "json_formatted",
+          "utf8_bytes": 829,
+          "line_count": 42,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 289,
+            "lexical_punct_v1": 218,
+            "cli_stats_heuristic_v1": 87
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -481,
+            "bytes_savings_pct": -138.22,
+            "bpe_pretok_delta": -164,
+            "bpe_pretok_savings_pct": -131.2,
+            "lexical_punct_delta": -41,
+            "lexical_punct_savings_pct": -23.16,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_default",
+          "utf8_bytes": 514,
+          "line_count": 26,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 147,
+            "lexical_punct_v1": 95,
+            "cli_stats_heuristic_v1": 60
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -166,
+            "bytes_savings_pct": -47.7,
+            "bpe_pretok_delta": -22,
+            "bpe_pretok_savings_pct": -17.6,
+            "lexical_punct_delta": 82,
+            "lexical_punct_savings_pct": 46.33,
+            "cli_heuristic_delta": 27,
+            "cli_heuristic_savings_pct": 31.03
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 315,
+            "bytes_savings_pct": 38.0,
+            "bpe_pretok_delta": 142,
+            "bpe_pretok_savings_pct": 49.13,
+            "lexical_punct_delta": 123,
+            "lexical_punct_savings_pct": 56.42,
+            "cli_heuristic_delta": 27,
+            "cli_heuristic_savings_pct": 31.03
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_key_folding_safe",
+          "utf8_bytes": 400,
+          "line_count": 20,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 118,
+            "lexical_punct_v1": 89,
+            "cli_stats_heuristic_v1": 60
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -52,
+            "bytes_savings_pct": -14.94,
+            "bpe_pretok_delta": 7,
+            "bpe_pretok_savings_pct": 5.6,
+            "lexical_punct_delta": 88,
+            "lexical_punct_savings_pct": 49.72,
+            "cli_heuristic_delta": 27,
+            "cli_heuristic_savings_pct": 31.03
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 429,
+            "bytes_savings_pct": 51.75,
+            "bpe_pretok_delta": 171,
+            "bpe_pretok_savings_pct": 59.17,
+            "lexical_punct_delta": 129,
+            "lexical_punct_savings_pct": 59.17,
+            "cli_heuristic_delta": 27,
+            "cli_heuristic_savings_pct": 31.03
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=off)",
+            "total_tasks": 3,
+            "correct_answers": 0,
+            "incorrect_answers": 3,
+            "failed_task_ids": [
+              "nested_graph.provenance_source",
+              "nested_graph.auth_rpm",
+              "nested_graph.primary_fallback"
+            ]
+          },
+          "deterministic_extraction_safe_expand": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=safe)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "shape_id": "error_response",
+      "title": "Single Structured Error Envelope",
+      "description": "Small non-tabular RPC/tool error object with a nested details block and a colon-bearing message string.",
+      "human_readability_note": "Clean key-value layout, though colon in message forces quoting and small payload cannot amortize structural overhead.",
+      "toon_default_beats_compact_json_bytes": true,
+      "toon_default_beats_compact_json_bpe_pretok": true,
+      "completeness_observation": {
+        "has_explicit_array_count": false,
+        "top_level_object_line_drop_detectable_in_toon": false,
+        "top_level_object_line_drop_detectable_in_json": true,
+        "note": "Object-only payload has no [N] array count; mid-string or mid-header truncation fails in strict TOON, but dropping an entire trailing top-level key cleanly on a line boundary is not detectable without an enclosing delimiter or completeness checksum (unlike JSON's closing '}')."
+      },
+      "tasks": [
+        {
+          "id": "error.code",
+          "prompt": "Return error_code.",
+          "expected_answer": "ERR_QUOTA_EXCEEDED"
+        },
+        {
+          "id": "error.retryable",
+          "prompt": "Return whether retryable is true.",
+          "expected_answer": "true"
+        },
+        {
+          "id": "error.request_id",
+          "prompt": "Return details.request_id.",
+          "expected_answer": "req_01J9X7K2M4P8"
+        }
+      ],
+      "formats": [
+        {
+          "format": "json_compact",
+          "utf8_bytes": 265,
+          "line_count": 1,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 83,
+            "lexical_punct_v1": 85,
+            "cli_stats_heuristic_v1": 63
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 52,
+            "bytes_savings_pct": 16.4,
+            "bpe_pretok_delta": 27,
+            "bpe_pretok_savings_pct": 24.55,
+            "lexical_punct_delta": 12,
+            "lexical_punct_savings_pct": 12.37,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "json_formatted",
+          "utf8_bytes": 317,
+          "line_count": 13,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 110,
+            "lexical_punct_v1": 97,
+            "cli_stats_heuristic_v1": 63
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -52,
+            "bytes_savings_pct": -19.62,
+            "bpe_pretok_delta": -27,
+            "bpe_pretok_savings_pct": -32.53,
+            "lexical_punct_delta": -12,
+            "lexical_punct_savings_pct": -14.12,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_default",
+          "utf8_bytes": 253,
+          "line_count": 10,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 81,
+            "lexical_punct_v1": 56,
+            "cli_stats_heuristic_v1": 54
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 12,
+            "bytes_savings_pct": 4.53,
+            "bpe_pretok_delta": 2,
+            "bpe_pretok_savings_pct": 2.41,
+            "lexical_punct_delta": 29,
+            "lexical_punct_savings_pct": 34.12,
+            "cli_heuristic_delta": 9,
+            "cli_heuristic_savings_pct": 14.29
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 64,
+            "bytes_savings_pct": 20.19,
+            "bpe_pretok_delta": 29,
+            "bpe_pretok_savings_pct": 26.36,
+            "lexical_punct_delta": 41,
+            "lexical_punct_savings_pct": 42.27,
+            "cli_heuristic_delta": 9,
+            "cli_heuristic_savings_pct": 14.29
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_key_folding_safe",
+          "utf8_bytes": 253,
+          "line_count": 10,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 81,
+            "lexical_punct_v1": 56,
+            "cli_stats_heuristic_v1": 54
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 12,
+            "bytes_savings_pct": 4.53,
+            "bpe_pretok_delta": 2,
+            "bpe_pretok_savings_pct": 2.41,
+            "lexical_punct_delta": 29,
+            "lexical_punct_savings_pct": 34.12,
+            "cli_heuristic_delta": 9,
+            "cli_heuristic_savings_pct": 14.29
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 64,
+            "bytes_savings_pct": 20.19,
+            "bpe_pretok_delta": 29,
+            "bpe_pretok_savings_pct": 26.36,
+            "lexical_punct_delta": 41,
+            "lexical_punct_savings_pct": 42.27,
+            "cli_heuristic_delta": 9,
+            "cli_heuristic_savings_pct": 14.29
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=off)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          },
+          "deterministic_extraction_safe_expand": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=safe)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "shape_id": "long_strings",
+      "title": "Long Delimiter-Bearing Strings (3 prose documents)",
+      "description": "Payloads dominated by long multi-sentence/multiline strings containing colons, commas, brackets, quotes, and newlines that require quoting in both JSON and TOON.",
+      "human_readability_note": "Body strings are quoted and escaped identically to JSON, so visual readability and compactness differ only marginally.",
+      "toon_default_beats_compact_json_bytes": true,
+      "toon_default_beats_compact_json_bpe_pretok": true,
+      "completeness_observation": {
+        "has_explicit_array_count": true,
+        "top_level_object_line_drop_detectable_in_toon": false,
+        "top_level_object_line_drop_detectable_in_json": true,
+        "note": "Embedded array declares explicit [N] length so truncated rows/items fail in strict TOON; however, dropping an entire trailing top-level object key cleanly on a line boundary cannot be detected by TOON indentation syntax alone (unlike JSON's closing '}')."
+      },
+      "tasks": [
+        {
+          "id": "long_strings.doc_count",
+          "prompt": "Return the number of documents.",
+          "expected_answer": "3"
+        },
+        {
+          "id": "long_strings.doc2_mentions_cursor",
+          "prompt": "Does doc-02 body contain 'next_cursor'?",
+          "expected_answer": "true"
+        },
+        {
+          "id": "long_strings.doc3_line_count",
+          "prompt": "Count newline-separated lines inside doc-03 body.",
+          "expected_answer": "3"
+        }
+      ],
+      "formats": [
+        {
+          "format": "json_compact",
+          "utf8_bytes": 1138,
+          "line_count": 1,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 338,
+            "lexical_punct_v1": 307,
+            "cli_stats_heuristic_v1": 255
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 114,
+            "bytes_savings_pct": 9.11,
+            "bpe_pretok_delta": 45,
+            "bpe_pretok_savings_pct": 11.75,
+            "lexical_punct_delta": 19,
+            "lexical_punct_savings_pct": 5.83,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "json_formatted",
+          "utf8_bytes": 1252,
+          "line_count": 20,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 383,
+            "lexical_punct_v1": 326,
+            "cli_stats_heuristic_v1": 255
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -114,
+            "bytes_savings_pct": -10.02,
+            "bpe_pretok_delta": -45,
+            "bpe_pretok_savings_pct": -13.31,
+            "lexical_punct_delta": -19,
+            "lexical_punct_savings_pct": -6.19,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_default",
+          "utf8_bytes": 1080,
+          "line_count": 5,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 308,
+            "lexical_punct_v1": 258,
+            "cli_stats_heuristic_v1": 237
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 58,
+            "bytes_savings_pct": 5.1,
+            "bpe_pretok_delta": 30,
+            "bpe_pretok_savings_pct": 8.88,
+            "lexical_punct_delta": 49,
+            "lexical_punct_savings_pct": 15.96,
+            "cli_heuristic_delta": 18,
+            "cli_heuristic_savings_pct": 7.06
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 172,
+            "bytes_savings_pct": 13.74,
+            "bpe_pretok_delta": 75,
+            "bpe_pretok_savings_pct": 19.58,
+            "lexical_punct_delta": 68,
+            "lexical_punct_savings_pct": 20.86,
+            "cli_heuristic_delta": 18,
+            "cli_heuristic_savings_pct": 7.06
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_key_folding_safe",
+          "utf8_bytes": 1080,
+          "line_count": 5,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 308,
+            "lexical_punct_v1": 258,
+            "cli_stats_heuristic_v1": 237
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 58,
+            "bytes_savings_pct": 5.1,
+            "bpe_pretok_delta": 30,
+            "bpe_pretok_savings_pct": 8.88,
+            "lexical_punct_delta": 49,
+            "lexical_punct_savings_pct": 15.96,
+            "cli_heuristic_delta": 18,
+            "cli_heuristic_savings_pct": 7.06
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 172,
+            "bytes_savings_pct": 13.74,
+            "bpe_pretok_delta": 75,
+            "bpe_pretok_savings_pct": 19.58,
+            "lexical_punct_delta": 68,
+            "lexical_punct_savings_pct": 20.86,
+            "cli_heuristic_delta": 18,
+            "cli_heuristic_savings_pct": 7.06
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=off)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          },
+          "deterministic_extraction_safe_expand": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=safe)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "shape_id": "paged_agent_response",
+      "title": "Paged Agent Tool Response (8 of 142 items)",
+      "description": "Explicit pagination envelope paired with a uniform tabular page (`items[8]{...}`), distinguishing an intentional page slice from stream truncation.",
+      "human_readability_note": "Explicit envelope header (`page`, `page_size`, `total_count`, `has_more`, `next_cursor`) plus tabular `items[8]` count makes intentional pagination immediately visible.",
+      "toon_default_beats_compact_json_bytes": true,
+      "toon_default_beats_compact_json_bpe_pretok": true,
+      "completeness_observation": {
+        "has_explicit_array_count": true,
+        "top_level_object_line_drop_detectable_in_toon": false,
+        "top_level_object_line_drop_detectable_in_json": true,
+        "note": "Embedded array declares explicit [N] length so truncated rows/items fail in strict TOON; however, dropping an entire trailing top-level object key cleanly on a line boundary cannot be detected by TOON indentation syntax alone (unlike JSON's closing '}')."
+      },
+      "tasks": [
+        {
+          "id": "paged.page_items_match_page_size",
+          "prompt": "Return whether items.len() equals page_size (8).",
+          "expected_answer": "true"
+        },
+        {
+          "id": "paged.total_count_and_has_more",
+          "prompt": "Return '<total_count>:<has_more>' from envelope.",
+          "expected_answer": "142:true"
+        },
+        {
+          "id": "paged.next_cursor",
+          "prompt": "Return next_cursor.",
+          "expected_answer": "cur_p2_508"
+        }
+      ],
+      "formats": [
+        {
+          "format": "json_compact",
+          "utf8_bytes": 1063,
+          "line_count": 1,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 451,
+            "lexical_punct_v1": 516,
+            "cli_stats_heuristic_v1": 261
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 500,
+            "bytes_savings_pct": 31.99,
+            "bpe_pretok_delta": 208,
+            "bpe_pretok_savings_pct": 31.56,
+            "lexical_punct_delta": 74,
+            "lexical_punct_savings_pct": 12.54,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "json_formatted",
+          "utf8_bytes": 1563,
+          "line_count": 75,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 659,
+            "lexical_punct_v1": 590,
+            "cli_stats_heuristic_v1": 261
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": -500,
+            "bytes_savings_pct": -47.04,
+            "bpe_pretok_delta": -208,
+            "bpe_pretok_savings_pct": -46.12,
+            "lexical_punct_delta": -74,
+            "lexical_punct_savings_pct": -14.34,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 0,
+            "bytes_savings_pct": 0.0,
+            "bpe_pretok_delta": 0,
+            "bpe_pretok_savings_pct": 0.0,
+            "lexical_punct_delta": 0,
+            "lexical_punct_savings_pct": 0.0,
+            "cli_heuristic_delta": 0,
+            "cli_heuristic_savings_pct": 0.0
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "serde_json::from_str",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_default",
+          "utf8_bytes": 627,
+          "line_count": 16,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 296,
+            "lexical_punct_v1": 253,
+            "cli_stats_heuristic_v1": 143
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 436,
+            "bytes_savings_pct": 41.02,
+            "bpe_pretok_delta": 155,
+            "bpe_pretok_savings_pct": 34.37,
+            "lexical_punct_delta": 263,
+            "lexical_punct_savings_pct": 50.97,
+            "cli_heuristic_delta": 118,
+            "cli_heuristic_savings_pct": 45.21
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 936,
+            "bytes_savings_pct": 59.88,
+            "bpe_pretok_delta": 363,
+            "bpe_pretok_savings_pct": 55.08,
+            "lexical_punct_delta": 337,
+            "lexical_punct_savings_pct": 57.12,
+            "cli_heuristic_delta": 118,
+            "cli_heuristic_savings_pct": 45.21
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        },
+        {
+          "format": "toon_key_folding_safe",
+          "utf8_bytes": 627,
+          "line_count": 16,
+          "tokens": {
+            "bpe_pretok_cl100k_v1": 296,
+            "lexical_punct_v1": 253,
+            "cli_stats_heuristic_v1": 143
+          },
+          "semantic_roundtrip_exact": true,
+          "vs_json_compact": {
+            "bytes_delta": 436,
+            "bytes_savings_pct": 41.02,
+            "bpe_pretok_delta": 155,
+            "bpe_pretok_savings_pct": 34.37,
+            "lexical_punct_delta": 263,
+            "lexical_punct_savings_pct": 50.97,
+            "cli_heuristic_delta": 118,
+            "cli_heuristic_savings_pct": 45.21
+          },
+          "vs_json_formatted": {
+            "bytes_delta": 936,
+            "bytes_savings_pct": 59.88,
+            "bpe_pretok_delta": 363,
+            "bpe_pretok_savings_pct": 55.08,
+            "lexical_punct_delta": 337,
+            "lexical_punct_savings_pct": 57.12,
+            "cli_heuristic_delta": 118,
+            "cli_heuristic_savings_pct": 45.21
+          },
+          "deterministic_extraction_default_decode": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=off)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          },
+          "deterministic_extraction_safe_expand": {
+            "decode_mode": "toon::try_decode(strict=true, expand_paths=safe)",
+            "total_tasks": 3,
+            "correct_answers": 3,
+            "incorrect_answers": 0,
+            "failed_task_ids": []
+          }
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total_shapes": 6,
+    "total_deterministic_tasks_per_format": 18,
+    "shapes_where_toon_default_beats_compact_json_bytes": [
+      "regular_table",
+      "error_response",
+      "long_strings",
+      "paged_agent_response"
+    ],
+    "shapes_where_compact_json_beats_or_ties_toon_default_bytes": [
+      "sparse_heterogeneous_rows",
+      "nested_graph"
+    ],
+    "shapes_where_toon_default_beats_compact_json_bpe_pretok": [
+      "regular_table",
+      "sparse_heterogeneous_rows",
+      "error_response",
+      "long_strings",
+      "paged_agent_response"
+    ],
+    "shapes_where_compact_json_beats_or_ties_toon_default_bpe_pretok": [
+      "nested_graph"
+    ],
+    "shapes_with_key_folding_default_decode_task_loss": [
+      "nested_graph"
+    ]
+  },
+  "unrun_evaluations": [
+    {
+      "name": "live_llm_comprehension_accuracy",
+      "status": "unrun_offline",
+      "inconclusive_cases": [
+        "regular_table",
+        "sparse_heterogeneous_rows",
+        "nested_graph",
+        "error_response",
+        "long_strings",
+        "paged_agent_response"
+      ],
+      "reason": "No live LLM API calls or local model weights were executed in this offline audit. Deterministic parser extraction accuracy (18/18 tasks) is reported strictly separately from live LLM comprehension."
+    },
+    {
+      "name": "proprietary_bpe_vocab_merges",
+      "status": "unrun_offline",
+      "inconclusive_cases": [
+        "regular_table",
+        "sparse_heterogeneous_rows",
+        "nested_graph",
+        "error_response",
+        "long_strings",
+        "paged_agent_response"
+      ],
+      "reason": "Proprietary vocabulary merge tables (e.g., tiktoken cl100k_base/o200k_base rank files) are not vendored in this zero-dependency core crate; three pinned deterministic offline tokenizers plus exact UTF-8 byte counts are reported instead."
+    }
+  ]
+}

@@ -96,6 +96,14 @@ required-features = ["serde"]
 name = "conformance"
 required-features = ["conformance"]
 
+[[test]]
+name = "shape_truncation_audit"
+required-features = ["serde"]
+
+[[example]]
+name = "shape_audit_report"
+required-features = ["serde"]
+
 [[bench]]
 name = "toon_benchmark"
 harness = false
